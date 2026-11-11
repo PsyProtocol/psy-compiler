@@ -47,7 +47,7 @@ pub(crate) fn run(args: NewCommand, config: DargoConfig) -> Result<()> {
         }
     };
     let package_type = if args.lib { PackageType::Library } else { PackageType::Binary };
-    initialize_project(package_dir, package_name, package_type);
+    initialize_project(package_dir, package_name, package_type)?;
     Ok(())
 }
 

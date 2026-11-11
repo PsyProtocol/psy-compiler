@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use clap::Args;
 use psy_package::{CrateName, PackageType};
 
-use super::{write_to_file, DargoConfig};
+use super::DargoConfig;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use crate::errors::{CliError, Result};
 
 /// Create a project in the current directory.
@@ -35,12 +37,12 @@ pub(crate) fn run(args: InitCommand, config: DargoConfig) -> Result<()> {
     };
 
     let package_type = if args.lib { PackageType::Library } else { PackageType::Binary };
-    initialize_project(config.program_dir, package_name, package_type);
+    initialize_project(config.program_dir, package_name, package_type)?;
     Ok(())
 }
 
 /// Initializes a new project in `package_dir`.
-pub(crate) fn initialize_project(package_dir: PathBuf, package_name: CrateName, package_type: PackageType) {
+pub(crate) fn initialize_project(package_dir: PathBuf, package_name: CrateName, package_type: PackageType) -> Result<()> {
     let src_dir = package_dir.join("src");
 
     let toml_contents = format!(
@@ -52,18 +54,31 @@ authors = [""]
 [dependencies]"#
     );
 
-    write_to_file(toml_contents.as_bytes(), &package_dir.join("Dargo.toml")).unwrap();
-    // This uses the `match` syntax instead of `if` so we get a compile error when
-    // we add new package types (which likely need new template files)
-    match package_type {
-        PackageType::Binary => {
-            write_to_file(BIN_EXAMPLE.as_bytes(), &src_dir.join("main.psy")).unwrap();
+    // Check both entry kinds and dangling links before creating any files.
+    for path in [package_dir.join("Dargo.toml"), src_dir.join("main.psy"), src_dir.join("lib.psy")] {
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Err(CliError::DestinationAlreadyExists(path)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error.into()),
         }
-        PackageType::Library => {
-            write_to_file(LIB_EXAMPLE.as_bytes(), &src_dir.join("lib.psy")).unwrap();
+    }
+    if let Ok(metadata) = fs::symlink_metadata(&src_dir) {
+        if metadata.file_type().is_symlink() {
+            return Err(CliError::DestinationAlreadyExists(src_dir));
         }
+    }
+    fs::create_dir_all(&src_dir)?;
+    let (entry, source) = match package_type {
+        PackageType::Binary => ("main.psy", BIN_EXAMPLE),
+        PackageType::Library => ("lib.psy", LIB_EXAMPLE),
     };
+    // Exclusive opens refuse existing files and file symlinks without truncation.
+    let mut manifest = OpenOptions::new().write(true).create_new(true).open(package_dir.join("Dargo.toml"))?;
+    let mut source_file = OpenOptions::new().write(true).create_new(true).open(src_dir.join(entry))?;
+    source_file.write_all(source.as_bytes())?;
+    manifest.write_all(toml_contents.as_bytes())?;
     println!("Project successfully created! It is located at {}", package_dir.display());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -81,7 +96,7 @@ mod tests {
         for (suffix, package_type, entry) in [("bin", PackageType::Binary, "main.psy"), ("lib", PackageType::Library, "lib.psy")] {
             let directory = temporary_project_dir(suffix);
             let _ = fs::remove_dir_all(&directory);
-            initialize_project(directory.clone(), "demo".parse().unwrap(), package_type);
+            initialize_project(directory.clone(), "demo".parse().unwrap(), package_type).unwrap();
 
             let manifest = fs::read_to_string(directory.join("Dargo.toml")).unwrap();
             assert!(manifest.contains("name = \"demo\""));
@@ -89,6 +104,38 @@ mod tests {
             assert!(directory.join("src").join(entry).is_file());
             fs::remove_dir_all(directory).unwrap();
         }
+    }
+
+    #[test]
+    fn initialize_project_rejects_existing_manifest_or_either_entry_without_changes() {
+        for existing in ["Dargo.toml", "src/main.psy", "src/lib.psy"] {
+            for package_type in [PackageType::Binary, PackageType::Library] {
+                let directory = temporary_project_dir(&format!("preserve-{}-{package_type}", existing.replace('/', "_")));
+                let _ = fs::remove_dir_all(&directory);
+                fs::create_dir_all(directory.join("src")).unwrap();
+                let canary = directory.join(existing);
+                fs::write(&canary, "existing developer source").unwrap();
+                assert!(initialize_project(directory.clone(), "demo".parse().unwrap(), package_type).is_err());
+                assert_eq!(fs::read_to_string(canary).unwrap(), "existing developer source");
+                for absent in ["Dargo.toml", "src/main.psy", "src/lib.psy"] {
+                    if absent != existing { assert!(!directory.join(absent).exists()); }
+                }
+                fs::remove_dir_all(directory).unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initialize_project_refuses_a_symlinked_source_directory() {
+        let directory = temporary_project_dir("symlink");
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(directory.join("outside")).unwrap();
+        std::os::unix::fs::symlink(directory.join("outside"), directory.join("src")).unwrap();
+        assert!(initialize_project(directory.clone(), "demo".parse().unwrap(), PackageType::Binary).is_err());
+        assert!(!directory.join("outside/main.psy").exists());
+        assert!(!directory.join("Dargo.toml").exists());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
