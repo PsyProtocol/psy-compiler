@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::PathBuf;
 
 use clap::Args;
@@ -35,14 +36,18 @@ pub(crate) struct NewCommand {
 pub(crate) fn run(args: NewCommand, config: DargoConfig) -> Result<()> {
     let package_dir = config.program_dir.join(&args.path);
 
-    if package_dir.exists() {
-        return Err(CliError::DestinationAlreadyExists(package_dir));
+    match fs::symlink_metadata(&package_dir) {
+        Ok(_) => return Err(CliError::DestinationAlreadyExists(package_dir)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
 
     let package_name = match args.name {
         Some(name) => name,
         None => {
-            let name = args.path.file_name().unwrap().to_str().unwrap();
+            let name = args.path.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
+                CliError::InvalidPackageName(args.path.display().to_string())
+            })?;
             name.parse().map_err(|_| CliError::InvalidPackageName(name.into()))?
         }
     };
@@ -143,6 +148,40 @@ mod tests {
         )
         .expect_err("a path starting with a digit is not a valid package name");
         assert!(matches!(error, CliError::InvalidPackageName(name) if name == "0fresh"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_rejects_a_dangling_symlink_without_creating_a_project() {
+        let root = std::env::temp_dir().join(format!("psy-dargo-new-test-dangling-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let link = root.join("dangling");
+        std::os::unix::fs::symlink(root.join("missing-target"), &link).unwrap();
+        let error = run(
+            NewCommand { path: PathBuf::from("dangling"), name: Some("demo".parse().unwrap()), lib: false, bin: true, contract: false },
+            config_under(&root),
+        )
+        .expect_err("a dangling symlink is an existing destination");
+        assert!(matches!(error, CliError::DestinationAlreadyExists(path) if path == link));
+        assert!(link.is_symlink());
+        assert!(!root.join("dangling").join("Dargo.toml").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn new_rejects_a_path_without_a_name_component_before_writing() {
+        let root = std::env::temp_dir().join(format!("psy-dargo-new-test-dotdot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let error = run(
+            NewCommand { path: PathBuf::from("missing/.."), name: None, lib: false, bin: true, contract: false },
+            config_under(&root),
+        )
+        .expect_err("a path ending in .. has no package name");
+        assert!(matches!(error, CliError::InvalidPackageName(_)));
+        assert!(!root.join("Dargo.toml").exists());
         fs::remove_dir_all(root).unwrap();
     }
 }
