@@ -372,10 +372,10 @@ impl USDTTokenContractRef {
             preimage.deposit_index
         ]);
         let shield_claim_fingerprint: Hash = [
-            10300675757615779284,
-            7959431029994071658,
-            2858758774398267815,
-            15642499089729770720
+            18265717640233486511,
+            9033757262014302599,
+            14740727223708730766,
+            13727352385071218022
         ];
         let leaf: Hash = hash_two_to_one(shield_claim_fingerprint, public_inputs_hash);
         assert(proof.index < 65536, "proof index exceeds 16-level tree");
@@ -646,10 +646,10 @@ impl USDTTokenContractRef {
             preimage.note_commitment[0], preimage.note_commitment[1], preimage.note_commitment[2], preimage.note_commitment[3]
         ]);
         let private_note_inclusion_fingerprint: Hash = [                          
-            3032512549015982862,
-            4228500520840686604,
-            8222899438030426927,
-            2287195703220174472
+            10738301016415189513,
+            5986222276620211797,
+            5966347786143973070,
+            4151950075113707730
         ];    
         let leaf: Hash = hash_two_to_one(private_note_inclusion_fingerprint, public_inputs_hash);
 
