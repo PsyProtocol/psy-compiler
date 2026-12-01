@@ -115,6 +115,10 @@ pub enum CheckedIntrinsicExprNode {
         type_id: TypeId,
         location: Location,
     },
+    GetUserBalance {
+        type_id: TypeId,
+        location: Location,
+    },
     GetLastNonce {
         type_id: TypeId,
         location: Location,

@@ -105,8 +105,8 @@ pub struct PsyTokenContract {
     // Slot 1 was `reserved_1`; it now records the checkpoint id of the user's
     // most recent withdrawal for the per-user cooldown. Offset must stay 1.
     pub last_withdrawal_checkpoint: Felt,
-    // Reserved to preserve the deployed storage layout.
-    pub reserved_2: Felt,
+    // Cumulative DA fees credited to the token balance. Keep this at offset 2.
+    pub claimed_balance: Felt,
     pub other_user_info: [OtherUserInfo; 4294967296],
 
     pub note_count: Felt,
@@ -424,6 +424,22 @@ impl PsyTokenContractRef {
         let new_balance = current_balance + amount;
         assert(new_balance > current_balance, "balance overflow");
         c.balance = new_balance;
+    }
+
+    #[contract_method]
+    pub fn claim_da_fee() {
+        let c = PsyTokenContractRef::new(ContractMetadata::current());
+        let cumulative_fee = get_user_balance();
+        let claimed = c.claimed_balance.get();
+        assert(cumulative_fee > claimed, "no DA fee to claim");
+
+        let amount = cumulative_fee - claimed;
+        let balance = c.balance.get();
+        let new_balance = balance + amount;
+        assert(new_balance > balance, "balance overflow");
+
+        c.balance = new_balance;
+        c.claimed_balance = cumulative_fee;
     }
 
     #[contract_method]

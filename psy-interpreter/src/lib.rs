@@ -156,7 +156,7 @@ fn contract_output_from_interpret(result: &mut InterpretResult) -> anyhow::Resul
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     Ok(ContractOutput {
-        contract_code: ContractCodeDefinition { state_tree_height, functions },
+        contract_code: ContractCodeDefinition { state_tree_height, functions, map_layout_opening: None },
         circuit_definitions: std::mem::take(&mut result.compile_results),
         abi,
     })
@@ -1914,6 +1914,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                     }
                     CheckedIntrinsicExprNode::GetCallerContractId { .. } => CheckedValueRef::from_felt(self.context.get_caller_contract_id()),
                     CheckedIntrinsicExprNode::GetCheckpointId { .. } => CheckedValueRef::from_felt(self.context.get_checkpoint_id()),
+                    CheckedIntrinsicExprNode::GetUserBalance { .. } => CheckedValueRef::from_felt(self.context.get_user_balance()),
                     CheckedIntrinsicExprNode::GetLastNonce { .. } => CheckedValueRef::from_felt(self.context.get_last_nonce()),
                     CheckedIntrinsicExprNode::GetUserPublicKeyHash { type_id, .. } => {
                         CheckedValueRef::from_vec(type_id.clone(), self.context.get_user_public_key_hash())

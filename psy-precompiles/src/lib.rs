@@ -13,6 +13,50 @@ mod tests {
     const USER_ID: u64 = 524288;
     const MEMBERS: [[u64; 4]; 3] = [[1, 0, 0, 0], [1, 0, 0, 1], [0xffff_ffff_0000_0000, 0, 0, 0]];
 
+    #[test]
+    fn claim_da_fee_rejects_replay_and_wraparound() {
+        let definition = get_precompiled_contract_function_by_name("token", "claim_da_fee").unwrap();
+        let mut context = ExecutionContext {
+            user_id: 7,
+            contract_id: 0,
+            caller_contract_id: 0,
+            checkpoint_id: 10,
+            nonce: 0,
+            start_session_user_balance: 25,
+            user_public_key_hash: [0; 4],
+            session_proof_tree_root: [0; 4],
+            transaction_log: vec![],
+            transaction_stack_hash: [0; 4],
+        };
+        let mut state = InMemoryStateBackend::new();
+        state.set_slot(7, 0, 0, 100);
+        state.set_slot(7, 0, 2, 10);
+        let mut vm = VmExecutor::new(state);
+        assert!(vm.execute(definition, &context, &[]).unwrap().success);
+        let mut state = vm.apply_writes_to_state();
+        assert_eq!(state.get_contract_slot(7, 0, 0).unwrap(), 115);
+        assert_eq!(state.get_contract_slot(7, 0, 2).unwrap(), 25);
+
+        let mut vm = VmExecutor::new(state.clone());
+        let replay = vm.execute(definition, &context, &[]).unwrap();
+        assert!(!replay.success);
+        assert_eq!(replay.failure.unwrap().message, "no DA fee to claim");
+
+        context.start_session_user_balance = 24;
+        let mut vm = VmExecutor::new(state.clone());
+        let stale = vm.execute(definition, &context, &[]).unwrap();
+        assert!(!stale.success);
+        assert_eq!(stale.failure.unwrap().message, "no DA fee to claim");
+
+        const MODULUS: u64 = 0xffff_ffff_0000_0001;
+        context.start_session_user_balance = 26;
+        state.set_slot(7, 0, 0, MODULUS - 1);
+        let mut vm = VmExecutor::new(state);
+        let overflow = vm.execute(definition, &context, &[]).unwrap();
+        assert!(!overflow.success);
+        assert_eq!(overflow.failure.unwrap().message, "balance overflow");
+    }
+
     fn policy_state(header: [u64; 4], members: [[u64; 4]; 3]) -> InMemoryStateBackend {
         let mut state = InMemoryStateBackend::new();
         state.set_hash(USER_ID, MULTISIG_POLICY_CONTRACT_ID as u64, 0, header);
@@ -26,6 +70,7 @@ mod tests {
         let context = ExecutionContext {
             user_id: USER_ID, contract_id: MULTISIG_POLICY_CONTRACT_ID as u64, caller_contract_id: MULTISIG_POLICY_CONTRACT_ID as u64,
             checkpoint_id: 1, nonce: 1, user_public_key_hash: [0; 4],
+            start_session_user_balance: 0,
             session_proof_tree_root: [0; 4],
             transaction_log: Vec::new(),
             transaction_stack_hash: [0; 4],
@@ -56,6 +101,7 @@ mod tests {
         let context = ExecutionContext {
             user_id: USER_ID, contract_id: MULTISIG_POLICY_CONTRACT_ID as u64, caller_contract_id: MULTISIG_POLICY_CONTRACT_ID as u64,
             checkpoint_id: 1, nonce: 1, user_public_key_hash: [0; 4],
+            start_session_user_balance: 0,
             session_proof_tree_root: [0; 4],
             transaction_log: Vec::new(),
             transaction_stack_hash: [0; 4],

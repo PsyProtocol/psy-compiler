@@ -587,6 +587,9 @@ pub fn call_contract(caller_id: u64, contract_id: u64, method_name: &str, args_j
             .iter()
             .find(|circuit| circuit.method_id == method.method_id)
             .ok_or_else(|| format!("Circuit for method '{method_name}' not found"))?;
+        if circuit.reads_user_balance() {
+            return Err("Session start user balance unavailable in chain simulation".to_string());
+        }
 
         let caller_name = chain
             .find_account(caller_id)
@@ -599,6 +602,7 @@ pub fn call_contract(caller_id: u64, contract_id: u64, method_name: &str, args_j
             caller_contract_id: 0,
             checkpoint_id: chain.checkpoint_id,
             nonce: chain.transaction_log.len() as u64,
+            start_session_user_balance: 0,
             user_public_key_hash: [0; 4],
             session_proof_tree_root: [0; 4],
             transaction_log: Vec::new(),
@@ -768,6 +772,8 @@ struct ExecutionContextInput {
     checkpoint_id: Option<u64>,
     #[serde(default)]
     nonce: Option<u64>,
+    #[serde(default)]
+    start_session_user_balance: Option<u64>,
     #[serde(default)]
     user_public_key_hash: Option<[u64; 4]>,
     #[serde(default)]
@@ -1186,6 +1192,10 @@ fn module_parts_to_path(parts: &[String]) -> PathBuf {
 }
 
 fn execute_circuit(circuit: &DPNFunctionCircuitDefinition, request: InterpretRequest) -> Result<ExecutionResult, String> {
+    let start_session_user_balance = request.execution_context.as_ref().and_then(|context| context.start_session_user_balance);
+    if start_session_user_balance.is_none() && circuit.reads_user_balance() {
+        return Err("execution_context.start_session_user_balance is required for a method that reads the user balance".to_string());
+    }
     let mut state = InMemoryStateBackend::new();
     if let Some(initial_state) = request.initial_state {
         hydrate_initial_state(&mut state, initial_state);
@@ -1231,6 +1241,7 @@ fn default_execution_context() -> ExecutionContext {
         caller_contract_id: 0,
         checkpoint_id: 0,
         nonce: 0,
+        start_session_user_balance: 0,
         user_public_key_hash: [0; 4],
         session_proof_tree_root: [0; 4],
         transaction_log: Vec::new(),
@@ -1246,6 +1257,7 @@ impl From<ExecutionContextInput> for ExecutionContext {
             caller_contract_id: value.caller_contract_id.unwrap_or(0),
             checkpoint_id: value.checkpoint_id.unwrap_or(0),
             nonce: value.nonce.unwrap_or(0),
+            start_session_user_balance: value.start_session_user_balance.unwrap_or_default(),
             user_public_key_hash: value.user_public_key_hash.unwrap_or([0; 4]),
             session_proof_tree_root: value.session_proof_tree_root.unwrap_or([0; 4]),
             transaction_log: Vec::new(),
@@ -2562,6 +2574,7 @@ mod tests {
             caller_contract_id: None,
             checkpoint_id: None,
             nonce: None,
+            start_session_user_balance: None,
             user_public_key_hash: None,
             session_proof_tree_root: None,
         });
@@ -2570,6 +2583,7 @@ mod tests {
         assert_eq!(context.caller_contract_id, 0);
         assert_eq!(context.checkpoint_id, 0);
         assert_eq!(context.nonce, 0);
+        assert_eq!(context.start_session_user_balance, 0);
         assert_eq!(context.user_public_key_hash, [0; 4]);
 
         let context = ExecutionContext::from(ExecutionContextInput {
@@ -2578,6 +2592,7 @@ mod tests {
             caller_contract_id: Some(11),
             checkpoint_id: Some(13),
             nonce: Some(17),
+            start_session_user_balance: Some(25),
             user_public_key_hash: Some([1, 2, 3, 4]),
             session_proof_tree_root: Some([5, 6, 7, 8]),
         });
@@ -2586,6 +2601,7 @@ mod tests {
         assert_eq!(context.caller_contract_id, 11);
         assert_eq!(context.checkpoint_id, 13);
         assert_eq!(context.nonce, 17);
+        assert_eq!(context.start_session_user_balance, 25);
         assert_eq!(context.user_public_key_hash, [1, 2, 3, 4]);
         assert_eq!(context.session_proof_tree_root, [5, 6, 7, 8]);
 
@@ -2648,6 +2664,20 @@ mod tests {
         assert!(result.success, "expected interpret success, got {:?}", result.error);
         let execution = result.execution_result.expect("missing execution_result");
         assert_eq!(execution["outputs"][0].as_u64(), Some(42), "execution context user_id must reach the VM: {execution}");
+    }
+
+    #[test]
+    #[serial]
+    fn interpret_source_requires_the_session_start_balance_when_read() {
+        let source = "use std::prelude::*; fn main() -> Felt { return get_user_balance(); }";
+        let missing: TestInterpretResult = serde_json::from_str(&interpret_source(source, "{}")).unwrap();
+        assert!(!missing.success);
+        assert!(missing.error.unwrap().contains("execution_context.start_session_user_balance is required"));
+
+        let request = r#"{"execution_context":{"start_session_user_balance":25}}"#;
+        let result: TestInterpretResult = serde_json::from_str(&interpret_source(source, request)).unwrap();
+        assert!(result.success, "expected interpret success, got {:?}", result.error);
+        assert_eq!(result.execution_result.unwrap()["outputs"][0].as_u64(), Some(25));
     }
 
     #[test]
