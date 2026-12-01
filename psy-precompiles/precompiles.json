@@ -14,7 +14,8 @@
         "batch_transfer_5",
         "burn",
         "private_transfer",
-        "private_claim"
+        "private_claim",
+        "claim_da_fee"
       ]
     },
     {

@@ -664,6 +664,9 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                 CheckedIntrinsicExprNode::GetCheckpointId { type_id, .. } => {
                     *type_id = self.substitute_all(*type_id, ctx)?;
                 }
+                CheckedIntrinsicExprNode::GetUserBalance { type_id, .. } => {
+                    *type_id = self.substitute_all(*type_id, ctx)?;
+                }
                 CheckedIntrinsicExprNode::GetLastNonce { type_id, .. } => {
                     *type_id = self.substitute_all(*type_id, ctx)?;
                 }

@@ -83,6 +83,10 @@ where
             parser.cursor.advance();
             parse_no_arg_intrinsic(parser, start, |loc| IntrinsicExprNode::GetCheckpointId { location: loc })
         }
+        Token::IntrinsicCtxGetUserBalance => {
+            parser.cursor.advance();
+            parse_no_arg_intrinsic(parser, start, |loc| IntrinsicExprNode::GetUserBalance { location: loc })
+        }
         Token::IntrinsicCtxGetLastNonce => {
             parser.cursor.advance();
             parse_no_arg_intrinsic(parser, start, |loc| IntrinsicExprNode::GetLastNonce { location: loc })

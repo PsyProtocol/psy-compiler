@@ -99,6 +99,8 @@ pub enum Token<'input> {
     IntrinsicCtxGetCheckpointUserRegistrationTreeRoot,
     #[token("__ctx_get_deploy_contracts_root")]
     IntrinsicCtxGetDeployContractsRoot,
+    #[token("__ctx_get_user_balance")]
+    IntrinsicCtxGetUserBalance,
     #[token("__ctx_get_last_nonce")]
     IntrinsicCtxGetLastNonce,
     #[token("__ctx_get_user_public_key_hash")]

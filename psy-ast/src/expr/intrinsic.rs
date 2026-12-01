@@ -90,6 +90,9 @@ pub enum IntrinsicExprNode {
         checkpoint_id: ExprId,
         location: Location,
     },
+    GetUserBalance {
+        location: Location,
+    },
     GetLastNonce {
         location: Location,
     },
@@ -272,6 +275,7 @@ impl IntrinsicExprNode {
             GetRegisterUsersCompleted { .. } => "__ctx_get_register_users_completed",
             GetGutasCompleted { .. } => "__ctx_get_gutas_completed",
             GetDeployContractsCompleted { .. } => "__ctx_get_deploy_contracts_completed",
+            GetUserBalance { .. } => "__ctx_get_user_balance",
             GetLastNonce { .. } => "__ctx_get_last_nonce",
             GetUserPublicKeyHash { .. } => "__ctx_get_user_public_key_hash",
             GetSessionProofTreeRoot { .. } => "__ctx_get_session_proof_tree_root",
@@ -327,6 +331,7 @@ impl IntrinsicExprNode {
             | GetRegisterUsersCompleted { location, .. }
             | GetGutasCompleted { location, .. }
             | GetDeployContractsCompleted { location, .. }
+            | GetUserBalance { location }
             | GetLastNonce { location }
             | GetUserPublicKeyHash { location }
             | GetSessionProofTreeRoot { location }

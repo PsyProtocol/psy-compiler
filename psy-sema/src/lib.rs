@@ -361,6 +361,12 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
                     location,
                 }));
             }
+            IntrinsicExprNode::GetUserBalance { location } => {
+                return Ok(CheckedExprNode::Intrinsic(CheckedIntrinsicExprNode::GetUserBalance {
+                    type_id: FELT_TYPE,
+                    location,
+                }));
+            }
             IntrinsicExprNode::GetLastNonce { location } => {
                 return Ok(CheckedExprNode::Intrinsic(CheckedIntrinsicExprNode::GetLastNonce {
                     type_id: FELT_TYPE,

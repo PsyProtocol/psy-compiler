@@ -88,6 +88,10 @@ pub fn get_gutas_completed(checkpoint_id: Felt) -> Felt {
     __ctx_get_gutas_completed(checkpoint_id)
 }
 
+pub fn get_user_balance() -> Felt {
+    __ctx_get_user_balance()
+}
+
 pub fn get_last_nonce() -> Felt {
     __ctx_get_last_nonce()
 }

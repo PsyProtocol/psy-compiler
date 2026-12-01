@@ -29,7 +29,7 @@ fn prove(function: &DPNFunctionCircuitDefinition, inputs: &[u64], expected: Opti
     let targets = builder.add_virtual_targets(inputs.len());
     let zero = builder.zero();
     let hash = HashOutTarget { elements: [zero; 4] };
-    let mut circuit = SimpleDPNBuilder::new_with_contract_ctx(targets.clone(), zero, zero, zero, zero, zero, hash, hash);
+    let mut circuit = SimpleDPNBuilder::new_with_contract_ctx(targets.clone(), zero, zero, zero, zero, zero, zero, hash, hash);
     for definition in &function.definitions { circuit.process_var_def(&mut builder, definition); }
     for assertion in &function.assertions {
         builder.connect(circuit.resolve_target(assertion.left), circuit.resolve_target(assertion.right));
