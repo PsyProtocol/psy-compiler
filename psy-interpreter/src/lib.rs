@@ -156,7 +156,7 @@ fn contract_output_from_interpret(result: &mut InterpretResult) -> anyhow::Resul
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     Ok(ContractOutput {
-        contract_code: ContractCodeDefinition { state_tree_height, functions },
+        contract_code: ContractCodeDefinition { state_tree_height, functions, map_layout_opening: None },
         circuit_definitions: std::mem::take(&mut result.compile_results),
         abi,
     })
@@ -2186,12 +2186,18 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                     } => {
                         let contract_id = self.interpret_expr(program, contract_id.clone(), ctx)?.to_felt();
                         let method_id = self.interpret_expr(program, method_id.clone(), ctx)?.to_felt();
-                        let inputs = self.interpret_expr(program, *inputs, ctx)?.to_vec();
-                        let output_size = self.calculate_type_size(type_id.clone(), ctx);
-                        let outputs =
-                            self.context
-                                .cinvoke_external_contract_function_sync(contract_id, method_id, inputs, output_size.try_into().unwrap());
-                        self.charge_materialized(Self::zero_sized_array_footprint(*type_id, ctx), None)?;
+                        let inputs = self.interpret_expr(program, *inputs, ctx)?.to_felts();
+                        let width = self.checked_type_size(*type_id, ctx, &mut HashSet::new()).ok_or_else(|| {
+                            Error::SemaError(SemaError::InvalidGenericArguments {
+                                location: *location, expected: "a concrete invoke_sync return type".into(),
+                                found: format!("{:?}", ctx.symbols[*type_id]),
+                            })
+                        })? as u64;
+                        if width > MAX_STATE_RANGE_FELTS {
+                            return Err(Error::ArrayTooLarge { length: width, limit: MAX_STATE_RANGE_FELTS, location: Some(*location) });
+                        }
+                        self.charge_materialized(width.saturating_add(Self::zero_sized_array_footprint(*type_id, ctx)), Some(*location))?;
+                        let outputs = self.context.cinvoke_external_contract_function_sync(contract_id, method_id, inputs, width as u32);
                         let value = CheckedValueRef::decode_felts(&outputs, ctx, type_id.clone());
                         self.validate_u256_limbs(&value);
                         return Ok(value);

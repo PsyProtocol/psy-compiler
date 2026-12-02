@@ -2506,3 +2506,24 @@ fn uint_plain_assignment_executes_at_every_width() {
         }
     }
 }
+
+#[test]
+fn invoke_sync_compiles_with_inferred_return_widths() {
+    let source = r#"
+        use std::prelude::*;
+        fn main(contract_id: Felt, method_id: Felt) -> Felt {
+            let first: Felt = invoke_sync(contract_id, method_id, [3]);
+            let pair: [Felt; 2] = invoke_sync(contract_id, method_id, [first]);
+            return pair[1] + first;
+        }
+    "#;
+    let Outcome::Executed(defs) = run_with(source, "invoke_sync_widths", None, &["main"], true) else {
+        panic!("invoke_sync must compile through the real DPN backend");
+    };
+    let widths = defs[0].state_commands.iter().filter_map(|cmd| match cmd {
+        psy_vm::dpn::ops::state_cmd::data::DPNStateCmd::InvokeExternalContractFunctionSync(call) => Some(call.num_outputs),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(widths, [1, 2]);
+    assert_eq!(defs[0].circuit_outputs.len(), 1);
+}

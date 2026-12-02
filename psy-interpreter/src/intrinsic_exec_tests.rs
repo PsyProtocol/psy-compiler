@@ -228,35 +228,14 @@ fn crypto_and_invoke_intrinsics_execute() {
 }
 
 #[test]
-fn invoke_sync_with_generic_return_hits_size_calculation_guard() {
-    // The std wrapper's generic return `T` is not substituted into the
-    // CheckedIntrinsicExprNode, so the runtime output-size calculation
-    // lands on a TypeVariable. Pin the guard: the deferred invoke before
-    // it executes cleanly, then the sync invoke aborts.
-    let outcome = std::panic::catch_unwind(|| {
-        exec_source(
-            "invoke_sync_generic",
-            r#"
-            use std::prelude::*;
-
-            fn main() -> Felt {
-                invoke_deferred(1, 2, [3]);
-                let result: Felt = invoke_sync(1, 2, [3]);
-                return 0;
-            }
-            "#,
-        )
-    });
-    let payload = outcome.expect_err("generic invoke_sync must hit the size-calculation guard");
-    let message = payload
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| payload.downcast_ref::<&str>().copied())
-        .unwrap_or("panic payload was not a string");
-    assert!(
-        message.contains("Unsupported type for size calculation"),
-        "unexpected failure: {message}"
-    );
+fn invoke_sync_requires_a_concrete_return_type() {
+    for (label, expr) in [("unused", "invoke_sync(1, 2, [3]);"), ("cast", "let result: u64 = invoke_sync(1, 2, [3]) as u64;")] {
+        expect_intrinsics_failure(
+            &format!("invoke_sync_{label}"),
+            &format!("use std::prelude::*; fn main() -> Felt {{ {expr} return 0; }}"),
+            "invalid generic arguments",
+        );
+    }
 }
 
 #[test]

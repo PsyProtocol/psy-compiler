@@ -13,6 +13,7 @@ use crate::{CheckedValue, ExpectedFunctionSignature, LocationIndices, ReferenceI
 pub struct TypeCheckerVisitorContext<F: Clone + From<u32> + ContextFelt, C> {
     path_stack: Vec<NodeId>,
     expected_signature_stack: Vec<ExpectedFunctionSignature>,
+    pub(crate) expected_call_result: Option<(ExprId, TypeId)>,
     pub program: Program<F>,
     pub symbols: SymbolTable<F>,
 
@@ -28,6 +29,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeCheckerVisitorContext<F, C> {
         TypeCheckerVisitorContext {
             path_stack: vec![],
             expected_signature_stack: vec![],
+            expected_call_result: None,
             program,
             symbols: SymbolTable::new(),
             reference_graph: DiGraph::new(),

@@ -1860,6 +1860,13 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
             }
         }
 
+        if let Some((expr, expected)) = ctx.expected_call_result && expr == node && !ctx.symbols[expected].is_type_variable() {
+            let result = self.substitute_all(signature.return_type, ctx)?;
+            if ctx.symbols[result].is_type_variable() && !self.unify(result, expected, ctx) {
+                return Err(Error::TypeMismatch { location: call_node.location, expected: vec![expected], found: result });
+            }
+        }
+
         let callee_expr_id = self.program.exprs.alloc_item(callee);
         let checked_expr = CheckedExprNode::Call(CheckedCallNode {
             callee: self.rewrite_expr(callee_expr_id, ctx)?,
@@ -2015,7 +2022,8 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
         // TODO: remove clone
         let cast_node = ctx.expression(node).as_cast().cloned().unwrap();
         let target_type = self.typecheck(&cast_node.target_type, ctx)?;
-        let src_expr = self.visit_expected(cast_node.value, target_type, ctx)?;
+        self.promote_integer_literals(cast_node.value, target_type, ctx);
+        let src_expr = self.visit_expr(cast_node.value, ctx)?;
         let src_type = src_expr.ty();
 
         if !(src_type.uint_width().map_or(false, |w| w != UintWidth::U32) && target_type == BOOL_TYPE)
@@ -3497,7 +3505,10 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
 
     fn visit_expected(&mut self, node: ExprId, expected: TypeId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> Result<CheckedExprNode<F>> {
         self.promote_integer_literals(node, expected, ctx);
-        self.visit_expr(node, ctx)
+        let previous = ctx.expected_call_result.replace((node, expected));
+        let result = self.visit_expr(node, ctx);
+        ctx.expected_call_result = previous;
+        result
     }
 
     // Promote a bare Felt literal when a wide uint type is expected.
