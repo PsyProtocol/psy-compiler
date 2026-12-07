@@ -209,48 +209,22 @@ impl MultisigPolicyContractRef {
         let live_cooldown = c.cooldown_checkpoints.get();
 
         let had_pending = c.effective_checkpoint.get() != 0;
-        let mut pending_paused = live_paused;
-        let mut pending_psy_limit = live_psy_limit;
-        let mut pending_usdt_limit = live_usdt_limit;
-        let mut pending_cooldown = live_cooldown;
-        if had_pending {
-            pending_paused = c.pending_paused.get();
-            pending_psy_limit = c.pending_psy_limit.get();
-            pending_usdt_limit = c.pending_usdt_limit.get();
-            pending_cooldown = c.pending_cooldown.get();
-        };
+        let pending_paused = paused;
+        let pending_psy_limit = psy_per_tx_limit;
+        let pending_usdt_limit = usdt_per_tx_limit;
+        let pending_cooldown = cooldown_checkpoints;
 
         if paused > live_paused {
             c.paused = paused;
-            pending_paused = paused;
-        } else {
-            if paused < live_paused {
-                pending_paused = paused;
-            };
         };
         if psy_per_tx_limit < live_psy_limit {
             c.psy_per_tx_limit = psy_per_tx_limit;
-            pending_psy_limit = psy_per_tx_limit;
-        } else {
-            if psy_per_tx_limit > live_psy_limit {
-                pending_psy_limit = psy_per_tx_limit;
-            };
         };
         if usdt_per_tx_limit < live_usdt_limit {
             c.usdt_per_tx_limit = usdt_per_tx_limit;
-            pending_usdt_limit = usdt_per_tx_limit;
-        } else {
-            if usdt_per_tx_limit > live_usdt_limit {
-                pending_usdt_limit = usdt_per_tx_limit;
-            };
         };
         if cooldown_checkpoints > live_cooldown {
             c.cooldown_checkpoints = cooldown_checkpoints;
-            pending_cooldown = cooldown_checkpoints;
-        } else {
-            if cooldown_checkpoints < live_cooldown {
-                pending_cooldown = cooldown_checkpoints;
-            };
         };
 
         let pending_differs = pending_paused != c.paused.get()

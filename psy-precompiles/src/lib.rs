@@ -178,6 +178,72 @@ mod tests {
     }
 
     #[test]
+    fn policy_set_params_reassert_live_cancels_pending_relaxation() {
+        const POLICY_USER_ID: u64 = 1_114_112;
+        let cid = MULTISIG_POLICY_CONTRACT_ID as u64;
+        let call_set = |state: InMemoryStateBackend, checkpoint_id: u64, inputs: &[u64]| -> InMemoryStateBackend {
+            let context = ExecutionContext {
+                user_id: POLICY_USER_ID,
+                contract_id: cid,
+                caller_contract_id: cid,
+                checkpoint_id,
+                nonce: 1,
+                start_session_user_balance: 0,
+                user_public_key_hash: [0; 4],
+                session_proof_tree_root: [0; 4],
+                transaction_log: Vec::new(),
+                transaction_stack_hash: [0; 4],
+            };
+            let mut executor = VmExecutor::new(state.clone());
+            let func = get_precompiled_contract_function_by_name("multisig_policy", "set_params").unwrap();
+            let result = executor.execute(func, &context, inputs).unwrap();
+            assert!(result.success, "set_params failed: {:?}", result.failure);
+            let mut ending = state;
+            ending.apply_overlay(executor.write_overlay());
+            ending
+        };
+        let call_get = |state: &InMemoryStateBackend| -> Vec<u64> {
+            let context = ExecutionContext {
+                user_id: POLICY_USER_ID,
+                contract_id: cid,
+                caller_contract_id: cid,
+                checkpoint_id: 1,
+                nonce: 1,
+                start_session_user_balance: 0,
+                user_public_key_hash: [0; 4],
+                session_proof_tree_root: [0; 4],
+                transaction_log: Vec::new(),
+                transaction_stack_hash: [0; 4],
+            };
+            let mut executor = VmExecutor::new(state.clone());
+            let func = get_precompiled_contract_function_by_name("multisig_policy", "get_params").unwrap();
+            let result = executor.execute(func, &context, &[]).unwrap();
+            assert!(result.success);
+            result.outputs
+        };
+
+        let mut state = InMemoryStateBackend::new();
+        state.set_slot(POLICY_USER_ID, cid, 16, 1); // version
+        state.set_slot(POLICY_USER_ID, cid, 17, 1); // paused = 1
+        state.set_slot(POLICY_USER_ID, cid, 18, 100); // psy_per_tx_limit
+        state.set_slot(POLICY_USER_ID, cid, 19, 200); // usdt_per_tx_limit
+        state.set_slot(POLICY_USER_ID, cid, 20, 10); // cooldown_checkpoints
+        state.set_slot(POLICY_USER_ID, cid, 21, 20); // loosen_delay_checkpoints
+
+        // Schedule relaxations across paused, both limits, and cooldown.
+        let state = call_set(state, 50, &[1, 0, 500, 600, 2]);
+        assert_eq!(call_get(&state), vec![2, 1, 100, 200, 10, 20, 0, 500, 600, 2, 70]);
+
+        // Re-assert live paused, usdt limit, and cooldown while keeping psy relaxation pending.
+        let state = call_set(state, 55, &[2, 1, 500, 200, 10]);
+        assert_eq!(call_get(&state), vec![3, 1, 100, 200, 10, 20, 1, 500, 200, 10, 75]);
+
+        // Re-assert all live values: every pending relaxation and effective_checkpoint clear.
+        let state = call_set(state, 60, &[3, 1, 100, 200, 10]);
+        assert_eq!(call_get(&state), vec![4, 1, 100, 200, 10, 20, 1, 100, 200, 10, 0]);
+    }
+
+    #[test]
     fn policy_artifact_and_abi_agree() {
         let artifact: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/multisig_policy.json"))).unwrap();
         let abi: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/multisig_policy.abi.json"))).unwrap();

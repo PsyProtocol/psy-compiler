@@ -96,3 +96,59 @@ fn test_cross_token_cooldown_takes_max() {
     assert_eq(cooldown_satisfied(last, 3, 11), false, "alternating tokens must not bypass the cooldown");
     assert_eq(cooldown_satisfied(last, 3, 12), true, "cooldown passes from the later token's withdrawal");
 }
+
+fn reassert_live_cancels_pending(
+    live_paused: Felt,
+    live_psy_limit: Felt,
+    live_usdt_limit: Felt,
+    live_cooldown: Felt,
+    paused: Felt,
+    psy_per_tx_limit: Felt,
+    usdt_per_tx_limit: Felt,
+    cooldown_checkpoints: Felt,
+) -> bool {
+    let mut next_paused = live_paused;
+    let mut next_psy = live_psy_limit;
+    let mut next_usdt = live_usdt_limit;
+    let mut next_cooldown = live_cooldown;
+    if paused > live_paused {
+        next_paused = paused;
+    };
+    if psy_per_tx_limit < live_psy_limit {
+        next_psy = psy_per_tx_limit;
+    };
+    if usdt_per_tx_limit < live_usdt_limit {
+        next_usdt = usdt_per_tx_limit;
+    };
+    if cooldown_checkpoints > live_cooldown {
+        next_cooldown = cooldown_checkpoints;
+    };
+    paused != next_paused
+        || psy_per_tx_limit != next_psy
+        || usdt_per_tx_limit != next_usdt
+        || cooldown_checkpoints != next_cooldown
+}
+
+#[test]
+fn test_reasserting_live_values_cancels_pending_relaxations() {
+    assert_eq(
+        reassert_live_cancels_pending(1, 100, 200, 10, 0, 100, 200, 10),
+        true,
+        "scheduled unpause marks pending_differs",
+    );
+    assert_eq(
+        reassert_live_cancels_pending(1, 100, 200, 10, 1, 100, 200, 10),
+        false,
+        "reasserting live paused/limits/cooldown clears pending relaxations",
+    );
+    assert_eq(
+        reassert_live_cancels_pending(1, 100, 200, 10, 1, 500, 200, 10),
+        true,
+        "reasserting live paused while loosening psy limit keeps only psy pending",
+    );
+    assert_eq(
+        reassert_live_cancels_pending(0, 100, 200, 10, 0, 100, 200, 3),
+        true,
+        "shorter cooldown marks pending_differs",
+    );
+}
