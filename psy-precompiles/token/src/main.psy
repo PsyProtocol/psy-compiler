@@ -333,17 +333,29 @@ impl PsyTokenContractRef {
             r1,
         ]);
         assert(Self::eq_hash(shield_address, expected_shield_address), "shield address mismatch");
+        assert(source_chain_index < 256, "source chain index out of range (0-255)");
+        let deposit_root_limbs = transmute::<[u32; 8]>(deposit_root);
+        assert(!Self::eq_u32x8(deposit_root_limbs, Self::zero_u32x8()), "deposit root cannot be zero");
         let deposit_tree = PsyDepositTreeContractRef::new(ContractMetadata::new(
             Self::deposit_tree_contract_id(),
             Self::deposit_tree_user_id(),
         ));
         let deposit_root_hash = Self::u256_to_hash(deposit_root);
-        let deposit_root_limbs = transmute::<[u32; 8]>(deposit_root);
         let known_key: Hash = hash([
             deposit_root_limbs[0] as Felt, deposit_root_limbs[1] as Felt, deposit_root_limbs[2] as Felt, deposit_root_limbs[3] as Felt,
             deposit_root_limbs[4] as Felt, deposit_root_limbs[5] as Felt, deposit_root_limbs[6] as Felt, deposit_root_limbs[7] as Felt,
         ]);
-        let known: bool = deposit_tree.known_roots.contains_ns_other(source_chain_index, known_key);
+        let latest_root = deposit_tree.chain_roots[source_chain_index].get();
+        let latest_root_limbs = transmute::<[u32; 8]>(latest_root);
+        let mut known: bool = Self::eq_u32x8(latest_root_limbs, deposit_root_limbs);
+        let recent_roots: [Hash; 32] = deposit_tree.recent_roots[source_chain_index].get();
+        for i in 0u32..32u32 {
+            let entry = recent_roots[i as Felt];
+            let entry_nonzero = entry[0] != 0 || entry[1] != 0 || entry[2] != 0 || entry[3] != 0;
+            if entry_nonzero && Self::eq_hash(entry, known_key) {
+                known = true;
+            };
+        }
         assert(known, "deposit root is not known");
 
         let preimage = ShieldClaimPublicInputsPreimage {

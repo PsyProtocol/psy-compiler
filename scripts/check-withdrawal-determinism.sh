@@ -18,7 +18,7 @@ for run in 1 2 3; do
     cd "$dir"
     DARGO_STD_PATH="$root/psy-std/std.psy" "$compiler" compile \
       --contract-name=PsyWithdrawalTreeContractRef \
-      --method-names set_chain_root get_root get_chain_root append_leaf \
+      --method-names get_root get_chain_root \
       append_withdrawal batch_append_withdrawals_2 batch_append_withdrawals_5 \
       >compile.log 2>&1
   ) || { echo "Compilation failed; see $dir/compile.log" >&2; exit 1; }

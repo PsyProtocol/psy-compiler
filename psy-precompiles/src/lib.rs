@@ -358,6 +358,52 @@ mod tests {
         if !faucet_methods.is_empty() {
             assert!(faucet_methods.contains(&"faucet".to_string()));
         }
+
+        let withdrawal_methods = list_contract_methods("withdrawal_tree");
+        assert!(!withdrawal_methods.contains(&"set_chain_root".to_string()));
+        assert!(!withdrawal_methods.contains(&"append_leaf".to_string()));
+        assert_eq!(
+            withdrawal_methods,
+            vec![
+                "get_root".to_string(),
+                "get_chain_root".to_string(),
+                "append_withdrawal".to_string(),
+                "batch_append_withdrawals_2".to_string(),
+                "batch_append_withdrawals_5".to_string(),
+            ]
+        );
+        assert!(get_precompiled_contract_function_by_name("withdrawal_tree", "set_chain_root").is_none());
+        assert!(get_precompiled_contract_function_by_name("withdrawal_tree", "append_leaf").is_none());
+        assert_eq!(
+            get_precompiled_contract_function_by_name("withdrawal_tree", "get_root")
+                .expect("get_root must stay compiled")
+                .method_id,
+            2_916_128_730
+        );
+        assert_eq!(
+            get_precompiled_contract_function_by_name("withdrawal_tree", "get_chain_root")
+                .expect("get_chain_root must stay compiled")
+                .method_id,
+            1_011_075_378
+        );
+        assert_eq!(
+            get_precompiled_contract_function_by_name("withdrawal_tree", "append_withdrawal")
+                .expect("append_withdrawal must stay compiled")
+                .method_id,
+            2_140_131_902
+        );
+        assert_eq!(
+            get_precompiled_contract_function_by_name("withdrawal_tree", "batch_append_withdrawals_2")
+                .expect("batch_append_withdrawals_2 must stay compiled")
+                .method_id,
+            4_283_677_324
+        );
+        assert_eq!(
+            get_precompiled_contract_function_by_name("withdrawal_tree", "batch_append_withdrawals_5")
+                .expect("batch_append_withdrawals_5 must stay compiled")
+                .method_id,
+            961_124_698
+        );
     }
 
     #[test]
@@ -461,6 +507,189 @@ mod tests {
         let (ok_z1, zero_cd) = run_withdraw(&zero_cd, "token", TOKEN_CID, PSY_L1_ADDR, 0, 8);
         assert!(ok_z1, "first cp=0 withdraw with cooldown=0 must succeed");
         assert!(run_withdraw(&zero_cd, "token", TOKEN_CID, PSY_L1_ADDR, 0, 9).0, "repeat cp=0 withdraw with cooldown=0 must succeed");
+    }
+
+    #[test]
+    fn deposit_tree_ring_buffer_wraps_preserves_idempotency_and_batches_once() {
+        const BRIDGE_USER_ID: u64 = 524288;
+        const DEPOSIT_CID: u64 = 2;
+        const TOKEN_CID: u64 = 0;
+        const USDT_CID: u64 = 4;
+
+        let make_ctx = |user_id: u64, contract_id: u64| ExecutionContext {
+            user_id,
+            contract_id,
+            caller_contract_id: contract_id,
+            checkpoint_id: 10,
+            nonce: 1,
+            start_session_user_balance: 0,
+            user_public_key_hash: [0; 4],
+            session_proof_tree_root: [0; 4],
+            transaction_log: vec![],
+            transaction_stack_hash: [0; 4],
+        };
+
+        let root_for = |n: u64| -> [u64; 8] { [0, 0, 0, 0, 0, 0, 1, n] };
+
+        let set_chain_root_fn = get_precompiled_contract_function_by_name("deposit_tree", "set_chain_root").unwrap();
+        let is_known_root_fn = get_precompiled_contract_function_by_name("deposit_tree", "is_known_root").unwrap();
+        let batch_2_fn = get_precompiled_contract_function_by_name("deposit_tree", "batch_append_deposits_2").unwrap();
+        let get_chain_root_fn = get_precompiled_contract_function_by_name("deposit_tree", "get_chain_root").unwrap();
+
+        let bridge_ctx = make_ctx(BRIDGE_USER_ID, DEPOSIT_CID);
+        let mut state = InMemoryStateBackend::new();
+
+        // Push 40 distinct roots on chain 1 (> 32 ring capacity) to prove wrap-around never bricks (#575).
+        for n in 1u64..=40u64 {
+            let mut inputs = vec![1u64, n];
+            inputs.extend_from_slice(&root_for(n));
+            let mut vm = VmExecutor::new(state.clone());
+            let res = vm.execute(set_chain_root_fn, &bridge_ctx, &inputs).unwrap();
+            assert!(res.success, "set_chain_root #{n} failed: {:?}", res.failure);
+            state = vm.apply_writes_to_state();
+        }
+
+        let check_known = |state: &InMemoryStateBackend, chain: u64, root: [u64; 8]| -> u64 {
+            let mut inputs = vec![chain];
+            inputs.extend_from_slice(&root);
+            let mut vm = VmExecutor::new(state.clone());
+            let res = vm.execute(is_known_root_fn, &bridge_ctx, &inputs).unwrap();
+            assert!(res.success, "is_known_root failed: {:?}", res.failure);
+            res.outputs[0]
+        };
+
+        // Roots 9..=40 are in the 32-slot ring; roots 1..=8 were evicted; zero & other chain are unknown.
+        for n in 9u64..=40u64 {
+            assert_eq!(check_known(&state, 1, root_for(n)), 1, "root #{n} should be known");
+        }
+        for n in 1u64..=8u64 {
+            assert_eq!(check_known(&state, 1, root_for(n)), 0, "evicted root #{n} should be unknown");
+        }
+        assert_eq!(check_known(&state, 1, [0; 8]), 0, "zero root must never be known");
+        assert_eq!(check_known(&state, 2, root_for(40)), 0, "chain 1 root must not leak to chain 2");
+
+        // Idempotent replay of (total_count=40, root_40) 35 times must succeed and MUST NOT evict root #9.
+        for _ in 0..35 {
+            let mut inputs = vec![1u64, 40u64];
+            inputs.extend_from_slice(&root_for(40));
+            let mut vm = VmExecutor::new(state.clone());
+            let res = vm.execute(set_chain_root_fn, &bridge_ctx, &inputs).unwrap();
+            assert!(res.success, "idempotent replay failed: {:?}", res.failure);
+            state = vm.apply_writes_to_state();
+        }
+        assert_eq!(check_known(&state, 1, root_for(9)), 1, "idempotent retries must not evict root #9");
+
+        // Unchanged total_count with a different root must fail closed.
+        let mut mismatch_inputs = vec![1u64, 40u64];
+        mismatch_inputs.extend_from_slice(&root_for(999));
+        let mut vm = VmExecutor::new(state.clone());
+        let mismatch = vm.execute(set_chain_root_fn, &bridge_ctx, &mismatch_inputs).unwrap();
+        assert!(!mismatch.success);
+        assert_eq!(mismatch.failure.unwrap().message, "root mismatch for unchanged count");
+
+        // Zero chain root must be rejected.
+        let mut zero_inputs = vec![1u64, 41u64];
+        zero_inputs.extend_from_slice(&[0; 8]);
+        let mut vm = VmExecutor::new(state.clone());
+        let zero_res = vm.execute(set_chain_root_fn, &bridge_ctx, &zero_inputs).unwrap();
+        assert!(!zero_res.success);
+        assert_eq!(zero_res.failure.unwrap().message, "chain root cannot be zero");
+
+        // batch_append_deposits_2 on chain 2 records only the final batch root (head advances by 1, not 2).
+        let leaf1 = [0u64, 0, 0, 0, 0, 0, 2, 1];
+        let leaf2 = [0u64, 0, 0, 0, 0, 0, 2, 2];
+        let mut batch_inputs = vec![2u64, 2u64];
+        batch_inputs.extend_from_slice(&leaf1);
+        batch_inputs.extend_from_slice(&leaf2);
+        let mut vm = VmExecutor::new(state.clone());
+        let batch_res = vm.execute(batch_2_fn, &bridge_ctx, &batch_inputs).unwrap();
+        assert!(batch_res.success, "batch_append_deposits_2 failed: {:?}", batch_res.failure);
+        state = vm.apply_writes_to_state();
+        // recent_root_heads starts at felt offset 71948; chain 2 head is at 71948 + 2 = 71950.
+        assert_eq!(state.get_contract_slot(BRIDGE_USER_ID, DEPOSIT_CID, 71950).unwrap(), 1);
+        let mut vm = VmExecutor::new(state.clone());
+        let final_root_out = vm.execute(get_chain_root_fn, &bridge_ctx, &[2u64]).unwrap();
+        assert!(final_root_out.success);
+        let final_root: [u64; 8] = final_root_out.outputs.try_into().unwrap();
+        assert_eq!(check_known(&state, 2, final_root), 1, "final batch root must be known");
+
+        // Compute hash([user_id, 1337, r0, r1]) directly through VmExecutor's HashNoPad op.
+        let poseidon_hash_4 = |inputs: [u64; 4]| -> [u64; 4] {
+            use psy_vm::dpn::ops::op_types::{
+                encode_indexed_op_id, DPNBuiltInDataType, DPNIndexedVarDef, DPNOpType,
+            };
+            let t = |i: usize| encode_indexed_op_id(DPNBuiltInDataType::Target, i);
+            let h = |i: usize| encode_indexed_op_id(DPNBuiltInDataType::HashOut, i);
+            let mut definitions = vec![DPNIndexedVarDef {
+                data_type: DPNBuiltInDataType::HashOut,
+                index: 0,
+                op_type: DPNOpType::HashNoPad,
+                inputs: vec![t(0), t(1), t(2), t(3)],
+            }];
+            for i in 0..4usize {
+                definitions.push(DPNIndexedVarDef {
+                    data_type: DPNBuiltInDataType::Target,
+                    index: 4 + i,
+                    op_type: DPNOpType::Constant,
+                    inputs: vec![i as u64],
+                });
+                definitions.push(DPNIndexedVarDef {
+                    data_type: DPNBuiltInDataType::Target,
+                    index: 8 + i,
+                    op_type: DPNOpType::TargetAt,
+                    inputs: vec![h(0), t(4 + i)],
+                });
+            }
+            let def = psy_vm::dpn::vm::def::DPNFunctionCircuitDefinition {
+                name: "hash4".to_string(),
+                method_id: 0,
+                circuit_inputs: vec![t(0), t(1), t(2), t(3)],
+                circuit_outputs: vec![t(8), t(9), t(10), t(11)],
+                assertions: vec![],
+                events: vec![],
+                definitions,
+                state_commands: vec![],
+                state_command_resolution_indices: vec![],
+            };
+            let mut vm = VmExecutor::new(InMemoryStateBackend::new());
+            let out = vm.execute(&def, &bridge_ctx, &inputs).unwrap();
+            assert!(out.success);
+            out.outputs.try_into().unwrap()
+        };
+
+        // Cross-contract check: both token and usdt_token claim_deposit recognize ring-buffered roots
+        // and reject evicted/zero roots before reaching ShieldClaimProof verification.
+        let claim_error = |contract_name: &str, contract_id: u64, root: [u64; 8]| -> String {
+            let fn_def = get_precompiled_contract_function_by_name(contract_name, "claim_deposit").unwrap();
+            let user_id = 77u64;
+            let ctx = make_ctx(user_id, contract_id);
+            let r0 = 11u64;
+            let r1 = 22u64;
+            let shield_addr = poseidon_hash_4([user_id, 1337, r0, r1]);
+            let mut inputs = Vec::with_capacity(105);
+            inputs.extend_from_slice(&[1, 2, 3, 4]); // nullifier_hash
+            inputs.extend_from_slice(&shield_addr); // shield_address
+            inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]); // token_address
+            inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 10]); // amount = 10
+            inputs.push(1); // source_chain_index = 1
+            inputs.extend_from_slice(&root); // deposit_root
+            inputs.extend_from_slice(&[5, 6, 7, 8]); // note_commitment
+            inputs.push(0); // deposit_index
+            inputs.push(r0);
+            inputs.push(r1);
+            inputs.extend(std::iter::repeat(0u64).take(65)); // dummy ShieldClaimProof
+            let mut vm = VmExecutor::new(state.clone());
+            let res = vm.execute(fn_def, &ctx, &inputs).unwrap();
+            assert!(!res.success);
+            res.failure.unwrap().message
+        };
+
+        for (name, cid) in [("token", TOKEN_CID), ("usdt_token", USDT_CID)] {
+            assert_eq!(claim_error(name, cid, [0; 8]), "deposit root cannot be zero");
+            assert_eq!(claim_error(name, cid, root_for(1)), "deposit root is not known");
+            let known_msg = claim_error(name, cid, root_for(9));
+            assert_ne!(known_msg, "deposit root is not known", "{name} must accept ring root #9");
+        }
     }
 
     #[test]

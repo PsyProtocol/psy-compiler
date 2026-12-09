@@ -53,10 +53,8 @@
       "path": "withdrawal_tree",
       "contract_name": "PsyWithdrawalTreeContractRef",
       "method_names": [
-        "set_chain_root",
         "get_root",
         "get_chain_root",
-        "append_leaf",
         "append_withdrawal",
         "batch_append_withdrawals_2",
         "batch_append_withdrawals_5"
