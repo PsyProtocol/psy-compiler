@@ -347,7 +347,7 @@ mod tests {
         }
 
         if !usdt_methods.is_empty() {
-            assert!(usdt_methods.contains(&"mint".to_string()));
+            assert!(!usdt_methods.contains(&"mint".to_string()));
         }
 
         if !token_methods.is_empty() {
@@ -358,6 +358,109 @@ mod tests {
         if !faucet_methods.is_empty() {
             assert!(faucet_methods.contains(&"faucet".to_string()));
         }
+    }
+
+    #[test]
+    fn token_and_usdt_cp0_withdrawal_enforces_cooldown_and_usdt_omits_mint() {
+        assert!(get_precompiled_contract_function_by_name("usdt_token", "mint").is_none());
+
+        const POLICY_USER_ID: u64 = 1_114_112;
+        const WITHDRAWER_ID: u64 = 42;
+        const TOKEN_CID: u64 = 0;
+        const POLICY_CID: u64 = 1;
+        const USDT_CID: u64 = 4;
+        const PSY_L1_ADDR: [u64; 8] = [0, 0, 0, 1, 2, 3, 4, 5];
+        const USDT_L1_ADDR: [u64; 8] = [0, 0, 0, 6, 7, 8, 9, 10];
+        const RECIPIENT: [u64; 8] = [0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+
+        let mut state = InMemoryStateBackend::new();
+        state.set_slot(POLICY_USER_ID, POLICY_CID, 16, 1); // version
+        state.set_slot(POLICY_USER_ID, POLICY_CID, 17, 0); // paused = 0
+        state.set_slot(POLICY_USER_ID, POLICY_CID, 18, 1_000); // psy_per_tx_limit
+        state.set_slot(POLICY_USER_ID, POLICY_CID, 19, 1_000); // usdt_per_tx_limit
+        state.set_slot(POLICY_USER_ID, POLICY_CID, 20, 5); // cooldown_checkpoints = 5
+        state.set_slot(POLICY_USER_ID, POLICY_CID, 21, 10); // loosen_delay_checkpoints
+        state.set_slot(WITHDRAWER_ID, TOKEN_CID, 0, 500);
+        state.set_slot(WITHDRAWER_ID, USDT_CID, 0, 500);
+
+        let set_mapping = |state: InMemoryStateBackend, version: u64, l2_cid: u64, l1_addr: [u64; 8]| -> InMemoryStateBackend {
+            let ctx = ExecutionContext {
+                user_id: POLICY_USER_ID,
+                contract_id: POLICY_CID,
+                caller_contract_id: POLICY_CID,
+                checkpoint_id: 0,
+                nonce: 1,
+                start_session_user_balance: 0,
+                user_public_key_hash: [0; 4],
+                session_proof_tree_root: [0; 4],
+                transaction_log: Vec::new(),
+                transaction_stack_hash: [0; 4],
+            };
+            let mut inputs = vec![version, 0, l2_cid];
+            inputs.extend_from_slice(&l1_addr);
+            let mut exec = VmExecutor::new(state.clone());
+            let func = get_precompiled_contract_function_by_name("multisig_policy", "set_chain_mapping").unwrap();
+            let res = exec.execute(func, &ctx, &inputs).unwrap();
+            assert!(res.success, "set_chain_mapping failed: {:?}", res.failure);
+            let mut next = state;
+            next.apply_overlay(exec.write_overlay());
+            next
+        };
+
+        state = set_mapping(state, 1, TOKEN_CID, PSY_L1_ADDR);
+        state = set_mapping(state, 2, USDT_CID, USDT_L1_ADDR);
+
+        let run_withdraw = |state: &InMemoryStateBackend, contract: &str, cid: u64, l1_addr: [u64; 8], cp: u64, nonce_lo: u64| -> (bool, InMemoryStateBackend) {
+            let ctx = ExecutionContext {
+                user_id: WITHDRAWER_ID,
+                contract_id: cid,
+                caller_contract_id: cid,
+                checkpoint_id: cp,
+                nonce: nonce_lo,
+                start_session_user_balance: 0,
+                user_public_key_hash: [0; 4],
+                session_proof_tree_root: [0; 4],
+                transaction_log: Vec::new(),
+                transaction_stack_hash: [0; 4],
+            };
+            let mut inputs = vec![0]; // destination_chain_index = 0
+            inputs.extend_from_slice(&l1_addr);
+            inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 10]); // amount = 10
+            inputs.extend_from_slice(&RECIPIENT);
+            inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, nonce_lo]);
+            let mut exec = VmExecutor::new(state.clone());
+            let func = get_precompiled_contract_function_by_name(contract, "withdraw").unwrap();
+            let res = exec.execute(func, &ctx, &inputs).unwrap();
+            let mut next = state.clone();
+            if res.success {
+                next.apply_overlay(exec.write_overlay());
+            }
+            (res.success, next)
+        };
+
+        // First withdrawal at checkpoint 0 succeeds and records `0 + 1 = 1`.
+        let (ok0, state) = run_withdraw(&state, "token", TOKEN_CID, PSY_L1_ADDR, 0, 1);
+        assert!(ok0, "first withdrawal at cp=0 must succeed");
+
+        // Second withdrawal at cp=0 or cp=4 must fail cooldown on both PSY and USDT (#557).
+        assert!(!run_withdraw(&state, "token", TOKEN_CID, PSY_L1_ADDR, 0, 2).0, "repeat cp=0 PSY withdraw must fail cooldown");
+        assert!(!run_withdraw(&state, "usdt_token", USDT_CID, USDT_L1_ADDR, 0, 3).0, "cross-token cp=0 USDT withdraw must fail cooldown");
+        assert!(!run_withdraw(&state, "usdt_token", USDT_CID, USDT_L1_ADDR, 4, 4).0, "cp=4 USDT withdraw before cooldown=5 must fail");
+
+        // At cp=5 (`5 + 1 >= 1 + 5`), USDT withdrawal succeeds and records `5 + 1 = 6`.
+        let (ok5, state) = run_withdraw(&state, "usdt_token", USDT_CID, USDT_L1_ADDR, 5, 5);
+        assert!(ok5, "cp=5 USDT withdraw at cooldown boundary must succeed");
+        assert!(!run_withdraw(&state, "token", TOKEN_CID, PSY_L1_ADDR, 9, 6).0, "cp=9 PSY withdraw before cp=10 must fail");
+        assert!(run_withdraw(&state, "token", TOKEN_CID, PSY_L1_ADDR, 10, 7).0, "cp=10 PSY withdraw must succeed");
+
+        // Zero cooldown allows immediate repeat even at checkpoint 0 (`0 + 1 >= 1 + 0`).
+        let mut zero_cd = state;
+        zero_cd.set_slot(POLICY_USER_ID, POLICY_CID, 20, 0);
+        zero_cd.set_slot(WITHDRAWER_ID, TOKEN_CID, 1, 0);
+        zero_cd.set_slot(WITHDRAWER_ID, USDT_CID, 1, 0);
+        let (ok_z1, zero_cd) = run_withdraw(&zero_cd, "token", TOKEN_CID, PSY_L1_ADDR, 0, 8);
+        assert!(ok_z1, "first cp=0 withdraw with cooldown=0 must succeed");
+        assert!(run_withdraw(&zero_cd, "token", TOKEN_CID, PSY_L1_ADDR, 0, 9).0, "repeat cp=0 withdraw with cooldown=0 must succeed");
     }
 
     #[test]

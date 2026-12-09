@@ -102,8 +102,9 @@ struct ShieldClaimPublicInputsPreimage {
 #[derive(Storage)]
 pub struct USDTTokenContract {
     pub balance: Felt,
-    // Slot 1 was `reserved_1`; it now records the checkpoint id of the user's
-    // most recent withdrawal for the per-user cooldown. Offset must stay 1.
+    // Slot 1 was `reserved_1`; it now records `checkpoint_id + 1` of the user's
+    // most recent withdrawal (`0` = never withdrew) for the per-user cooldown.
+    // Offset must stay 1.
     pub last_withdrawal_checkpoint: Felt,
     // Reserved to preserve the deployed storage layout.
     pub reserved_2: Felt,
@@ -262,9 +263,11 @@ impl USDTTokenContractRef {
         if psy_last_withdrawal > own_last_withdrawal {
             last_withdrawal = psy_last_withdrawal;
         };
+        // Stored as `checkpoint + 1` so `0` unambiguously means "never withdrew"
+        // and checkpoint `0` withdrawals still enforce cooldown (#557).
         if last_withdrawal != 0 {
             assert(
-                current_checkpoint >= last_withdrawal + cooldown,
+                current_checkpoint + 1 >= last_withdrawal + cooldown,
                 "withdrawal cooldown active",
             );
         };
@@ -276,7 +279,7 @@ impl USDTTokenContractRef {
         assert(!c.state_map.contains_ns(6, record_key), "nonce already used for withdrawal");
 
         c.balance = current_balance - amount_felt;
-        c.last_withdrawal_checkpoint = current_checkpoint;
+        c.last_withdrawal_checkpoint = current_checkpoint + 1;
 
         let sender_user_id = get_user_id();
         let amount_limbs = transmute::<[u32; 8]>(amount);
@@ -412,18 +415,6 @@ impl USDTTokenContractRef {
         };
         event_data.emit();
 
-    }
-
-    #[contract_method]
-    pub fn mint(amount: Felt) {
-        let deployer: Felt = get_contract_deployer(get_contract_id());
-        assert(deployer == get_user_id(), "only deployer can mint");
-
-        let c = USDTTokenContractRef::new(ContractMetadata::current());
-        let current_balance = c.balance.get();
-        let new_balance = current_balance + amount;
-        assert(new_balance > current_balance, "balance overflow");
-        c.balance = new_balance;
     }
 
     #[contract_method]

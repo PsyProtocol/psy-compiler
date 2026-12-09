@@ -38,13 +38,13 @@ fn effective_value(live: Felt, pending: Felt, effective_checkpoint: Felt, curren
     value
 }
 
-// Mirrors the withdraw cooldown gate: 0 is the "never withdrew" sentinel and
-// skips the check entirely.
+// Mirrors the withdraw cooldown gate: stored as `checkpoint_id + 1` so `0` is
+// the "never withdrew" sentinel and checkpoint 0 still enforces cooldown.
 fn cooldown_satisfied(last_withdrawal: Felt, cooldown: Felt, current_checkpoint: Felt) -> bool {
     if last_withdrawal == 0 {
         true
     } else {
-        current_checkpoint >= last_withdrawal + cooldown
+        current_checkpoint + 1 >= last_withdrawal + cooldown
     }
 }
 
@@ -80,15 +80,19 @@ fn test_pending_maturity_selection() {
 #[test]
 fn test_cooldown_gate() {
     assert_eq(cooldown_satisfied(0, 10, 0), true, "sentinel 0 means the user never withdrew");
-    assert_eq(cooldown_satisfied(10, 3, 12), false, "cooldown must block before last + cooldown");
-    assert_eq(cooldown_satisfied(10, 3, 13), true, "cooldown must pass at last + cooldown");
-    assert_eq(cooldown_satisfied(10, 0, 10), true, "zero cooldown passes immediately");
+    assert_eq(cooldown_satisfied(1, 5, 0), false, "checkpoint 0 withdrawal (stored as 1) must still enforce cooldown");
+    assert_eq(cooldown_satisfied(1, 5, 4), false, "cooldown blocks before checkpoint 5");
+    assert_eq(cooldown_satisfied(1, 5, 5), true, "cooldown passes at checkpoint 5");
+    assert_eq(cooldown_satisfied(1, 0, 0), true, "zero cooldown passes immediately at checkpoint 0");
+    assert_eq(cooldown_satisfied(11, 3, 12), false, "cooldown must block before last + cooldown");
+    assert_eq(cooldown_satisfied(11, 3, 13), true, "cooldown must pass at last + cooldown");
+    assert_eq(cooldown_satisfied(11, 0, 10), true, "zero cooldown passes immediately");
 }
 
 #[test]
 fn test_cross_token_cooldown_takes_max() {
-    let psy_last: Felt = 4;
-    let usdt_last: Felt = 9;
+    let psy_last: Felt = 5;  // withdrew at cp 4
+    let usdt_last: Felt = 10; // withdrew at cp 9
     let mut last = psy_last;
     if usdt_last > psy_last {
         last = usdt_last;

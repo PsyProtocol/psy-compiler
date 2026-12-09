@@ -69,7 +69,6 @@
       "method_names": [
         "withdraw",
         "claim_deposit",
-        "mint",
         "transfer",
         "claim",
         "batch_transfer_2",
