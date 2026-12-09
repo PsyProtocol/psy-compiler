@@ -2137,10 +2137,9 @@ fn bit_intrinsics_out_of_domain_fail_cleanly() {
 
 /// Exact in-domain boundaries of the bit intrinsics, deterministically:
 /// 2^n - 1 must decompose to all ones and its weighted fold must rebuild
-/// the value. Width 64 is covered separately: its all-ones value 2^64 - 1
-/// is NOT a canonical felt (p = 2^64 - 2^32 + 1) — the frontend reduces
-/// the literal mod p before splitting, so u64::MAX yields the bits of
-/// u64::MAX - p, and p - 1 (bits 32..63) is the largest canonical felt.
+/// the value. Width 64 is covered separately: p - 1 (p = 2^64 - 2^32 + 1)
+/// is the largest canonical felt, whereas an unsuffixed u64::MAX literal in a
+/// Felt position must be rejected rather than silently reduced mod p (#530).
 #[test]
 fn bit_intrinsics_exact_boundaries_match_native() {
     for n in [1u64, 4, 8, 31, 32, 63] {
@@ -2161,21 +2160,30 @@ fn bit_intrinsics_exact_boundaries_match_native() {
         crypto_expect(0, "sum_all_ones", &src_sum, &[sum_bits_mirror(&bits)]);
     }
     let p = GOLDILOCKS_P as u64;
-    for (label, value) in [("u64_max_reduced", u64::MAX), ("p_minus_1", p - 1)] {
-        let canonical = if value >= p { value - p } else { value };
-        let bits = split_bits_mirror(canonical, 64).expect("canonical felt fits 64 bits");
-        let src_bits = format!(
-            "use std::prelude::*;\n\nfn main() -> [Felt; 64] {{\n    \
-             let bits: [Felt; 64] = split_bits({value}, 64);\n    \
-             return bits;\n}}\n"
-        );
-        crypto_expect(0, label, &src_bits, &bits);
-        let src_sum = format!(
-            "use std::prelude::*;\n\nfn main() -> Felt {{\n    \
-             let bits: [Felt; 64] = split_bits({value}, 64);\n    \
-             return sum_bits(bits);\n}}\n"
-        );
-        crypto_expect(0, label, &src_sum, &[sum_bits_mirror(&bits)]);
+    let max_felt = p - 1;
+    let bits = split_bits_mirror(max_felt, 64).expect("canonical felt fits 64 bits");
+    let src_bits = format!(
+        "use std::prelude::*;\n\nfn main() -> [Felt; 64] {{\n    \
+         let bits: [Felt; 64] = split_bits({max_felt}, 64);\n    \
+         return bits;\n}}\n"
+    );
+    crypto_expect(0, "p_minus_1", &src_bits, &bits);
+    let src_sum = format!(
+        "use std::prelude::*;\n\nfn main() -> Felt {{\n    \
+         let bits: [Felt; 64] = split_bits({max_felt}, 64);\n    \
+         return sum_bits(bits);\n}}\n"
+    );
+    crypto_expect(0, "p_minus_1", &src_sum, &[sum_bits_mirror(&bits)]);
+
+    let src_overflow = format!(
+        "use std::prelude::*;\n\nfn main() -> [Felt; 64] {{\n    \
+         let bits: [Felt; 64] = split_bits({}, 64);\n    \
+         return bits;\n}}\n",
+        u64::MAX
+    );
+    match psy_run(&src_overflow, &[]) {
+        PsyOutcome::Errored(msg) if msg.contains("IntegerLiteralOutOfRange") => {}
+        other => panic!("expected IntegerLiteralOutOfRange typecheck error for u64::MAX Felt literal, got {other:?}"),
     }
 }
 

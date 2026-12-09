@@ -314,6 +314,7 @@ impl<'a> StorageProcessor<'a> {
                         let capacity = felt.get_u64();
                         (capacity > 0).then_some(capacity)
                     }
+                    ExprNode::Value(ValueNode::IntLiteral(capacity, _)) => (*capacity > 0).then_some(*capacity),
                     _ => None,
                 }
             }

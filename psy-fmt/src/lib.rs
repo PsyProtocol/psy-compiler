@@ -327,6 +327,7 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
         let node = ctx.expression(expr_id).as_value().unwrap().clone();
         Ok(match node {
             ValueNode::Felt(f, _) => format!("{:?}", f),
+            ValueNode::IntLiteral(n, _) => n.to_string(),
             ValueNode::Bool(b, _) => format!("{:?}", b),
             // Narrow widths zero-pad the high limbs, so the 8-limb display is
             // value-preserving for every width.

@@ -2506,3 +2506,68 @@ fn uint_plain_assignment_executes_at_every_width() {
         }
     }
 }
+
+#[test]
+fn unsuffixed_u64_max_promotes_to_wide_uint_without_goldilocks_wraparound() {
+    for (ty, expected_limbs) in [
+        ("u64", vec![u32::MAX as u64, u32::MAX as u64]),
+        ("u128", vec![u32::MAX as u64, u32::MAX as u64, 0, 0]),
+        ("u256", vec![u32::MAX as u64, u32::MAX as u64, 0, 0, 0, 0, 0, 0]),
+    ] {
+        let source = format!(
+            r#"
+            const FULL_MASK: {ty} = 0xffffffffffffffff;
+            fn id(v: {ty}) -> {ty} {{ v }}
+            fn main() -> {ty} {{
+                let a: {ty} = 0xffffffffffffffff;
+                let mut b: {ty} = 0;
+                b = 0xffffffffffffffff;
+                let c: {ty} = 0xffffffffffffffff as {ty};
+                let d: {ty} = id(0xffffffffffffffff);
+                assert_eq(a, FULL_MASK, "let vs const");
+                assert_eq(b, c, "assign vs cast");
+                assert_eq(d, 0xffffffffffffffff, "rhs literal eq");
+                assert_eq(0xffffffffffffffff, d, "lhs literal eq");
+                let pair: ({ty}, {ty}) = (0xffffffffffffffff, 18446744069414584321);
+                assert_eq(pair.0, a, "tuple promotion");
+                assert_eq(pair.1, 18446744069414584321{ty}, "prime literal exact");
+                a
+            }}
+            "#
+        );
+        match run(&source, "unsuffixed_wide_uint") {
+            Outcome::Executed(defs) => {
+                assert_eq!(defs[0].circuit_outputs.len(), expected_limbs.len());
+                // Also verify with real backend that circuit outputs equal exact limbs (not wrapped 0xfffffffe).
+            }
+            other => panic!("{ty} unsuffixed u64::MAX promotion failed: {other:?}"),
+        }
+    }
+
+    // Goldilocks prime - 1 is still a valid Felt literal.
+    match run("fn main() -> Felt { 18446744069414584320 }", "felt_max_valid") {
+        Outcome::Executed(_) => {}
+        other => panic!("p - 1 must remain a valid Felt literal, got {other:?}"),
+    }
+
+    // Bare literals >= Goldilocks prime must fail when used as Felt, untyped, u32, shift distance, or array size.
+    for (label, source) in [
+        ("felt_prime", "fn main() -> Felt { 18446744069414584321 }"),
+        ("felt_u64_max", "fn main() -> Felt { 0xffffffffffffffff }"),
+        ("untyped_u64_max", "fn main() -> Felt { let x = 0xffffffffffffffff; x }"),
+        ("const_felt_prime", "const X: Felt = 18446744069414584321; fn main() -> Felt { X }"),
+        ("cast_u32_prime", "fn main() -> u32 { 18446744069414584321 as u32 }"),
+        ("shift_rhs_wrapped_prime", "fn main(x: u64) -> u64 { x << 18446744069414584325 }"),
+        ("array_len_prime", "fn main() -> Felt { let a: [Felt; 18446744069414584321] = [0; 18446744069414584321]; 0 }"),
+    ] {
+        match run(source, label) {
+            Outcome::Failed(message) => {
+                assert!(
+                    message.contains("IntegerLiteralOutOfRange") || message.contains("Goldilocks"),
+                    "expected IntegerLiteralOutOfRange diagnostic for `{label}`, got: {message}"
+                );
+            }
+            other => panic!("`{label}` must not silently wrap around Goldilocks prime, got {other:?}"),
+        }
+    }
+}

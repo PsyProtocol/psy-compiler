@@ -90,6 +90,10 @@ impl UintWidth {
 #[derive(Clone, Debug, PartialEq, EnumAsInner)]
 pub enum ValueNode<F: Clone + From<u32>> {
     Felt(F, Location),
+    /// Unsuffixed integer literal preserving the raw `u64` until sema either
+    /// promotes it to a wide unsigned integer or range-checks it against the
+    /// Goldilocks field modulus.
+    IntLiteral(u64, Location),
     Bool(F, Location),
     /// Typed unsigned integer literal: fixed 8-limb payload, narrow widths
     /// zero-pad the high limbs.
@@ -109,6 +113,7 @@ impl<F: Clone + From<u32>> Display for ValueNode<F> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             ValueNode::Felt(_, _) => write!(f, "Felt"),
+            ValueNode::IntLiteral(_, _) => write!(f, "IntLiteral"),
             ValueNode::Bool(_, _) => write!(f, "Bool"),
             ValueNode::Uint(_, width, _) => write!(f, "{}", width.name()),
             ValueNode::Array(_, expr_ids, _) => {

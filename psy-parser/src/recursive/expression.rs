@@ -335,8 +335,7 @@ where
                 let value = *value;
                 let end = self.cursor.peek_end();
                 self.cursor.advance();
-                let literal = self.ctx().op_const(value);
-                Ok(ExprNode::Value(ValueNode::Felt(literal, self.location(start, end))))
+                Ok(ExprNode::Value(ValueNode::IntLiteral(value, self.location(start, end))))
             }
             Some(Token::U32(value)) => {
                 let value = *value;
@@ -857,6 +856,7 @@ where
         match expr {
             ExprNode::Path(node) => node.location,
             ExprNode::Value(ValueNode::Felt(_, loc))
+            | ExprNode::Value(ValueNode::IntLiteral(_, loc))
             | ExprNode::Value(ValueNode::Bool(_, loc))
             | ExprNode::Value(ValueNode::Uint(_, _, loc))
             | ExprNode::Value(ValueNode::Array(_, _, loc))

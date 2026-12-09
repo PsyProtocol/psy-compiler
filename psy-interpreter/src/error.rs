@@ -375,6 +375,12 @@ pub fn lowering_sema_error<F: Clone + From<u32> + ContextFelt, C>(error: &psy_se
             format!("Raw intrinsic `{name}` is only available inside the std module tree; use a public std API instead."),
             &ctx.program,
         )),
+        SemaError::IntegerLiteralOutOfRange { location, value } => report_or_fallback(build_report(
+            *location,
+            "IntegerLiteralOutOfRange",
+            format!("Integer literal {value} exceeds the Goldilocks field modulus (18446744069414584321); add an integer type annotation or suffix such as u64/u128/u256."),
+            &ctx.program,
+        )),
         SemaError::IfWithoutElse { location } => report_or_fallback(build_report(
             *location,
             "IfWithoutElse",
@@ -484,6 +490,15 @@ pub fn typecheck_error_to_diagnostic<F: Clone + From<u32> + ContextFelt, C>(
             )),
             ctx.program.file_resolver.resolve_path(&location.file_id),
             format!("Raw intrinsic `{name}` is only available inside the std module tree; use a public std API instead."),
+        ),
+
+        SemaError::IntegerLiteralOutOfRange { location, value } => (
+            Some(span_to_range(
+                location,
+                ctx.program.file_resolver.resolve_content(&location.file_id).unwrap_or_default(),
+            )),
+            ctx.program.file_resolver.resolve_path(&location.file_id),
+            format!("Integer literal {value} exceeds the Goldilocks field modulus (18446744069414584321)."),
         ),
 
         SemaError::NoParentModule { location }

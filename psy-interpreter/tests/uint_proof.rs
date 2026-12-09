@@ -365,3 +365,18 @@ fn u32_division_respects_the_active_branch() {
     let error = compound.definitions.iter().try_for_each(|op| native.process_var_def(op)).unwrap_err();
     assert!(error.contains("zero"), "unexpected division error: {error}");
 }
+
+#[test]
+fn unsuffixed_u64_max_and_goldilocks_prime_prove_exact_wide_uint_limbs() {
+    let f64 = compile("fn main() -> u64 { let mask: u64 = 0xffffffffffffffff; mask }");
+    prove(&f64, &[], Some(&[u32::MAX as u64, u32::MAX as u64]));
+
+    let f_prime = compile("fn main() -> u64 { let p: u64 = 18446744069414584321; p }");
+    prove(&f_prime, &[], Some(&[1, u32::MAX as u64]));
+
+    let f256 = compile("fn main() -> u256 { let mask: u256 = 0xffffffffffffffff; mask }");
+    prove(&f256, &[], Some(&[u32::MAX as u64, u32::MAX as u64, 0, 0, 0, 0, 0, 0]));
+
+    let bad_felt = compile_result("fn main() -> Felt { 18446744069414584321 }");
+    assert!(bad_felt.is_err(), "Felt literal >= Goldilocks prime must fail compilation");
+}

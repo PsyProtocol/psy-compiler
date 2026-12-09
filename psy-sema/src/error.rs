@@ -93,6 +93,8 @@ pub enum Error {
     AmbiguousTraitMethod { location: Location, method: IdentId, traits: Vec<TypeId> },
     #[error("ambiguous associated type: multiple trait impls provide the same associated type, disambiguate with `<T as Trait>::Type`")]
     AmbiguousAssociatedType { location: Location, member: IdentId, traits: Vec<TypeId> },
+    #[error("integer literal {value} exceeds Goldilocks field modulus")]
+    IntegerLiteralOutOfRange { location: Location, value: u64 },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

@@ -753,6 +753,7 @@ impl AbiExtractor {
                 let numeric = match ctx.expression(value) {
                     ExprNode::Value(ValueNode::Uint(limbs, _, _)) => Some(limbs[0] as u64 | (limbs[1] as u64) << 32),
                     ExprNode::Value(ValueNode::Felt(felt, _)) => literal_u64(felt),
+                    ExprNode::Value(ValueNode::IntLiteral(n, _)) => Some(*n),
                     _ => None,
                 }?;
                 usize::try_from(numeric).ok()
