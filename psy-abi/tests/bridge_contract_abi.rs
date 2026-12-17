@@ -139,10 +139,10 @@ fn claim_deposit_canonical_abi_preserves_bridge_identity_and_proof_shape() {
         vec![
             param("nullifier_hash", primitive(PrimitiveTypeName::Hash), 4),
             param("shield_address", primitive(PrimitiveTypeName::Hash), 4),
-            param("token_address", array(primitive(PrimitiveTypeName::U32), 8, 1), 8),
-            param("amount", array(primitive(PrimitiveTypeName::U32), 8, 1), 8),
+            param("token_address", primitive(PrimitiveTypeName::U256), 8),
+            param("amount", primitive(PrimitiveTypeName::U256), 8),
             param("source_chain_index", primitive(PrimitiveTypeName::Felt), 1),
-            param("deposit_root", array(primitive(PrimitiveTypeName::U32), 8, 1), 8),
+            param("deposit_root", primitive(PrimitiveTypeName::U256), 8),
             param("note_commitment", primitive(PrimitiveTypeName::Hash), 4),
             param("deposit_index", primitive(PrimitiveTypeName::Felt), 1),
             param("r0", primitive(PrimitiveTypeName::Felt), 1),
@@ -190,10 +190,10 @@ fn append_withdrawal_canonical_abi_preserves_live_slot_field_order() {
             param("sender_user_id", primitive(PrimitiveTypeName::Felt), 1),
             param("token_contract_id", primitive(PrimitiveTypeName::Felt), 1),
             param("destination_chain_index", primitive(PrimitiveTypeName::Felt), 1),
-            param("token_address", array(primitive(PrimitiveTypeName::U32), 8, 1), 8),
-            param("amount", array(primitive(PrimitiveTypeName::U32), 8, 1), 8),
-            param("recipient", array(primitive(PrimitiveTypeName::U32), 8, 1), 8),
-            param("nonce", array(primitive(PrimitiveTypeName::U32), 8, 1), 8),
+            param("token_address", primitive(PrimitiveTypeName::U256), 8),
+            param("amount", primitive(PrimitiveTypeName::U256), 8),
+            param("recipient", primitive(PrimitiveTypeName::U256), 8),
+            param("nonce", primitive(PrimitiveTypeName::U256), 8),
         ],
         vec![],
     );
@@ -203,7 +203,7 @@ fn append_withdrawal_canonical_abi_preserves_live_slot_field_order() {
         "get_root",
         StateMutability::View,
         vec![],
-        vec![param("return", array(primitive(PrimitiveTypeName::U32), 8, 1), 8)],
+        vec![param("return", primitive(PrimitiveTypeName::U256), 8)],
     );
     assert_method_contract(
         &abi,
@@ -215,7 +215,7 @@ fn append_withdrawal_canonical_abi_preserves_live_slot_field_order() {
             primitive(PrimitiveTypeName::Felt),
             1,
         )],
-        vec![param("return", array(primitive(PrimitiveTypeName::U32), 8, 1), 8)],
+        vec![param("return", primitive(PrimitiveTypeName::U256), 8)],
     );
 }
 
@@ -223,7 +223,6 @@ fn append_withdrawal_canonical_abi_preserves_live_slot_field_order() {
 #[serial]
 fn deposit_tree_canonical_abi_classifies_reads_and_mutations_without_name_heuristics() {
     let methods = [
-        "poseidon_two_to_one",
         "set_chain_root",
         "get_root",
         "get_chain_root",
@@ -236,15 +235,7 @@ fn deposit_tree_canonical_abi_classifies_reads_and_mutations_without_name_heuris
     ];
     let (abi, metadata) = compile_abi("deposit_tree", "PsyDepositTreeContract", &methods);
 
-    let u32x8 = || array(primitive(PrimitiveTypeName::U32), 8, 1);
-    assert_method_contract(
-        &abi,
-        &metadata,
-        "poseidon_two_to_one",
-        StateMutability::View,
-        vec![param("left", u32x8(), 8), param("right", u32x8(), 8)],
-        vec![param("return", u32x8(), 8)],
-    );
+    let wire_u256 = || primitive(PrimitiveTypeName::U256);
     assert_method_contract(
         &abi,
         &metadata,
@@ -253,7 +244,7 @@ fn deposit_tree_canonical_abi_classifies_reads_and_mutations_without_name_heuris
         vec![
             param("chain_index", primitive(PrimitiveTypeName::Felt), 1),
             param("total_count", primitive(PrimitiveTypeName::Felt), 1),
-            param("new_chain_root", u32x8(), 8),
+            param("new_chain_root", wire_u256(), 8),
         ],
         vec![],
     );
@@ -263,7 +254,7 @@ fn deposit_tree_canonical_abi_classifies_reads_and_mutations_without_name_heuris
         "get_root",
         StateMutability::View,
         vec![],
-        vec![param("return", u32x8(), 8)],
+        vec![param("return", wire_u256(), 8)],
     );
     assert_method_contract(
         &abi,
@@ -271,14 +262,14 @@ fn deposit_tree_canonical_abi_classifies_reads_and_mutations_without_name_heuris
         "get_chain_root",
         StateMutability::View,
         vec![param("chain_index", primitive(PrimitiveTypeName::Felt), 1)],
-        vec![param("return", u32x8(), 8)],
+        vec![param("return", wire_u256(), 8)],
     );
     assert_method_contract(
         &abi,
         &metadata,
         "append_leaf",
         StateMutability::External,
-        vec![param("leaf", u32x8(), 8)],
+        vec![param("leaf", wire_u256(), 8)],
         vec![],
     );
     assert_method_contract(
@@ -289,7 +280,7 @@ fn deposit_tree_canonical_abi_classifies_reads_and_mutations_without_name_heuris
         vec![
             param("chain_index", primitive(PrimitiveTypeName::Felt), 1),
             param("count", primitive(PrimitiveTypeName::Felt), 1),
-            param("leaf_data", array(primitive(PrimitiveTypeName::U32), 16, 1), 16),
+            param("leaf_data", array(wire_u256(), 2, 8), 16),
         ],
         vec![],
     );
@@ -301,7 +292,7 @@ fn deposit_tree_canonical_abi_classifies_reads_and_mutations_without_name_heuris
         vec![
             param("chain_index", primitive(PrimitiveTypeName::Felt), 1),
             param("count", primitive(PrimitiveTypeName::Felt), 1),
-            param("leaf_data", array(primitive(PrimitiveTypeName::U32), 40, 1), 40),
+            param("leaf_data", array(wire_u256(), 5, 8), 40),
         ],
         vec![],
     );
@@ -312,7 +303,7 @@ fn deposit_tree_canonical_abi_classifies_reads_and_mutations_without_name_heuris
         StateMutability::External,
         vec![
             param("chain_index", primitive(PrimitiveTypeName::Felt), 1),
-            param("leaf", u32x8(), 8),
+            param("leaf", wire_u256(), 8),
         ],
         vec![],
     );
@@ -323,7 +314,7 @@ fn deposit_tree_canonical_abi_classifies_reads_and_mutations_without_name_heuris
         StateMutability::View,
         vec![
             param("chain_index", primitive(PrimitiveTypeName::Felt), 1),
-            param("root", u32x8(), 8),
+            param("root", wire_u256(), 8),
         ],
         vec![param("return", primitive(PrimitiveTypeName::Felt), 1)],
     );

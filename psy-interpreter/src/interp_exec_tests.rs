@@ -1336,6 +1336,61 @@ fn map_capacity_four_places_following_felt_after_sentinel() {
 }
 
 #[test]
+fn wide_uint_maps_fit_exact_capacity_without_off_by_one() {
+    expect_exec(
+        "wide_uint_map_cap1_u64",
+        r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct U64CapOne {
+            pub before: Felt,
+            pub balances: Map<Hash, u64, 1u32>,
+            pub after: Felt,
+        }
+
+        fn main() -> u64 {
+            let c = U64CapOneRef::new(ContractMetadata::current());
+            assert_eq(c.balances.offset, 4, "sentinel sits at leaf 1");
+            assert_eq(c.after.offset, 12, "after sits at leaf 3 = base + cap + 1");
+            c.before = 77;
+            c.after = 99;
+            let k: Hash = [1, 0, 0, 0];
+            c.balances.set_value(k, transmute::<u64>([42u32, 1u32]));
+            assert_eq(c.before.get(), 77, "before field isolated");
+            assert_eq(c.after.get(), 99, "after field isolated");
+            return c.balances.get_value(k);
+        }
+        "#,
+    );
+    expect_exec(
+        "wide_uint_map_cap2_u256",
+        r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct U256CapTwo {
+            pub before: Felt,
+            pub totals: Map<Hash, u256, 2u32>,
+            pub after: Felt,
+        }
+
+        fn main() -> u256 {
+            let c = U256CapTwoRef::new(ContractMetadata::current());
+            assert_eq(c.totals.offset, 4, "sentinel sits at leaf 1");
+            assert_eq(c.after.offset, 16, "after sits at leaf 4 = base + cap + 1");
+            c.before = 11;
+            c.after = 22;
+            let k: Hash = [42, 0, 0, 0];
+            let v = transmute::<u256>([1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32]);
+            c.totals.set_value(k, v);
+            assert_eq(c.before.get(), 11, "before field isolated");
+            assert_eq(c.after.get(), 22, "after field isolated");
+            return c.totals.get_value(k);
+        }
+        "#,
+    );
+}
+
+#[test]
 fn map_after_scalar_field_starts_at_aligned_offset() {
     expect_exec(
         "map_alignment",
@@ -2337,6 +2392,155 @@ fn uint_map_values_compile_without_truncation() {
 }
 
 #[test]
+fn wide_integer_map_contains_uses_typed_key() {
+    let ctx = psy_vm::dpn::eval::executor::ExecutionContext {
+        user_id: 7,
+        contract_id: 9,
+        caller_contract_id: 0,
+        checkpoint_id: 0,
+        nonce: 0,
+        start_session_user_balance: 0,
+        user_public_key_hash: [0; 4],
+        session_proof_tree_root: [0; 4],
+        transaction_log: vec![],
+        transaction_stack_hash: [0; 4],
+    };
+    let run = |label: &str, source: &str, contract: &str, method: &str| {
+        let defs = match run_with(source, label, Some(contract), &[method], true) {
+            Outcome::Executed(defs) => defs,
+            other => panic!("[{label}] expected compiled circuit, got {other:?}"),
+        };
+        let def = defs.iter().find(|def| def.name == method).unwrap_or_else(|| panic!("[{label}] missing {method}"));
+        let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(psy_vm::dpn::eval::executor::InMemoryStateBackend::new());
+        let result = vm.execute(def, &ctx, &[]).unwrap_or_else(|error| panic!("[{label}] vm execute: {error}"));
+        assert!(result.success, "[{label}] contains did not see the typed key: {:?}", result.failure);
+        result
+    };
+
+    for (ty, value) in [("u64", "42u64"), ("u128", "42u128"), ("u256", "42u256")] {
+        let source = format!(
+            r#"
+            #[contract]
+            #[derive(Storage)]
+            pub struct WideMap {{ pub values: Map<Hash, {ty}, 8u32> }}
+            #[contract::write_method]
+            pub fn probe() {{
+                let c = WideMapRef::new(ContractMetadata::current());
+                let key: Hash = [11, 0, 0, 0];
+                let missing: Hash = [12, 0, 0, 0];
+                assert(c.values.contains(key) == false, "absent before set");
+                assert(c.values.contains_other(key) == false, "absent other before set");
+                c.values.set_value(key, {value});
+                assert(c.values.contains(key) == true, "present after set");
+                assert(c.values.contains_other(key) == true, "present other after set");
+                assert(c.values.contains(missing) == false, "other key stays absent");
+                assert(c.values.contains_ns(3, key) == false, "namespaced key stays absent");
+                assert(c.values.contains_ns_other(3, key) == false, "namespaced other stays absent");
+            }}
+            "#
+        );
+        let result = run(&format!("{ty}_map"), &source, "WideMap", "probe");
+        let contains = result.state_reads.iter().filter(|read| read.command_type.contains("Contains")).count();
+        let writes = result.state_writes.iter().filter(|write| write.command_type == "SetIMTContractStateValue").count();
+        assert_eq!(contains, 4, "{ty} map contains commands");
+        assert_eq!(writes, if ty == "u256" { 2 } else { 1 }, "{ty} map writes");
+
+        let scoped = format!(
+            r#"
+            #[contract]
+            #[derive(Storage)]
+            pub struct ScopedMap {{ pub values: NamespacedMap<Hash, {ty}, 8u32> }}
+            #[contract::write_method]
+            pub fn probe() {{
+                let c = ScopedMapRef::new(ContractMetadata::current());
+                let key: Hash = [11, 0, 0, 0];
+                let missing: Hash = [12, 0, 0, 0];
+                assert(c.values.contains(5, key) == false, "absent before set");
+                assert(c.values.contains_other(5, key) == false, "absent other before set");
+                c.values.set_value(5, key, {value});
+                assert(c.values.contains(5, key) == true, "present after set");
+                assert(c.values.contains_other(5, key) == true, "present other after set");
+                assert(c.values.contains(5, missing) == false, "other key stays absent");
+                assert(c.values.contains(6, key) == false, "other namespace stays absent");
+            }}
+            "#
+        );
+        let result = run(&format!("{ty}_ns_map"), &scoped, "ScopedMap", "probe");
+        let contains = result.state_reads.iter().filter(|read| read.command_type.contains("Contains")).count();
+        let writes = result.state_writes.iter().filter(|write| write.command_type == "SetIMTContractStateValue").count();
+        assert_eq!(contains, 4, "{ty} namespaced contains commands");
+        assert_eq!(writes, if ty == "u256" { 2 } else { 1 }, "{ty} namespaced writes");
+    }
+
+    let u64_key = r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct NumericMap { pub values: Map<u64, u64, 8u32> }
+        #[contract::write_method]
+        pub fn probe() {
+            let c = NumericMapRef::new(ContractMetadata::current());
+            let key: u64 = 11u64;
+            let missing: u64 = 12u64;
+            assert(c.values.contains(key) == false, "absent before set");
+            assert(c.values.contains_other(key) == false, "absent other before set");
+            c.values.set_value(key, 42u64);
+            assert(c.values.contains(key) == true, "present after set");
+            assert(c.values.contains_other(key) == true, "present other after set");
+            assert(c.values.contains(missing) == false, "other key stays absent");
+        }
+    "#;
+    let result = run("u64_key_map", u64_key, "NumericMap", "probe");
+    assert_eq!(result.state_reads.iter().filter(|read| read.command_type.contains("Contains")).count(), 3);
+    assert_eq!(result.state_writes.iter().filter(|write| write.command_type == "SetIMTContractStateValue").count(), 1);
+
+    // `get` is only on the generic `MapRef<K, V, C>` impl. Resolving it first
+    // instantiates that impl under the exact `[Hash, u64, C]` constraint; the
+    // later `contains` must still select the specialized template.
+    let generic_first = r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct WideMap { pub values: Map<Hash, u64, 8u32> }
+        #[contract::write_method]
+        pub fn probe() {
+            let c = WideMapRef::new(ContractMetadata::current());
+            let key: Hash = [11, 0, 0, 0];
+            let ignored = c.values.get(key);
+            assert(c.values.contains(key) == false, "absent before set");
+            c.values.set_value(key, 42u64);
+            assert(c.values.contains(key) == true, "present after generic get");
+        }
+    "#;
+    let result = run("generic_get_then_contains", generic_first, "WideMap", "probe");
+    assert!(result.success, "generic get shadowed contains: {:?}", result.failure);
+
+    let across_methods = r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct WideMap { pub values: Map<Hash, u64, 8u32> }
+        #[contract::view_method]
+        pub fn read(key: Hash) -> Hash {
+            let c = WideMapRef::new(ContractMetadata::current());
+            c.values.get(key)
+        }
+        #[contract::write_method]
+        pub fn probe() {
+            let c = WideMapRef::new(ContractMetadata::current());
+            let key: Hash = [11, 0, 0, 0];
+            c.values.set_value(key, 42u64);
+            assert(c.values.contains(key) == true, "present after other method instantiated generic get");
+        }
+    "#;
+    let defs = match run_with(across_methods, "generic_get_other_method", Some("WideMap"), &["read", "probe"], true) {
+        Outcome::Executed(defs) => defs,
+        other => panic!("[generic_get_other_method] expected compiled circuits, got {other:?}"),
+    };
+    let def = defs.iter().find(|def| def.name == "probe").expect("missing probe");
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(psy_vm::dpn::eval::executor::InMemoryStateBackend::new());
+    let result = vm.execute(def, &ctx, &[]).unwrap_or_else(|error| panic!("[probe] vm execute: {error}"));
+    assert!(result.success, "[probe] generic instantiation shadowed contains: {:?}", result.failure);
+}
+
+#[test]
 fn u256_storage_read_under_symbolic_condition_stays_in_range() {
     let source = r#"
         #[contract]
@@ -2994,4 +3198,131 @@ fn storage_ref_assignment_rejects_maps_and_mismatches() {
         "#,
         "unresolved member",
     );
+}
+
+#[test]
+fn u32x8_word_order_vectors_and_native_arithmetic() {
+    expect_exec(
+        "u32x8_known_vectors",
+        r#"
+        fn main() -> Felt {
+            // 1: native LE [1, 0..0], BE [0..0, 1]
+            let one_le = u256_to_le_words(1u256);
+            let one_be = u256_to_be_words(1u256);
+            assert_eq(one_le[0], 1u32, "1 LE low word");
+            assert_eq(one_le[7], 0u32, "1 LE high word");
+            assert_eq(one_be[0], 0u32, "1 BE high word");
+            assert_eq(one_be[7], 1u32, "1 BE low word");
+            assert(u256_from_be_words(one_be) == 1u256, "1 BE roundtrip");
+            assert_eq(u256_from_be_words(one_be) as Felt, 1, "1 BE to Felt");
+
+            // 2^32 = 4294967296: native LE [0, 1, 0..0], BE [0..0, 1, 0]
+            let pow32: u256 = 4294967296 as u256;
+            let p32_le = u256_to_le_words(pow32);
+            let p32_be = u256_to_be_words(pow32);
+            let p32_u64 = felt_u64_to_u32x2(4294967296);
+            assert_eq(p32_u64[0], 0u32, "2^32 u64 lo");
+            assert_eq(p32_u64[1], 1u32, "2^32 u64 hi");
+            assert_eq(p32_le[0], 0u32, "2^32 LE w0");
+            assert_eq(p32_le[1], 1u32, "2^32 LE w1");
+            assert_eq(p32_be[6], 1u32, "2^32 BE w6");
+            assert_eq(p32_be[7], 0u32, "2^32 BE w7");
+            assert_eq(u256_from_be_words(p32_be) as Felt, 4294967296, "2^32 BE to Felt");
+
+            // Goldilocks Felt upper bound: p - 1 = 0xFFFF_FFFF_0000_0000 = 18446744069414584320
+            let max_felt: Felt = 18446744069414584320;
+            let max_be = u256_to_be_words(max_felt as u256);
+            assert_eq(max_be[5], 0u32, "p-1 BE w5");
+            assert_eq(max_be[6], 4294967295u32, "p-1 BE w6");
+            assert_eq(max_be[7], 0u32, "p-1 BE w7");
+            assert_eq(u256_from_be_words(max_be) as Felt, max_felt, "p-1 BE roundtrip");
+
+            // Leading-zero 160-bit BE address: 0x00000001_02030405_06070809_0a0b0c0d_0e0f1011
+            let addr_be: [u32; 8] = [0u32, 0u32, 0u32, 1u32, 33752069u32, 101124105u32, 168496141u32, 235868177u32];
+            let addr_native = u256_from_be_words(addr_be);
+            let addr_rt = u256_to_be_words(addr_native);
+            assert_eq(addr_rt[0], 0u32, "addr top0");
+            assert_eq(addr_rt[2], 0u32, "addr top2");
+            assert_eq(addr_rt[3], 1u32, "addr leading-zero limb preserved");
+            assert_eq(addr_rt[7], 235868177u32, "addr tail limb preserved");
+
+            // Asymmetric ordered 8-word digest preserved without word reversal
+            let digest: [u32; 8] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32];
+            let digest_slot = u256_from_le_words(digest);
+            let digest_out = u256_to_le_words(digest_slot);
+            assert_eq(digest_out[0], 1u32, "digest word 0");
+            assert_eq(digest_out[7], 8u32, "digest word 7");
+
+            // Hash low-word-first pairing roundtrip: [h0_lo, h0_hi, ..., h3_lo, h3_hi]
+            let h: Hash = [4294967297, 8589934595, 18446744069414584320, 7];
+            let h_words = hash_to_u32x8(h);
+            assert_eq(h_words[0], 1u32, "h0 lo");
+            assert_eq(h_words[1], 1u32, "h0 hi");
+            assert_eq(h_words[2], 3u32, "h1 lo");
+            assert_eq(h_words[3], 2u32, "h1 hi");
+            assert_eq(h_words[4], 0u32, "h2 lo");
+            assert_eq(h_words[5], 4294967295u32, "h2 hi");
+            assert_eq(h_words[6], 7u32, "h3 lo");
+            assert_eq(h_words[7], 0u32, "h3 hi");
+            assert(u32x8_to_hash(h_words) == h, "Hash <-> u32x8 roundtrip");
+
+            // Native u256 arithmetic stays little-endian and converts cleanly to BE wire words
+            let a = u256_from_be_words([0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 4294967295u32]);
+            let b = u256_from_be_words([0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 2u32]);
+            let sum_be = u256_to_be_words(a + b);
+            assert_eq(sum_be[6], 1u32, "(2^32-1)+2 carry into high word");
+            assert_eq(sum_be[7], 1u32, "(2^32-1)+2 low word");
+
+            let prod_be = u256_to_be_words(pow32 * pow32);
+            assert_eq(prod_be[5], 1u32, "2^32 * 2^32 = 2^64 in BE word 5");
+            assert_eq(prod_be[6], 0u32, "2^64 BE word 6");
+            assert_eq(prod_be[7], 0u32, "2^64 BE word 7");
+            return 1;
+        }
+        "#,
+    );
+
+    // Compile real DPNFunctionCircuitDefinitions and execute on VmExecutor to
+    // prove both p = 0xFFFF_FFFF_0000_0001 and 2^64 fail with `uint to felt overflow`.
+    for (label, bad_words) in [
+        ("u256_be_felt_modulus_rejected", "[0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 4294967295u32, 1u32]"),
+        ("u256_be_2pow64_rejected", "[0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32]"),
+    ] {
+        let src = format!(
+            r#"
+            fn main() -> Felt {{
+                let v = u256_from_be_words({bad_words});
+                return v as Felt;
+            }}
+            "#
+        );
+        let defs = match run_with(&src, label, None, &[], true) {
+            Outcome::Executed(defs) => defs,
+            other => panic!("[{label}] expected compiled circuit, got {other:?}"),
+        };
+        let def = defs.first().expect("compiled main circuit");
+        let ctx = psy_vm::dpn::eval::executor::ExecutionContext {
+            user_id: 0,
+            contract_id: 0,
+            caller_contract_id: 0,
+            checkpoint_id: 0,
+            nonce: 0,
+            start_session_user_balance: 0,
+            user_public_key_hash: [0; 4],
+            session_proof_tree_root: [0; 4],
+            transaction_log: vec![],
+            transaction_stack_hash: [0; 4],
+        };
+        let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(
+            psy_vm::dpn::eval::executor::InMemoryStateBackend::new(),
+        );
+        let res = vm.execute(def, &ctx, &[]).expect("vm execute");
+        assert!(!res.success, "[{label}] expected VM assertion failure");
+        assert_eq!(
+            res.failure.as_ref().map(|f| f.message.as_str()),
+            Some("uint to felt overflow"),
+            "[{label}] unexpected failure: {:?}",
+            res.failure
+        );
+    }
 }

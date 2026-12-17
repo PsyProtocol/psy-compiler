@@ -6,7 +6,48 @@ pub fn size_of<T>() -> Felt {
     __mem_size_of::<T>()
 }
 
+// Native u64/u256 values use little-endian 32-bit word order (low word first).
+pub fn u64_to_le_words(x: u64) -> [u32; 2] {
+    transmute::<[u32; 2]>(x)
+}
+
 // Split the canonical Felt value into [low, high] 32-bit words.
 pub fn felt_u64_to_u32x2(x: Felt) -> [u32; 2] {
-    transmute::<[u32; 2]>(x as u64)
+    u64_to_le_words(x as u64)
+}
+
+pub fn u256_to_le_words(x: u256) -> [u32; 8] {
+    transmute::<[u32; 8]>(x)
+}
+
+pub fn u256_from_le_words(words: [u32; 8]) -> u256 {
+    transmute::<u256>(words)
+}
+
+pub fn u256_to_be_words(x: u256) -> [u32; 8] {
+    let w = u256_to_le_words(x);
+    [w[7], w[6], w[5], w[4], w[3], w[2], w[1], w[0]]
+}
+
+pub fn u256_from_be_words(words: [u32; 8]) -> u256 {
+    u256_from_le_words([words[7], words[6], words[5], words[4], words[3], words[2], words[1], words[0]])
+}
+
+// Encode a 4-Felt Hash into eight u32 words as [h0_lo, h0_hi, ..., h3_lo, h3_hi].
+pub fn hash_to_u32x8(x: [Felt; 4]) -> [u32; 8] {
+    let x0 = felt_u64_to_u32x2(x[0]);
+    let x1 = felt_u64_to_u32x2(x[1]);
+    let x2 = felt_u64_to_u32x2(x[2]);
+    let x3 = felt_u64_to_u32x2(x[3]);
+    [x0[0], x0[1], x1[0], x1[1], x2[0], x2[1], x3[0], x3[1]]
+}
+
+// Pair eight u32 words as low-word-first Felt lanes: [(w0 + w1*2^32), ...].
+pub fn u32x8_to_hash(x: [u32; 8]) -> [Felt; 4] {
+    [
+        (x[0] as Felt) + (x[1] as Felt) * 4294967296,
+        (x[2] as Felt) + (x[3] as Felt) * 4294967296,
+        (x[4] as Felt) + (x[5] as Felt) * 4294967296,
+        (x[6] as Felt) + (x[7] as Felt) * 4294967296,
+    ]
 }
