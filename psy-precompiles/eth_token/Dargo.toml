@@ -1,0 +1,8 @@
+[package]
+name = "eth_token"
+type = "bin"
+authors = [""]
+
+[dependencies]
+deposit_tree = { path = "../deposit_tree" }
+protocol_config = { path = "../protocol_config" }

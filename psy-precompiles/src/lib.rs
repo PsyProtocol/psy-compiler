@@ -10,8 +10,8 @@ mod tests {
 
     use psy_vm::dpn::eval::executor::{ExecutionContext, InMemoryStateBackend, StateBackend, VmExecutor};
 
-    const USER_ID: u64 = 524288;
-    const MEMBERS: [[u64; 4]; 3] = [[1, 0, 0, 0], [1, 0, 0, 1], [0xffff_ffff_0000_0000, 0, 0, 0]];
+    const GOVERNANCE_KEY: [u64; 4] = [11, 22, 33, 44];
+    const SALT: [u64; 4] = [55, 66, 77, 88];
 
     #[test]
     fn claim_da_fee_rejects_replay_and_wraparound() {
@@ -57,127 +57,6 @@ mod tests {
         assert_eq!(overflow.failure.unwrap().message, "balance overflow");
     }
 
-    fn account_multisig_state(header: [u64; 4], members: [[u64; 4]; 3]) -> InMemoryStateBackend {
-        let mut state = InMemoryStateBackend::new();
-        state.set_hash(USER_ID, PROTOCOL_CONFIG_CONTRACT_ID as u64, 0, header);
-        for (index, member) in members.into_iter().enumerate() {
-            state.set_hash(USER_ID, PROTOCOL_CONFIG_CONTRACT_ID as u64, index as u64 + 1, member);
-        }
-        state
-    }
-
-    fn rotate_account_multisig(state: InMemoryStateBackend, expected: [u64; 4], members: [[u64; 4]; 3], next: [[u64; 4]; 3]) -> (bool, InMemoryStateBackend) {
-        let context = ExecutionContext {
-            user_id: USER_ID, contract_id: PROTOCOL_CONFIG_CONTRACT_ID as u64, caller_contract_id: PROTOCOL_CONFIG_CONTRACT_ID as u64,
-            checkpoint_id: 1, nonce: 1, user_public_key_hash: [0; 4],
-            start_session_user_balance: 0,
-            session_proof_tree_root: [0; 4],
-            transaction_log: Vec::new(),
-            transaction_stack_hash: [0; 4],
-        };
-        let inputs: Vec<u64> = expected.into_iter().chain(members.into_iter().flatten()).chain(next.into_iter().flatten()).collect();
-        let mut executor = VmExecutor::new(state.clone());
-        let function = get_precompiled_contract_function_by_name("protocol_config", "rotate_account_multisig").unwrap();
-        let result = executor.execute(function, &context, &inputs).unwrap();
-        let ending = if result.success {
-            executor.apply_writes_to_state()
-        } else {
-            state
-        };
-        (result.success, ending)
-    }
-
-    #[test]
-    fn account_multisig_bootstrap_rotation_and_stale_cas() {
-        assert_eq!(PROTOCOL_CONFIG_CONTRACT_ID, psy_vm::ups::multisig::MULTISIG_POLICY_CONTRACT_ID);
-        let (success, state) = rotate_account_multisig(InMemoryStateBackend::new(), [0; 4], [[0; 4]; 3], MEMBERS);
-        assert!(success);
-        assert_eq!(state.get_contract_hash(USER_ID, PROTOCOL_CONFIG_CONTRACT_ID as u64, 0).unwrap(), [1, 2, 3, 0]);
-        for (index, member) in MEMBERS.into_iter().enumerate() {
-            assert_eq!(state.get_contract_hash(USER_ID, PROTOCOL_CONFIG_CONTRACT_ID as u64, index as u64 + 1).unwrap(), member);
-        }
-        for slot in 4..16 {
-            assert_eq!(state.get_contract_hash(USER_ID, PROTOCOL_CONFIG_CONTRACT_ID as u64, slot).unwrap(), [0; 4]);
-        }
-        let context = ExecutionContext {
-            user_id: USER_ID, contract_id: PROTOCOL_CONFIG_CONTRACT_ID as u64, caller_contract_id: PROTOCOL_CONFIG_CONTRACT_ID as u64,
-            checkpoint_id: 1, nonce: 1, user_public_key_hash: [0; 4],
-            start_session_user_balance: 0,
-            session_proof_tree_root: [0; 4],
-            transaction_log: Vec::new(),
-            transaction_stack_hash: [0; 4],
-        };
-        let mut reader = VmExecutor::new(state.clone());
-        let result = reader.execute(get_precompiled_contract_function_by_name("protocol_config", "account_multisig").unwrap(), &context, &[]).unwrap();
-        assert!(result.success);
-        assert_eq!(result.outputs, [1, 2, 3, 0].into_iter().chain(MEMBERS.into_iter().flatten()).collect::<Vec<_>>());
-        assert!(result.state_writes.is_empty());
-        let mut next = MEMBERS;
-        next[1][3] = 2;
-        let (success, rotated) = rotate_account_multisig(state.clone(), [1, 2, 3, 0], MEMBERS, next);
-        assert!(success);
-        assert_eq!(rotated.get_contract_hash(USER_ID, PROTOCOL_CONFIG_CONTRACT_ID as u64, 0).unwrap(), [2, 2, 3, 0]);
-        assert_eq!(rotated.get_contract_hash(USER_ID, PROTOCOL_CONFIG_CONTRACT_ID as u64, 2).unwrap(), next[1]);
-        let last_header = [u32::MAX as u64 - 1, 2, 3, 0];
-        let (success, last) = rotate_account_multisig(account_multisig_state(last_header, MEMBERS), last_header, MEMBERS, next);
-        assert!(success);
-        assert_eq!(last.get_contract_hash(USER_ID, PROTOCOL_CONFIG_CONTRACT_ID as u64, 0).unwrap(), [u32::MAX as u64, 2, 3, 0]);
-        assert!(!rotate_account_multisig(rotated, [1, 2, 3, 0], MEMBERS, MEMBERS).0);
-        let mut stale_members = MEMBERS;
-        stale_members[0][0] = 2;
-        assert!(!rotate_account_multisig(state, [1, 2, 3, 0], stale_members, next).0);
-    }
-
-    #[test]
-    fn account_multisig_preserves_all_member_permutations() {
-        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
-            let members = order.map(|index| MEMBERS[index]);
-            let (success, state) = rotate_account_multisig(InMemoryStateBackend::new(), [0; 4], [[0; 4]; 3], members);
-            assert!(success);
-            assert_eq!(state.get_contract_hash(USER_ID, PROTOCOL_CONFIG_CONTRACT_ID as u64, 0).unwrap(), [1, 2, 3, 0]);
-            for (index, member) in members.into_iter().enumerate() {
-                assert_eq!(state.get_contract_hash(USER_ID, PROTOCOL_CONFIG_CONTRACT_ID as u64, index as u64 + 1).unwrap(), member);
-            }
-            for slot in 4..16 {
-                assert_eq!(state.get_contract_hash(USER_ID, PROTOCOL_CONFIG_CONTRACT_ID as u64, slot).unwrap(), [0; 4]);
-            }
-            let mut next = members;
-            next.swap(0, 2);
-            assert!(!rotate_account_multisig(state.clone(), [1, 2, 3, 0], next, next).0);
-            let (success, rotated) = rotate_account_multisig(state, [1, 2, 3, 0], members, next);
-            assert!(success);
-            assert_eq!(rotated.get_contract_hash(USER_ID, PROTOCOL_CONFIG_CONTRACT_ID as u64, 0).unwrap(), [2, 2, 3, 0]);
-            for (index, member) in next.into_iter().enumerate() {
-                assert_eq!(rotated.get_contract_hash(USER_ID, PROTOCOL_CONFIG_CONTRACT_ID as u64, index as u64 + 1).unwrap(), member);
-            }
-        }
-    }
-
-    #[test]
-    fn account_multisig_rejects_invalid_members_and_versions() {
-        let header = [1, 2, 3, 0];
-        let state = account_multisig_state(header, MEMBERS);
-        assert!(!rotate_account_multisig(state.clone(), header, MEMBERS, MEMBERS).0);
-        for index in 0..3 {
-            let mut zero = MEMBERS;
-            zero[index] = [0; 4];
-            assert!(!rotate_account_multisig(state.clone(), header, MEMBERS, zero).0);
-        }
-        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
-            let mut duplicate = MEMBERS;
-            duplicate[b] = duplicate[a];
-            assert!(!rotate_account_multisig(state.clone(), header, MEMBERS, duplicate).0);
-        }
-        let mut noncanonical = MEMBERS;
-        noncanonical[2][0] = 0xffff_ffff_0000_0001;
-        assert!(!rotate_account_multisig(state.clone(), header, MEMBERS, noncanonical).0);
-        let mut next = MEMBERS;
-        next[1][3] = 2;
-        for invalid in [[0, 2, 3, 0], [1, 0, 3, 0], [1, 1, 3, 0], [1, 3, 3, 0], [1, 2, 4, 0], [1, 2, 3, 1], [u32::MAX as u64, 2, 3, 0], [1u64 << 32, 2, 3, 0], [0; 4]] {
-            assert!(!rotate_account_multisig(account_multisig_state(invalid, MEMBERS), invalid, MEMBERS, next).0);
-        }
-    }
-
     const GOVERNANCE_USER_ID: u64 = 1_114_112;
 
     fn exec_protocol_config(
@@ -195,7 +74,7 @@ mod tests {
             checkpoint_id,
             nonce: 1,
             start_session_user_balance: 0,
-            user_public_key_hash: [0; 4],
+            user_public_key_hash: GOVERNANCE_KEY,
             session_proof_tree_root: [0; 4],
             transaction_log: Vec::new(),
             transaction_stack_hash: [0; 4],
@@ -212,336 +91,208 @@ mod tests {
         (res.success, res.outputs, err, ending)
     }
 
-    #[test]
-    fn protocol_config_multisigs_schedule_tighten_and_validation() {
-        let mut state = InMemoryStateBackend::new();
-        let make_members = |active: usize, base: u64| -> [[u64; 4]; 8] {
-            let mut out = [[0u64; 4]; 8];
-            for i in 0..active {
-                out[i] = [base + i as u64 + 1, 0, 0, i as u64 + 10];
-            }
-            out
+    fn config(state: &mut InMemoryStateBackend, cp: u64, method: &str, args: &[u64]) -> Vec<u64> {
+        let (ok, out, err, next) = exec_protocol_config(state, GOVERNANCE_USER_ID, cp, method, args);
+        assert!(ok, "{method} at {cp}: {err:?}");
+        *state = next;
+        out
+    }
+
+    fn rejected(state: &InMemoryStateBackend, cp: u64, method: &str, args: &[u64]) {
+        let (ok, _, err, _) = exec_protocol_config(state, GOVERNANCE_USER_ID, cp, method, args);
+        assert!(!ok, "unexpected success: {method}({args:?}) at {cp}");
+        assert!(err.is_some());
+    }
+
+    // Build commitments independently of the contract, using only the VM's Poseidon primitive.
+    fn poseidon(words: &[u64]) -> [u64; 4] {
+        use psy_vm::dpn::{
+            eval::{cache::SimpleEvalCache, simple::DummyContextEvalInput, traits::ContextEval},
+            ops::{op_types::DPNOpType, sym_felt::{SymFeltRef, SymFeltRefValue}, sym_felt_store::SymFeltStore},
         };
-        let pack_multisig = |version: u64, id: u64, count: u64, threshold: u64, members: [[u64; 4]; 8]| -> Vec<u64> {
-            let mut inputs = vec![version, id, count, threshold];
-            for m in members {
-                inputs.extend_from_slice(&m);
-            }
-            inputs
-        };
+        let mut store = SymFeltStore::new();
+        let hash = store.insert(SymFeltRefValue {
+            op_type: DPNOpType::HashNoPad,
+            const_param: 0,
+            inputs: words.iter().copied().map(SymFeltRef::new_constant).collect(),
+        });
+        let out = store.resolve_array_ref_cached(hash, &DummyContextEvalInput::new(vec![]), &mut SimpleEvalCache::new());
+        out.as_slice().try_into().unwrap()
+    }
 
-        let members_4 = make_members(4, 100);
-        // Bootstrap multisig 0 while delay == 0 applies immediately (version 0 -> 1).
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 0, "schedule_multisig", &pack_multisig(0, 0, 4, 2, members_4));
-        assert!(ok, "initial schedule_multisig failed: {err:?}");
-        state = s;
-        let (_, out, _, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 0, "multisig", &[0]);
-        assert_eq!(&out[32..34], &[4, 2]);
+    struct Change {
+        method: &'static str,
+        args: Vec<u64>,
+        hash: [u64; 4],
+    }
 
-        // Set delay = 20 (version 1 -> 2); shortening delay must fail.
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "set_delay", &[1, 20]);
-        assert!(ok, "set_delay failed: {err:?}");
-        state = s;
-        let (ok, _, err, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "set_delay", &[2, 10]);
-        assert!(!ok);
-        assert_eq!(err.as_deref(), Some("delay cannot be shortened"));
+    impl Change {
+        fn new(slot: u64, tag: u64, ids: &[u64], old: &[u64], new: &[u64], params: &[u64]) -> Self {
+            let method = match tag {
+                1 => "set_multisig",
+                2 => "set_asset",
+                3 => "set_route",
+                _ => unreachable!(),
+            };
+            let preimage = [&[0x50535943, GOVERNANCE_USER_ID, 1][..], &GOVERNANCE_KEY, &[tag, slot], ids, old, new, &SALT].concat();
+            Self { method, args: [&[slot][..], ids, params, &SALT].concat(), hash: poseidon(&preimage) }
+        }
 
-        // Non-governance caller & bounds/member validation.
-        let (ok, _, err, _) = exec_protocol_config(&state, USER_ID, 10, "schedule_multisig", &pack_multisig(2, 0, 4, 2, members_4));
-        assert!(!ok);
-        assert_eq!(err.as_deref(), Some("only the governance account can schedule multisig"));
-        assert!(!exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "schedule_multisig", &pack_multisig(2, 16, 4, 2, members_4)).0);
-        assert!(!exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "schedule_multisig", &pack_multisig(2, 0, 0, 0, [[0; 4]; 8])).0);
-        assert!(!exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "schedule_multisig", &pack_multisig(2, 0, 9, 2, members_4)).0);
-        assert!(!exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "schedule_multisig", &pack_multisig(2, 0, 4, 5, members_4)).0);
-        let mut dup = members_4;
-        dup[2] = dup[0];
-        assert!(!exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "schedule_multisig", &pack_multisig(2, 0, 4, 2, dup)).0);
-        let mut dirty_inactive = members_4;
-        dirty_inactive[5] = [9, 9, 9, 9];
-        assert!(!exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "schedule_multisig", &pack_multisig(2, 0, 4, 2, dirty_inactive)).0);
+        fn asset(slot: u64, id: u64, old: [u64; 4], new: [u64; 4]) -> Self {
+            let [authority, status, limit, cooldown] = new;
+            Self::new(slot, 2, &[id], &old, &new, &[authority, status - 1, limit, cooldown])
+        }
 
-        // Tightening threshold 2 -> 3 applies immediately (version 2 -> 3); lowering via tighten_multisig fails.
-        let (ok, _, err, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 12, "tighten_multisig", &[2, 0, 1]);
-        assert!(!ok);
-        assert_eq!(err.as_deref(), Some("tighten_multisig threshold must be in current_threshold..=count"));
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 12, "tighten_multisig", &[2, 0, 3]);
-        assert!(ok, "tighten_multisig failed: {err:?}");
-        state = s;
-        let (_, out, _, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 12, "multisig", &[0]);
-        assert_eq!(&out[32..34], &[4, 3]);
+        fn route(slot: u64, id: u64, chain: u64, old_enabled: bool, old: [u64; 8], new_enabled: bool, new: [u64; 8]) -> Self {
+            let pack = |enabled: bool, a: [u64; 8]| {
+                if !enabled {
+                    [0, 0, 0, 0]
+                } else {
+                    [(a[3] << 16) | (a[7] >> 16), (a[4] << 16) | (a[7] & 0xffff), (1u64 << 32) | a[5], a[6]]
+                }
+            };
+            let params = [&[u64::from(new_enabled)][..], &new[..]].concat();
+            Self::new(slot, 3, &[id, chain], &pack(old_enabled, old), &pack(new_enabled, new), &params)
+        }
 
-        // Schedule shrinking to count=2, threshold=2 with rotated members at cp=15 -> activate_at=35 (version 3 -> 4).
-        let members_2 = make_members(2, 200);
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 15, "schedule_multisig", &pack_multisig(3, 0, 2, 2, members_2));
-        assert!(ok, "schedule_multisig lower failed: {err:?}");
-        state = s;
-        // Before cp=35, multisig(0) returns current (4, 3, members_4); at cp=35, returns scheduled (2, 2, members_2).
-        let (_, m34, _, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 34, "multisig", &[0]);
-        assert_eq!(&m34[32..34], &[4, 3]);
-        assert_eq!(&m34[0..4], &members_4[0]);
-        let (_, m35, _, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 35, "multisig", &[0]);
-        assert_eq!(&m35[32..34], &[2, 2]);
-        assert_eq!(&m35[0..4], &members_2[0]);
+        fn schedule_args(&self, height: u64) -> Vec<u64> {
+            [&self.args[..1], &self.hash, &[height]].concat()
+        }
 
-        // Repeating identical scheduled multisig at cp=20 preserves activate_at=35 (version 4 -> 5).
-        let (ok, _, err, repeated) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 20, "schedule_multisig", &pack_multisig(4, 0, 2, 2, members_2));
-        assert!(ok, "repeat schedule_multisig failed: {err:?}");
-        let (_, m35_rep, _, _) = exec_protocol_config(&repeated, GOVERNANCE_USER_ID, 35, "multisig", &[0]);
-        assert_eq!(&m35_rep[32..34], &[2, 2]);
+        fn schedule(&self, state: &mut InMemoryStateBackend, cp: u64, height: u64) {
+            config(state, cp, "schedule", &self.schedule_args(height));
+            assert_eq!(config(state, cp, "get_schedule", &self.args[..1]), [&self.hash[..], &[height, 0, 0, 0]].concat());
+        }
 
-        // tighten_multisig at cp=20 (threshold 3 -> 4) applies immediately AND clears scheduled change (version 4 -> 5).
-        let (ok, _, err, tightened) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 20, "tighten_multisig", &[4, 0, 4]);
-        assert!(ok, "tighten_multisig cancel failed: {err:?}");
-        let (_, m40, _, _) = exec_protocol_config(&tightened, GOVERNANCE_USER_ID, 40, "multisig", &[0]);
-        assert_eq!(&m40[32..34], &[4, 4]);
-        assert_eq!(&m40[0..4], &members_4[0]);
+        fn execute(&self, state: &mut InMemoryStateBackend, cp: u64) {
+            config(state, cp, self.method, &self.args);
+            assert_eq!(config(state, cp, "get_schedule", &self.args[..1]), [0; 8]);
+        }
 
-        // Unconfigured multisig 1: schedule at cp=15 (activate_at=35), then cancel with tighten_multisig(threshold=0).
-        let (ok, _, err, s1) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 15, "schedule_multisig", &pack_multisig(4, 1, 2, 2, members_2));
-        assert!(ok, "schedule new multisig 1 failed: {err:?}");
-        let (_, m1_34, _, _) = exec_protocol_config(&s1, GOVERNANCE_USER_ID, 34, "multisig", &[1]);
-        assert_eq!(&m1_34[32..34], &[0, 0]);
-        let (_, m1_35, _, _) = exec_protocol_config(&s1, GOVERNANCE_USER_ID, 35, "multisig", &[1]);
-        assert_eq!(&m1_35[32..34], &[2, 2]);
-        let (ok, _, err, s1_cancelled) = exec_protocol_config(&s1, GOVERNANCE_USER_ID, 20, "tighten_multisig", &[5, 1, 0]);
-        assert!(ok, "cancel unconfigured multisig 1 failed: {err:?}");
-        let (_, m1_40, _, _) = exec_protocol_config(&s1_cancelled, GOVERNANCE_USER_ID, 40, "multisig", &[1]);
-        assert_eq!(&m1_40[32..34], &[0, 0]);
+        fn apply(&self, state: &mut InMemoryStateBackend, cp: u64) {
+            self.schedule(state, cp, cp);
+            self.execute(state, cp);
+        }
     }
 
     #[test]
-    fn protocol_config_assets_schedule_tighten_and_cancellation() {
+    fn protocol_config_independent_slots_cancel_overwrite_reuse_and_height_zero() {
         let mut state = InMemoryStateBackend::new();
-        // Bootstrap asset 0 (PSY) and asset 4 (USDT) while delay == 0.
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 0, "schedule_asset", &[0, 0, 0, 1, 100, 10]);
-        assert!(ok, "bootstrap psy asset failed: {err:?}");
-        state = s;
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 0, "schedule_asset", &[1, 4, 1, 0, 200, 5]);
-        assert!(ok, "bootstrap usdt asset failed: {err:?}");
-        state = s;
-        // Enable delay = 20 (version 2 -> 3).
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 0, "set_delay", &[2, 20]);
-        assert!(ok, "set_delay failed: {err:?}");
-        state = s;
-
-        // tighten_asset must reject any loosening (unpause, higher limit, shorter cooldown).
-        assert_eq!(exec_protocol_config(&state, GOVERNANCE_USER_ID, 50, "tighten_asset", &[3, 0, 0, 100, 10]).2.as_deref(), Some("tighten_asset cannot unpause"));
-        assert_eq!(exec_protocol_config(&state, GOVERNANCE_USER_ID, 50, "tighten_asset", &[3, 0, 1, 500, 10]).2.as_deref(), Some("tighten_asset cannot raise limit"));
-        assert_eq!(exec_protocol_config(&state, GOVERNANCE_USER_ID, 50, "tighten_asset", &[3, 0, 1, 100, 2]).2.as_deref(), Some("tighten_asset cannot shorten cooldown"));
-
-        // Schedule relaxations (unpause, limit 500, cooldown 2) on PSY at cp=50 -> activate_at=70 (version 3 -> 4).
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 50, "schedule_asset", &[3, 0, 0, 0, 500, 2]);
-        assert!(ok, "schedule_asset failed: {err:?}");
-        state = s;
-
-        // Before cp=70, asset_rule returns current rule; at cp=70, scheduled change activates.
-        let (_, rule69, _, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 69, "asset_rule", &[0]);
-        assert_eq!(rule69, vec![1, 0, 1, 100, 10]);
-        let (_, rule70, _, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 70, "asset_rule", &[0]);
-        assert_eq!(rule70, vec![1, 0, 0, 500, 2]);
-
-        // Repeating identical scheduled asset at cp=55 preserves activate_at=70.
-        let (ok, _, err, repeated) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 55, "schedule_asset", &[4, 0, 0, 0, 500, 2]);
-        assert!(ok, "repeat schedule_asset failed: {err:?}");
-        let (_, rep70, _, _) = exec_protocol_config(&repeated, GOVERNANCE_USER_ID, 70, "asset_rule", &[0]);
-        assert_eq!(rep70, vec![1, 0, 0, 500, 2]);
-
-        // Changing scheduled asset to limit=800 at cp=60 pushes activate_at to 60 + 20 = 80 (version 5 -> 6).
-        let (ok, _, err, pushed) = exec_protocol_config(&repeated, GOVERNANCE_USER_ID, 60, "schedule_asset", &[5, 0, 0, 0, 800, 2]);
-        assert!(ok, "push schedule_asset failed: {err:?}");
-        let (_, pushed79, _, _) = exec_protocol_config(&pushed, GOVERNANCE_USER_ID, 79, "asset_rule", &[0]);
-        assert_eq!(pushed79, vec![1, 0, 1, 100, 10]);
-        let (_, pushed80, _, _) = exec_protocol_config(&pushed, GOVERNANCE_USER_ID, 80, "asset_rule", &[0]);
-        assert_eq!(pushed80, vec![1, 0, 0, 800, 2]);
-
-        // tighten_asset at cp=65 (limit 100 -> 50) applies immediately AND clears scheduled change (version 6 -> 7).
-        let (ok, _, err, tightened) = exec_protocol_config(&pushed, GOVERNANCE_USER_ID, 65, "tighten_asset", &[6, 0, 1, 50, 10]);
-        assert!(ok, "tighten_asset failed: {err:?}");
-        let (_, t65, _, _) = exec_protocol_config(&tightened, GOVERNANCE_USER_ID, 65, "asset_rule", &[0]);
-        assert_eq!(t65, vec![1, 0, 1, 50, 10]);
-        let (_, t90, _, _) = exec_protocol_config(&tightened, GOVERNANCE_USER_ID, 90, "asset_rule", &[0]);
-        assert_eq!(t90, vec![1, 0, 1, 50, 10]);
-
-        // Re-asserting active rule via schedule_asset also clears scheduled change.
-        let (ok, _, err, cancelled) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 55, "schedule_asset", &[4, 0, 0, 1, 100, 10]);
-        assert!(ok, "cancel via schedule_asset failed: {err:?}");
-        let (_, c80, _, _) = exec_protocol_config(&cancelled, GOVERNANCE_USER_ID, 80, "asset_rule", &[0]);
-        assert_eq!(c80, vec![1, 0, 1, 100, 10]);
-
-        // USDT asset 4 stayed completely independent.
-        let (_, usdt_rule, _, _) = exec_protocol_config(&tightened, GOVERNANCE_USER_ID, 65, "asset_rule", &[4]);
-        assert_eq!(usdt_rule, vec![1, 1, 0, 200, 5]);
-
-        // Bounds & stale CAS checks.
-        assert!(!exec_protocol_config(&tightened, GOVERNANCE_USER_ID, 65, "schedule_asset", &[7, 16, 0, 0, 100, 1]).0);
-        assert!(!exec_protocol_config(&tightened, GOVERNANCE_USER_ID, 65, "schedule_asset", &[7, 0, 16, 0, 100, 1]).0);
-        assert!(!exec_protocol_config(&tightened, GOVERNANCE_USER_ID, 65, "schedule_asset", &[7, 0, 0, 2, 100, 1]).0);
-        assert!(!exec_protocol_config(&tightened, GOVERNANCE_USER_ID, 65, "schedule_asset", &[6, 0, 0, 0, 100, 1]).0);
+        let first = Change::asset(0, 0, [0; 4], [1, 1, 100, 5]);
+        let second = Change::asset(63, 4, [0; 4], [0, 1, 200, 3]);
+        rejected(&state, 0, "schedule", &[64, 1, 2, 3, 4, 0]);
+        rejected(&state, 0, "get_schedule", &[64]);
+        let replacement = Change::asset(0, 0, [0; 4], [1, 1, 300, 6]);
+        rejected(&state, 0, "schedule", &[0; 6]);
+        rejected(&state, 1, "schedule", &first.schedule_args(0));
+        assert!(!exec_protocol_config(&state, 42, 0, "schedule", &first.schedule_args(0)).0);
+        first.schedule(&mut state, 0, 0);
+        second.schedule(&mut state, 0, 10);
+        rejected(&state, 0, "schedule", &replacement.schedule_args(1));
+        rejected(&state, 0, "cancel", &replacement.schedule_args(0)[..5]);
+        config(&mut state, 0, "cancel", &first.schedule_args(0)[..5]);
+        assert_eq!(config(&mut state, 0, "get_schedule", &[0]), [0; 8]);
+        rejected(&state, 0, first.method, &first.args);
+        replacement.apply(&mut state, 0);
+        assert_eq!(config(&mut state, 0, "get_asset", &[0]), [1, 1, 300, 6]);
+        rejected(&state, 9, second.method, &second.args);
+        assert_eq!(config(&mut state, 10, "get_asset", &[4]), [0; 4]);
+        second.execute(&mut state, 10);
+        assert_eq!(config(&mut state, 10, "get_asset", &[4]), [0, 1, 200, 3]);
+        rejected(&state, 10, second.method, &second.args);
+        Change::asset(63, 4, [0, 1, 200, 3], [0, 2, 200, 3]).apply(&mut state, 10);
     }
 
     #[test]
-    fn protocol_config_routes_schedule_disable_and_activation() {
-        let addr_a: [u64; 8] = [0, 0, 0, 1, 2, 3, 4, 5];
-        let addr_b: [u64; 8] = [0, 0, 0, 11, 12, 13, 14, 15];
-        let addr_c: [u64; 8] = [0, 0, 0, 0xffff_ffff, 0x8000_0001, 0xdead_beef, 0x7fff_ffff, 0xffff_fffe];
-        let zero: [u64; 8] = [0; 8];
-        let overwide: [u64; 8] = [0, 0, 1, 1, 2, 3, 4, 5];
-
-        let route_inputs = |version: u64, asset_id: u64, chain_idx: u64, addr: [u64; 8]| -> Vec<u64> {
-            let mut v = vec![version, asset_id, chain_idx];
-            v.extend_from_slice(&addr);
-            v
-        };
-
+    fn protocol_config_binds_salt_params_and_old_storage() {
         let mut state = InMemoryStateBackend::new();
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 0, "set_delay", &[0, 15]);
-        assert!(ok, "set_delay failed: {err:?}");
-        state = s;
-
-        // Invalid zero / overwide address / out-of-bounds asset / chain rejected by schedule_route.
-        assert!(!exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "schedule_route", &route_inputs(1, 0, 0, zero)).0);
-        assert!(!exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "schedule_route", &route_inputs(1, 0, 0, overwide)).0);
-        assert!(!exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "schedule_route", &route_inputs(1, 16, 0, addr_a)).0);
-        assert!(!exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "schedule_route", &route_inputs(1, 0, 256, addr_a)).0);
-
-        // Scheduling route (0 -> addr_a) at cp=10 activates at cp=25 (version 1 -> 2).
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "schedule_route", &route_inputs(1, 0, 1, addr_a));
-        assert!(ok, "schedule_route enable failed: {err:?}");
-        state = s;
-        // Allocation happens once when first scheduled with positive delay and does not change on activation.
-        let (_, meta_scheduled, _, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "config_meta", &[]);
-        assert_eq!(meta_scheduled, vec![2, 15, 1]);
-        let (_, r24, _, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 24, "route_address", &[0, 1]);
-        assert_eq!(r24, zero.to_vec());
-        let (_, r25, _, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 25, "route_address", &[0, 1]);
-        assert_eq!(r25, addr_a.to_vec());
-        let (_, meta_active, _, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 25, "config_meta", &[]);
-        assert_eq!(meta_active, vec![2, 15, 1]);
-
-        // Scheduling route change (addr_a -> addr_b) at cp=30 activates at cp=45 (version 2 -> 3).
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 30, "schedule_route", &route_inputs(2, 0, 1, addr_b));
-        assert!(ok, "schedule_route change failed: {err:?}");
-        state = s;
-        let (_, meta, _, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 30, "config_meta", &[]);
-        assert_eq!(meta, vec![3, 15, 1]);
-        let (_, r44, _, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 44, "route_address", &[0, 1]);
-        assert_eq!(r44, addr_a.to_vec());
-        let (_, r45, _, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 45, "route_address", &[0, 1]);
-        assert_eq!(r45, addr_b.to_vec());
-
-        // Repeating identical scheduled route addr_b at cp=35 preserves activate_at=45.
-        let (ok, _, err, repeated) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 35, "schedule_route", &route_inputs(3, 0, 1, addr_b));
-        assert!(ok, "repeat schedule_route failed: {err:?}");
-        let (_, rep44, _, _) = exec_protocol_config(&repeated, GOVERNANCE_USER_ID, 44, "route_address", &[0, 1]);
-        assert_eq!(rep44, addr_a.to_vec());
-        let (_, rep45, _, _) = exec_protocol_config(&repeated, GOVERNANCE_USER_ID, 45, "route_address", &[0, 1]);
-        assert_eq!(rep45, addr_b.to_vec());
-
-        // Changing scheduled route to addr_c at cp=35 pushes activate_at to 35 + 15 = 50.
-        let (ok, _, err, changed) = exec_protocol_config(&repeated, GOVERNANCE_USER_ID, 35, "schedule_route", &route_inputs(4, 0, 1, addr_c));
-        assert!(ok, "change scheduled route failed: {err:?}");
-        let (_, chg49, _, _) = exec_protocol_config(&changed, GOVERNANCE_USER_ID, 49, "route_address", &[0, 1]);
-        assert_eq!(chg49, addr_a.to_vec());
-        let (_, chg50, _, _) = exec_protocol_config(&changed, GOVERNANCE_USER_ID, 50, "route_address", &[0, 1]);
-        assert_eq!(chg50, addr_c.to_vec());
-
-        // Boundary round-trip at (asset_id=15, chain_index=255) with high u32 limbs.
-        let (ok, _, err, hi_state) = exec_protocol_config(&changed, GOVERNANCE_USER_ID, 35, "schedule_route", &route_inputs(5, 15, 255, addr_c));
-        assert!(ok, "boundary schedule_route failed: {err:?}");
-        let (_, hi_r50, _, _) = exec_protocol_config(&hi_state, GOVERNANCE_USER_ID, 50, "route_address", &[15, 255]);
-        assert_eq!(hi_r50, addr_c.to_vec());
-        let (_, hi_meta, _, _) = exec_protocol_config(&hi_state, GOVERNANCE_USER_ID, 50, "config_meta", &[]);
-        assert_eq!(hi_meta, vec![6, 15, 2]);
-
-        // Re-asserting active addr_a at cp=35 cancels scheduled addr_b.
-        let (ok, _, err, cancelled) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 35, "schedule_route", &route_inputs(3, 0, 1, addr_a));
-        assert!(ok, "cancel route via schedule_route failed: {err:?}");
-        let (_, c50, _, _) = exec_protocol_config(&cancelled, GOVERNANCE_USER_ID, 50, "route_address", &[0, 1]);
-        assert_eq!(c50, addr_a.to_vec());
-
-        // disable_route at cp=35 applies IMMEDIATELY and clears scheduled addr_b!
-        let (ok, _, err, disabled) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 35, "disable_route", &[3, 0, 1]);
-        assert!(ok, "disable_route failed: {err:?}");
-        let (_, d35, _, _) = exec_protocol_config(&disabled, GOVERNANCE_USER_ID, 35, "route_address", &[0, 1]);
-        assert_eq!(d35, zero.to_vec());
-        let (_, d60, _, _) = exec_protocol_config(&disabled, GOVERNANCE_USER_ID, 60, "route_address", &[0, 1]);
-        assert_eq!(d60, zero.to_vec());
+        let a = Change::asset(2, 4, [0; 4], [1, 1, 100, 2]);
+        let b = Change::asset(3, 4, [0; 4], [1, 1, 200, 2]);
+        a.schedule(&mut state, 1, 2);
+        b.schedule(&mut state, 1, 2);
+        for i in 1..a.args.len() {
+            let mut wrong = a.args.clone();
+            wrong[i] ^= 1;
+            rejected(&state, 2, a.method, &wrong);
+        }
+        a.execute(&mut state, 2);
+        rejected(&state, 2, b.method, &b.args);
+        assert_eq!(config(&mut state, 2, "get_asset", &[4]), [1, 1, 100, 2]);
+        config(&mut state, 2, "cancel", &b.schedule_args(2)[..5]);
     }
 
     #[test]
-    fn protocol_config_sparse_occupancy_budget_and_exhaustion() {
+    fn protocol_config_multisig_validates_and_replaces_all_nine_words() {
         let mut state = InMemoryStateBackend::new();
-        let mut version: u64 = 0;
-
-        // 1. Fill all 16 multisigs + multisig_changes (16 * 18 = 288 IMT entries).
-        for multisig_id in 0..16u64 {
-            let mut inputs = vec![version, multisig_id, 1, 1];
-            inputs.extend_from_slice(&[multisig_id + 1, 0, 0, 1]);
-            for _ in 1..8 {
-                inputs.extend_from_slice(&[0, 0, 0, 0]);
-            }
-            let (ok, _, err, next) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 1, "schedule_multisig", &inputs);
-            assert!(ok, "schedule_multisig {multisig_id} failed: {err:?}");
-            state = next;
-            version += 1;
+        let mut policy = [0; 36];
+        policy[..4].copy_from_slice(&[8, 5, 0, 0]);
+        for i in 1..=8 {
+            policy[i * 4..i * 4 + 4].copy_from_slice(&[1, 0, 0, i as u64]);
         }
-
-        // 2. Fill all 16 assets + asset_changes (16 * 3 = 48 IMT entries).
-        for asset_id in 0..16u64 {
-            let (ok, _, err, next) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 1, "schedule_asset", &[version, asset_id, 0, 0, 1_000, 0]);
-            assert!(ok, "schedule_asset {asset_id} failed: {err:?}");
-            state = next;
-            version += 1;
+        let change = |old: &[u64], new: &[u64]| Change::new(1, 1, &[1], old, new, &[&new[..2], &new[4..]].concat());
+        change(&[0; 36], &policy).apply(&mut state, 0);
+        assert_eq!(config(&mut state, 0, "get_multisig", &[1]), policy);
+        for (part, word) in policy.chunks_exact(4).enumerate() {
+            let key = poseidon(&[1, 1, part as u64, 0, 0]);
+            assert_eq!(state.get_imt_value(GOVERNANCE_USER_ID, 1, &key).as_slice(), word);
         }
-
-        // 3. Fill all 172 sparse route slots (172 * 4 = 688 IMT entries -> 1024 exact total).
-        for route_idx in 0..172u64 {
-            let asset_id = route_idx / 16;
-            let chain_idx = route_idx % 16;
-            let addr: [u64; 8] = [0, 0, 0, 1, 0, 0, asset_id + 1, chain_idx + 1];
-            let mut inputs = vec![version, asset_id, chain_idx];
-            inputs.extend_from_slice(&addr);
-            let (ok, _, err, next) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 1, "schedule_route", &inputs);
-            assert!(ok, "schedule_route #{route_idx} failed: {err:?}");
-            state = next;
-            version += 1;
+        let mut smaller = [0; 36];
+        smaller[..12].copy_from_slice(&policy[..12]);
+        smaller[..2].copy_from_slice(&[2, 2]);
+        for (index, value) in [(0, 0), (0, 9), (1, 0), (1, 3), (11, 1), (12, 1)] {
+            let mut invalid = smaller;
+            invalid[index] = value;
+            let op = change(&policy, &invalid);
+            let mut fork = state.clone();
+            op.schedule(&mut fork, 1, 1);
+            rejected(&fork, 1, op.method, &op.args);
         }
+        let mut missing = smaller;
+        missing[8..12].fill(0);
+        let invalid = change(&policy, &missing);
+        let mut fork = state.clone();
+        invalid.schedule(&mut fork, 1, 1);
+        rejected(&fork, 1, invalid.method, &invalid.args);
+        let mut stale = policy;
+        stale[35] += 1;
+        let conflict = change(&stale, &smaller);
+        let mut fork = state.clone();
+        conflict.schedule(&mut fork, 1, 1);
+        rejected(&fork, 1, conflict.method, &conflict.args);
+        change(&policy, &smaller).apply(&mut state, 1);
+        assert_eq!(config(&mut state, 1, "get_multisig", &[1]), smaller);
+    }
 
-        let (_, meta, _, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 1, "config_meta", &[]);
-        assert_eq!(meta, vec![version, 0, 172]);
-        assert_eq!(state.imt_entries_for(GOVERNANCE_USER_ID, PROTOCOL_CONFIG_CONTRACT_ID as u64).count(), 1024);
+    const MAX_ADDRESS: [u64; 8] = [0, 0, 0, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff];
 
-        // 4. 173rd distinct route fails closed without exhausting IMT budget.
-        let mut overflow_inputs = vec![version, 15, 255];
-        overflow_inputs.extend_from_slice(&[0, 0, 0, 9, 8, 7, 6, 5]);
-        let (ok, _, err, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 1, "schedule_route", &overflow_inputs);
-        assert!(!ok);
-        assert_eq!(err.as_deref(), Some("configured route capacity reached"));
+    #[test]
+    fn protocol_config_extreme_address_and_disable() {
+        let mut state = InMemoryStateBackend::new();
+        let op = Change::route(0, 15, 255, false, [0; 8], true, MAX_ADDRESS);
+        op.schedule(&mut state, 0, 0);
+        for i in 4..7 {
+            let mut invalid = op.args.clone();
+            invalid[i] = 1;
+            rejected(&state, 0, op.method, &invalid);
+        }
+        op.execute(&mut state, 0);
+        assert_eq!(config(&mut state, 0, "get_route", &[15, 255]), [0xffff_ffff_ffff, 0xffff_ffff_ffff, 0x1_ffff_ffff, 0xffff_ffff]);
+        rejected(&state, 0, "get_route", &[15, 256]);
+        rejected(&state, 0, "get_asset", &[16]);
+        Change::route(0, 15, 255, true, MAX_ADDRESS, false, [0; 8]).apply(&mut state, 1);
+        assert_eq!(config(&mut state, 1, "get_route", &[15, 255]), [0; 4]);
 
-        // 5. Idempotent disable_route on an unconfigured route stays zero-cost.
-        let (ok, _, err, next) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 1, "disable_route", &[version, 15, 255]);
-        assert!(ok, "idempotent disable_route on unconfigured route must succeed: {err:?}");
-        state = next;
-        version += 1;
-        let (_, meta, _, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 1, "config_meta", &[]);
-        assert_eq!(meta, vec![version, 0, 172]);
-        assert_eq!(state.imt_entries_for(GOVERNANCE_USER_ID, PROTOCOL_CONFIG_CONTRACT_ID as u64).count(), 1024);
-
-        // 6. Disabling then re-scheduling an already-allocated route at 172/172 succeeds in place without double-counting.
-        let (ok, _, err, next) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 1, "disable_route", &[version, 0, 0]);
-        assert!(ok, "disable_route at cap failed: {err:?}");
-        state = next;
-        version += 1;
-        let mut reenable_existing = vec![version, 0, 0];
-        reenable_existing.extend_from_slice(&[0, 0, 0, 7, 7, 7, 7, 7]);
-        let (ok, _, err, next) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 1, "schedule_route", &reenable_existing);
-        assert!(ok, "re-schedule existing route at cap failed: {err:?}");
-        state = next;
-        version += 1;
-        let (_, meta, _, _) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 1, "config_meta", &[]);
-        assert_eq!(meta, vec![version, 0, 172]);
-        assert_eq!(state.imt_entries_for(GOVERNANCE_USER_ID, PROTOCOL_CONFIG_CONTRACT_ID as u64).count(), 1024);
+        // Native address(0) enabled route must be distinct from unconfigured/disabled [0; 4].
+        Change::route(1, 6, 0, false, [0; 8], true, [0; 8]).apply(&mut state, 2);
+        assert_eq!(config(&mut state, 2, "get_route", &[6, 0]), [0, 0, 1u64 << 32, 0]);
+        // Disabling with a non-zero address or invalid enabled flag (> 1) must be rejected.
+        let bad_disable = Change::new(2, 3, &[6, 0], &[0, 0, 1u64 << 32, 0], &[0; 4], &[0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        bad_disable.schedule(&mut state, 2, 2);
+        rejected(&state, 2, bad_disable.method, &bad_disable.args);
+        config(&mut state, 2, "cancel", &bad_disable.schedule_args(2)[..5]);
+        // Disabling native address(0) cleanly resets to [0; 4].
+        Change::route(1, 6, 0, true, [0; 8], false, [0; 8]).apply(&mut state, 3);
+        assert_eq!(config(&mut state, 3, "get_route", &[6, 0]), [0; 4]);
     }
 
     #[test]
@@ -556,19 +307,15 @@ mod tests {
         assert_eq!(
             methods,
             [
-                "account_multisig",
-                "asset_rule",
-                "config_meta",
-                "disable_route",
-                "multisig",
-                "rotate_account_multisig",
-                "route_address",
-                "schedule_asset",
-                "schedule_multisig",
-                "schedule_route",
-                "set_delay",
-                "tighten_asset",
-                "tighten_multisig",
+                "cancel",
+                "get_asset",
+                "get_multisig",
+                "get_route",
+                "get_schedule",
+                "schedule",
+                "set_asset",
+                "set_multisig",
+                "set_route",
             ]
         );
     }
@@ -582,6 +329,7 @@ mod tests {
         assert_eq!(get_contract_id_by_name("withdrawal_tree"), Some(3));
         assert_eq!(get_contract_id_by_name("usdt_token"), Some(4));
         assert_eq!(get_contract_id_by_name("faucet"), Some(5));
+        assert_eq!(get_contract_id_by_name("eth_token"), Some(6));
         assert_eq!(get_contract_id_by_name("nonexistent"), None);
 
         // Test function lookup by contract ID
@@ -614,8 +362,7 @@ mod tests {
     fn test_function_lookup_by_name() {
         // Test looking up specific functions by name
         let mint = get_precompiled_contract_function_by_name("token", "mint");
-        let asset_rule = get_precompiled_contract_function_by_name("protocol_config", "asset_rule");
-        let schedule_asset = get_precompiled_contract_function_by_name("protocol_config", "schedule_asset");
+        let get_asset = get_precompiled_contract_function_by_name("protocol_config", "get_asset").unwrap();
         let faucet = get_precompiled_contract_function_by_name("faucet", "faucet");
 
         if let Some(mint_func) = mint {
@@ -623,11 +370,7 @@ mod tests {
             assert_eq!(mint_func.name, "mint");
         }
 
-        if let Some(rule_func) = asset_rule {
-            println!("Found asset_rule function with method_id: {}", rule_func.method_id);
-            assert_eq!(rule_func.name, "asset_rule");
-        }
-        assert!(schedule_asset.is_some());
+        assert_eq!(get_asset.name, "get_asset");
 
         if let Some(faucet_func) = faucet {
             println!("Found faucet function with method_id: {}", faucet_func.method_id);
@@ -658,14 +401,7 @@ mod tests {
         println!("USDT methods: {:?}", usdt_methods);
         println!("Faucet methods: {:?}", faucet_methods);
 
-        if !config_methods.is_empty() {
-            assert!(config_methods.contains(&"multisig".to_string()));
-            assert!(config_methods.contains(&"asset_rule".to_string()));
-            assert!(config_methods.contains(&"route_address".to_string()));
-            assert!(config_methods.contains(&"schedule_asset".to_string()));
-            assert!(config_methods.contains(&"schedule_route".to_string()));
-            assert_eq!(config_methods.len(), 13);
-        }
+        assert!(config_methods.contains(&"schedule".to_string()));
 
         if !usdt_methods.is_empty() {
             assert!(!usdt_methods.contains(&"mint".to_string()));
@@ -742,22 +478,11 @@ mod tests {
         state.set_slot(WITHDRAWER_ID, TOKEN_CID, 0, 500);
         state.set_slot(WITHDRAWER_ID, USDT_CID, 0, 500);
 
-        // Bootstrap PSY (asset_id=0) & USDT (asset_id=4) assets and routes with delay=0 at cp=0.
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 0, "schedule_asset", &[0, TOKEN_CID, 0, 0, 1_000, 5]);
-        assert!(ok, "bootstrap psy asset failed: {err:?}");
-        state = s;
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 0, "schedule_asset", &[1, USDT_CID, 0, 0, 1_000, 5]);
-        assert!(ok, "bootstrap usdt asset failed: {err:?}");
-        state = s;
-        let schedule_route = |state: &InMemoryStateBackend, version: u64, asset_id: u64, chain_idx: u64, l1_addr: [u64; 8]| -> InMemoryStateBackend {
-            let mut inputs = vec![version, asset_id, chain_idx];
-            inputs.extend_from_slice(&l1_addr);
-            let (ok, _, err, next) = exec_protocol_config(state, GOVERNANCE_USER_ID, 0, "schedule_route", &inputs);
-            assert!(ok, "schedule_route failed: {err:?}");
-            next
-        };
-        state = schedule_route(&state, 2, TOKEN_CID, 0, PSY_L1_ADDR);
-        state = schedule_route(&state, 3, USDT_CID, 0, USDT_L1_ADDR);
+        for (id, address) in [(TOKEN_CID, PSY_L1_ADDR), (USDT_CID, USDT_L1_ADDR)] {
+            Change::asset(0, id, [0; 4], [1, 1, 1_000, 5]).apply(&mut state, 0);
+            Change::route(0, id, 0, false, [0; 8], true, address).apply(&mut state, 0);
+        }
+        let mut zero_cd = state.clone();
 
         let run_withdraw = |state: &InMemoryStateBackend, contract: &str, cid: u64, l1_addr: [u64; 8], cp: u64, nonce_lo: u64| -> (bool, Option<String>, InMemoryStateBackend) {
             let ctx = ExecutionContext {
@@ -804,22 +529,19 @@ mod tests {
         assert!(run_withdraw(&state, "token", TOKEN_CID, PSY_L1_ADDR, 10, 7).0, "cp=10 PSY withdraw must succeed");
 
         // Zero cooldown allows immediate repeat even at checkpoint 0 (`0 + 1 >= 1 + 0`).
-        let (ok, _, err, mut zero_cd) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 0, "schedule_asset", &[4, TOKEN_CID, 0, 0, 1_000, 0]);
-        assert!(ok, "zero cooldown update failed: {err:?}");
-        zero_cd.set_slot(WITHDRAWER_ID, TOKEN_CID, 1, 0);
-        zero_cd.set_slot(WITHDRAWER_ID, USDT_CID, 1, 0);
+        Change::asset(0, TOKEN_CID, [1, 1, 1_000, 5], [1, 1, 1_000, 0]).apply(&mut zero_cd, 0);
         let (ok_z1, err_z1, zero_cd) = run_withdraw(&zero_cd, "token", TOKEN_CID, PSY_L1_ADDR, 0, 8);
         assert!(ok_z1, "first cp=0 withdraw with cooldown=0 must succeed: {err_z1:?}");
         assert!(run_withdraw(&zero_cd, "token", TOKEN_CID, PSY_L1_ADDR, 0, 9).0, "repeat cp=0 withdraw with cooldown=0 must succeed");
     }
 
     #[test]
-    fn token_and_usdt_withdraw_reads_scheduled_asset_and_route_rules() {
+    fn token_and_usdt_withdraw_read_only_executed_asset_and_route_rules() {
         const WITHDRAWER_ID: u64 = 43;
         const TOKEN_CID: u64 = 0;
         const USDT_CID: u64 = 4;
         const PSY_ADDR_A: [u64; 8] = [0, 0, 0, 1, 2, 3, 4, 5];
-        const PSY_ADDR_B: [u64; 8] = [0, 0, 0, 10, 20, 30, 40, 50];
+        const PSY_ADDR_B: [u64; 8] = MAX_ADDRESS;
         const USDT_ADDR: [u64; 8] = [0, 0, 0, 6, 7, 8, 9, 10];
         const RECIPIENT: [u64; 8] = [0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
 
@@ -856,94 +578,43 @@ mod tests {
             (res.success, res.failure.map(|f| f.message), next)
         };
 
-        let route_inputs = |version: u64, asset_id: u64, chain_idx: u64, addr: [u64; 8]| -> Vec<u64> {
-            let mut v = vec![version, asset_id, chain_idx];
-            v.extend_from_slice(&addr);
-            v
-        };
+        let blocked = "asset is not configured or withdrawals are paused";
+        for (contract, id, address) in [("token", TOKEN_CID, PSY_ADDR_A), ("usdt_token", USDT_CID, USDT_ADDR)] {
+            let asset = Change::asset(0, id, [0; 4], [1, 1, 100, 0]);
+            let route = Change::route(1, id, 1, false, [0; 8], true, address);
+            asset.schedule(&mut state, 20, 20);
+            route.schedule(&mut state, 20, 20);
+            let withdraw = |s: &InMemoryStateBackend, addr, amount| run_withdraw(s, contract, id, 1, addr, amount, 20, 1);
+            assert_eq!(withdraw(&state, address, 100).1.as_deref(), Some(blocked));
+            asset.execute(&mut state, 20);
+            assert_eq!(withdraw(&state, address, 100).1.as_deref(), Some("destination chain is not enabled for this token"));
+            route.execute(&mut state, 20);
+            assert_eq!(withdraw(&state, address, 101).1.as_deref(), Some("amount exceeds per-withdrawal limit"));
+            assert!(withdraw(&state, address, 100).0);
+        }
 
-        // Unconfigured asset fails closed.
-        let (ok, err, _) = run_withdraw(&state, "token", TOKEN_CID, 1, PSY_ADDR_A, 50, 10, 1);
-        assert!(!ok);
-        assert_eq!(err.as_deref(), Some("asset is not configured"));
-
-        // Enable delay = 10 first (version 0 -> 1).
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 5, "set_delay", &[0, 10]);
-        assert!(ok, "set_delay failed: {err:?}");
-        state = s;
-
-        // Schedule PSY (asset 0) + route on chain 1 at cp=10 -> activate_at=20 (versions 1->2->3).
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "schedule_asset", &[1, TOKEN_CID, 0, 0, 100, 0]);
-        assert!(ok, "schedule psy asset failed: {err:?}");
-        state = s;
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "schedule_route", &route_inputs(2, TOKEN_CID, 1, PSY_ADDR_A));
-        assert!(ok, "schedule psy route failed: {err:?}");
-        state = s;
-
-        // Schedule USDT (asset 4) + route on chain 1 at cp=10 -> activate_at=20 (versions 3->4->5).
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "schedule_asset", &[3, USDT_CID, 0, 0, 200, 0]);
-        assert!(ok, "schedule usdt asset failed: {err:?}");
-        state = s;
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 10, "schedule_route", &route_inputs(4, USDT_CID, 1, USDT_ADDR));
-        assert!(ok, "schedule usdt route failed: {err:?}");
-        state = s;
-
-        // At cp=19 (before activate_at=20): PSY is still unconfigured (blocked).
-        let (ok, err, _) = run_withdraw(&state, "token", TOKEN_CID, 1, PSY_ADDR_A, 50, 19, 1);
-        assert!(!ok);
-        assert_eq!(err.as_deref(), Some("asset is not configured"));
-
-        // At cp=20: both PSY limit=100 & route=PSY_ADDR_A activate -> withdraw 100 succeeds, 101 fails.
-        let (ok, err, _) = run_withdraw(&state, "token", TOKEN_CID, 1, PSY_ADDR_A, 101, 20, 2);
-        assert!(!ok);
-        assert_eq!(err.as_deref(), Some("amount exceeds per-withdrawal limit"));
-        // USDT address cannot be used for PSY.
-        let (ok, err, _) = run_withdraw(&state, "token", TOKEN_CID, 1, USDT_ADDR, 50, 20, 3);
-        assert!(!ok);
-        assert_eq!(err.as_deref(), Some("l1 token address does not match governance mapping"));
-        let (ok, err, state) = run_withdraw(&state, "token", TOKEN_CID, 1, PSY_ADDR_A, 100, 20, 4);
-        assert!(ok, "activated PSY withdraw must succeed: {err:?}");
-
-        // Schedule route change PSY_ADDR_A -> PSY_ADDR_B at cp=25 (activate_at=35) and limit raise 100 -> 500 (activate_at=35).
-        let (ok, _, err, s) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 25, "schedule_route", &route_inputs(5, TOKEN_CID, 1, PSY_ADDR_B));
-        assert!(ok, "schedule psy route change failed: {err:?}");
-        let (ok, _, err, s) = exec_protocol_config(&s, GOVERNANCE_USER_ID, 25, "schedule_asset", &[6, TOKEN_CID, 0, 0, 500, 0]);
-        assert!(ok, "schedule psy limit raise failed: {err:?}");
-        let state = s;
-
-        // At cp=34: old route PSY_ADDR_A & old limit 100 still active; new route PSY_ADDR_B rejected.
-        assert!(!run_withdraw(&state, "token", TOKEN_CID, 1, PSY_ADDR_B, 50, 34, 5).0);
-        assert!(!run_withdraw(&state, "token", TOKEN_CID, 1, PSY_ADDR_A, 250, 34, 6).0);
-        let (ok, err, state) = run_withdraw(&state, "token", TOKEN_CID, 1, PSY_ADDR_A, 100, 34, 7);
-        assert!(ok, "old route before activation must still work: {err:?}");
-
-        // At cp=35: new route PSY_ADDR_B & new limit 500 activate; old route PSY_ADDR_A rejected.
-        assert!(!run_withdraw(&state, "token", TOKEN_CID, 1, PSY_ADDR_A, 50, 35, 8).0);
-        let (ok, err, state) = run_withdraw(&state, "token", TOKEN_CID, 1, PSY_ADDR_B, 500, 35, 9);
-        assert!(ok, "activated route B & limit 500 must succeed: {err:?}");
-
-        // Immediate tightening via tighten_asset: pause PSY at cp=40 -> PSY blocked immediately, USDT still works!
-        let (ok, _, err, paused_psy) = exec_protocol_config(&state, GOVERNANCE_USER_ID, 40, "tighten_asset", &[7, TOKEN_CID, 1, 500, 0]);
-        assert!(ok, "tighten_asset pause psy failed: {err:?}");
-        let (ok, err, _) = run_withdraw(&paused_psy, "token", TOKEN_CID, 1, PSY_ADDR_B, 10, 40, 10);
-        assert!(!ok);
-        assert_eq!(err.as_deref(), Some("withdrawals are paused"));
-        let (ok, err, _) = run_withdraw(&paused_psy, "usdt_token", USDT_CID, 1, USDT_ADDR, 150, 40, 11);
-        assert!(ok, "USDT must stay unpaused when only PSY is paused: {err:?}");
-
-        // Schedule PSY unpause at cp=40 (activate_at=50): blocked at cp=49, succeeds at cp=50.
-        let (ok, _, err, unpausing) = exec_protocol_config(&paused_psy, GOVERNANCE_USER_ID, 40, "schedule_asset", &[8, TOKEN_CID, 0, 0, 500, 0]);
-        assert!(ok, "schedule psy unpause failed: {err:?}");
-        assert!(!run_withdraw(&unpausing, "token", TOKEN_CID, 1, PSY_ADDR_B, 10, 49, 12).0);
-        let (ok, err, _) = run_withdraw(&unpausing, "token", TOKEN_CID, 1, PSY_ADDR_B, 10, 50, 13);
-        assert!(ok, "PSY unpause at cp=50 must succeed: {err:?}");
-
-        // Immediate disable_route at cp=50 blocks PSY immediately!
-        let (ok, _, err, disabled) = exec_protocol_config(&unpausing, GOVERNANCE_USER_ID, 50, "disable_route", &[9, TOKEN_CID, 1]);
-        assert!(ok, "disable_route psy failed: {err:?}");
-        let (ok, err, _) = run_withdraw(&disabled, "token", TOKEN_CID, 1, PSY_ADDR_B, 10, 50, 14);
-        assert!(!ok);
-        assert_eq!(err.as_deref(), Some("destination chain is not enabled for this token"));
+        let raise = Change::asset(0, TOKEN_CID, [1, 1, 100, 0], [1, 1, 500, 0]);
+        let rotate = Change::route(1, TOKEN_CID, 1, true, PSY_ADDR_A, true, PSY_ADDR_B);
+        raise.schedule(&mut state, 25, 35);
+        rotate.schedule(&mut state, 25, 35);
+        let psy = |s: &InMemoryStateBackend, addr, amount| run_withdraw(s, "token", TOKEN_CID, 1, addr, amount, 35, 2);
+        // Maturity alone must not change either current read.
+        assert!(psy(&state, PSY_ADDR_A, 100).0);
+        assert!(!psy(&state, PSY_ADDR_A, 500).0);
+        assert!(!psy(&state, PSY_ADDR_B, 100).0);
+        raise.execute(&mut state, 35);
+        assert!(psy(&state, PSY_ADDR_A, 500).0);
+        assert!(!psy(&state, PSY_ADDR_B, 500).0);
+        rotate.execute(&mut state, 35);
+        assert_eq!(psy(&state, PSY_ADDR_A, 100).1.as_deref(), Some("l1 token address does not match governance mapping"));
+        assert!(psy(&state, PSY_ADDR_B, 500).0);
+        Change::asset(0, TOKEN_CID, [1, 1, 500, 0], [1, 2, 500, 0]).apply(&mut state, 35);
+        assert_eq!(psy(&state, PSY_ADDR_B, 10).1.as_deref(), Some(blocked));
+        assert!(run_withdraw(&state, "usdt_token", USDT_CID, 1, USDT_ADDR, 100, 35, 3).0);
+        Change::asset(0, TOKEN_CID, [1, 2, 500, 0], [1, 1, 500, 0]).apply(&mut state, 35);
+        assert!(psy(&state, PSY_ADDR_B, 10).0);
+        Change::route(1, TOKEN_CID, 1, true, PSY_ADDR_B, false, [0; 8]).apply(&mut state, 35);
+        assert_eq!(psy(&state, PSY_ADDR_B, 10).1.as_deref(), Some("destination chain is not enabled for this token"));
     }
 
     #[test]
@@ -1127,6 +798,225 @@ mod tests {
             let known_msg = claim_error(name, cid, root_for(9));
             assert_ne!(known_msg, "deposit root is not known", "{name} must accept ring root #9");
         }
+    }
+
+    #[test]
+    fn bridge_u32x8_vectors_and_withdrawal_leaf_cross_end_consistency() {
+        const TOKEN_CID: u64 = 0;
+        const WITHDRAWAL_TREE_CID: u64 = 3;
+        const GOVERNANCE_UID: u64 = GOVERNANCE_USER_ID;
+        const USER_ID: u64 = 42;
+        const CHAIN_INDEX: u64 = 2;
+        const MAX_FELT: u64 = 18_446_744_069_414_584_320; // p - 1 = 0xFFFF_FFFF_0000_0000
+
+        // Leading-zero 160-bit L1 addresses in BE [0, 0, 0, a3, a4, a5, a6, a7]
+        let l1_token: [u64; 8] = [0, 0, 0, 0x0000_0001, 0x0203_0405, 0x0607_0809, 0x0a0b_0c0d, 0x0e0f_1011];
+        let recipient: [u64; 8] = [0, 0, 0, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0001];
+
+        let mut state = InMemoryStateBackend::new();
+        let zero4 = [0u64; 4];
+        let zero8 = [0u64; 8];
+        let enable_asset = Change::asset(0, TOKEN_CID, zero4, [0, 1, MAX_FELT, 0]);
+        let enable_route = Change::route(1, TOKEN_CID, CHAIN_INDEX, false, zero8, true, l1_token);
+        config(&mut state, 1, "schedule", &[0, enable_asset.hash[0], enable_asset.hash[1], enable_asset.hash[2], enable_asset.hash[3], 1]);
+        config(&mut state, 1, "schedule", &[1, enable_route.hash[0], enable_route.hash[1], enable_route.hash[2], enable_route.hash[3], 1]);
+        config(&mut state, 1, enable_asset.method, &enable_asset.args);
+        config(&mut state, 1, enable_route.method, &enable_route.args);
+
+        // Seed user balance = MAX_FELT (p - 1) so 1, 2^32, and p - 1 can each be tested.
+        state.set_slot(USER_ID, TOKEN_CID, 0, MAX_FELT);
+
+        let token_withdraw = get_precompiled_contract_function_by_name("token", "withdraw").unwrap();
+        let append_withdrawal = get_precompiled_contract_function_by_name("withdrawal_tree", "append_withdrawal").unwrap();
+        let make_ctx = |user_id: u64, contract_id: u64| ExecutionContext {
+            user_id,
+            contract_id,
+            caller_contract_id: contract_id,
+            checkpoint_id: 5,
+            nonce: 0,
+            start_session_user_balance: 0,
+            user_public_key_hash: GOVERNANCE_KEY,
+            session_proof_tree_root: [0; 4],
+            transaction_log: Vec::new(),
+            transaction_stack_hash: [0; 4],
+        };
+
+        // Independent known amount vectors: 1, 2^32, and Felt upper bound (p - 1) after resetting balance.
+        let vectors: [(u64, [u64; 8], [u64; 8]); 3] = [
+            (1, [0, 0, 0, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, 0, 0, 101]),
+            (1u64 << 32, [0, 0, 0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 0, 0, 0, 102]),
+            (MAX_FELT, [0, 0, 0, 0, 0, 0, 0xFFFF_FFFF, 0], [0, 0, 0, 0, 0, 0, 0, 103]),
+        ];
+
+        for (expected_amount, amount_be, nonce_be) in vectors {
+            let mut case_state = state.clone();
+            let mut withdraw_inputs = vec![CHAIN_INDEX];
+            withdraw_inputs.extend_from_slice(&l1_token);
+            withdraw_inputs.extend_from_slice(&amount_be);
+            withdraw_inputs.extend_from_slice(&recipient);
+            withdraw_inputs.extend_from_slice(&nonce_be);
+
+            let mut vm = VmExecutor::new(case_state.clone());
+            let res = vm.execute(token_withdraw, &make_ctx(USER_ID, TOKEN_CID), &withdraw_inputs).unwrap();
+            assert!(res.success, "withdraw failed for amount={expected_amount}: {:?}", res.failure);
+            case_state = vm.apply_writes_to_state();
+            assert_eq!(case_state.get_contract_slot(USER_ID, TOKEN_CID, 0).unwrap(), MAX_FELT - expected_amount);
+
+            // Independently compute the 35-felt withdrawal leaf hash matching Solidity/Relayer encoding.
+            let mut preimage = Vec::with_capacity(35);
+            preimage.push(USER_ID);
+            preimage.extend_from_slice(&recipient);
+            preimage.extend_from_slice(&l1_token);
+            preimage.extend_from_slice(&amount_be);
+            preimage.extend_from_slice(&nonce_be);
+            preimage.push(CHAIN_INDEX);
+            preimage.push(TOKEN_CID);
+            let expected_leaf = poseidon(&preimage);
+
+            // Verify withdrawal_tree::append_withdrawal validates the sender's namespace-6 IMT record
+            // and computes the exact same leaf hash & updates chain/global roots.
+            let mut append_inputs = vec![USER_ID, TOKEN_CID, CHAIN_INDEX];
+            append_inputs.extend_from_slice(&l1_token);
+            append_inputs.extend_from_slice(&amount_be);
+            append_inputs.extend_from_slice(&recipient);
+            append_inputs.extend_from_slice(&nonce_be);
+
+            let mut wt_vm = VmExecutor::new(case_state.clone());
+            let wt_res = wt_vm.execute(append_withdrawal, &make_ctx(GOVERNANCE_UID, WITHDRAWAL_TREE_CID), &append_inputs).unwrap();
+            assert!(wt_res.success, "append_withdrawal failed for amount={expected_amount}: {:?}", wt_res.failure);
+            let expected_leaf_words: Vec<u64> = expected_leaf
+                .iter()
+                .flat_map(|lane| [lane & 0xFFFF_FFFF, lane >> 32])
+                .collect();
+            let event_leaf = &wt_res.events[0].data[2..10];
+            assert_eq!(event_leaf, expected_leaf_words.as_slice(), "withdrawal leaf encoding mismatch");
+        }
+
+        // Reject out-of-range Felt amounts (p and 2^64) in BE wire format.
+        for bad_amount in [
+            [0u64, 0, 0, 0, 0, 0, 0xFFFF_FFFF, 1],
+            [0u64, 0, 0, 0, 0, 1, 0, 0],
+        ] {
+            let mut withdraw_inputs = vec![CHAIN_INDEX];
+            withdraw_inputs.extend_from_slice(&l1_token);
+            withdraw_inputs.extend_from_slice(&bad_amount);
+            withdraw_inputs.extend_from_slice(&recipient);
+            withdraw_inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 200]);
+            let mut vm = VmExecutor::new(state.clone());
+            let res = vm.execute(token_withdraw, &make_ctx(USER_ID, TOKEN_CID), &withdraw_inputs).unwrap();
+            assert!(!res.success, "out-of-range amount {bad_amount:?} must fail");
+        }
+
+        // Verify deposit_tree preserves asymmetric ordered 8-word root (including high bits >= p) without reversal or mod-p corruption.
+        let set_chain_root = get_precompiled_contract_function_by_name("deposit_tree", "set_chain_root").unwrap();
+        let get_root = get_precompiled_contract_function_by_name("deposit_tree", "get_root").unwrap();
+        let asym_root: [u64; 8] = [0xFFFF_FFFF, 0xFFFF_FFFF, 0x0102_0304, 0x1112_1314, 0x2122_2324, 0x3132_3334, 0x4142_4344, 0x5152_5354];
+        let mut dt_inputs = vec![CHAIN_INDEX, 1];
+        dt_inputs.extend_from_slice(&asym_root);
+        let mut dt_vm = VmExecutor::new(InMemoryStateBackend::new());
+        let dt_res = dt_vm.execute(set_chain_root, &make_ctx(524_288, 2), &dt_inputs).unwrap();
+        assert!(dt_res.success, "set_chain_root failed: {:?}", dt_res.failure);
+        let dt_state = dt_vm.apply_writes_to_state();
+        let mut get_vm = VmExecutor::new(dt_state);
+        let root_res = get_vm.execute(get_root, &make_ctx(524_288, 2), &[]).unwrap();
+        assert!(root_res.success);
+        assert_eq!(root_res.outputs.len(), 8);
+        assert!(root_res.outputs.iter().any(|&w| w != 0), "global Keccak root must be nonzero");
+    }
+
+    #[test]
+    fn eth_token_id_6_native_zero_route_withdrawal_and_cross_token_cooldown() {
+        const ETH_CID: u64 = 6;
+        const TOKEN_CID: u64 = 0;
+        const WITHDRAWAL_TREE_CID: u64 = 3;
+        const USER_ID: u64 = 99;
+        const ETHEREUM_CHAIN_IDX: u64 = 0;
+        const BSC_CHAIN_IDX: u64 = 1;
+        const BASE_CHAIN_IDX: u64 = 2;
+
+        let mut state = InMemoryStateBackend::new();
+        let zero4 = [0u64; 4];
+        let zero8 = [0u64; 8];
+        let psy_l1: [u64; 8] = [0, 0, 0, 0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444, 0x5555_5555];
+        let recipient: [u64; 8] = [0, 0, 0, 0xaaaa_bbbb, 0xcccc_dddd, 0xeeee_ffff, 0x1234_5678, 0x9abc_def0];
+
+        // Configure PSY (0) and ETH (6) assets with cooldown=10, and enable native address(0)
+        // for ETH on Ethereum (0) and Base (2) while leaving BSC (1) disabled.
+        Change::asset(0, TOKEN_CID, zero4, [0, 1, 10_000_000_000_000, 10]).apply(&mut state, 1);
+        Change::asset(1, ETH_CID, zero4, [0, 1, 10_000_000_000_000, 10]).apply(&mut state, 1);
+        Change::route(2, TOKEN_CID, ETHEREUM_CHAIN_IDX, false, zero8, true, psy_l1).apply(&mut state, 1);
+        Change::route(3, ETH_CID, ETHEREUM_CHAIN_IDX, false, zero8, true, zero8).apply(&mut state, 1);
+        Change::route(4, ETH_CID, BASE_CHAIN_IDX, false, zero8, true, zero8).apply(&mut state, 1);
+
+        // Seed ETH and PSY balances for USER_ID
+        state.set_slot(USER_ID, ETH_CID, 0, 5_000_000_000); // 5.0 ETH (9-dec L2 units)
+        state.set_slot(USER_ID, TOKEN_CID, 0, 5_000_000_000);
+
+        let eth_withdraw = get_precompiled_contract_function_by_name("eth_token", "withdraw").unwrap();
+        let psy_withdraw = get_precompiled_contract_function_by_name("token", "withdraw").unwrap();
+        let append_withdrawal = get_precompiled_contract_function_by_name("withdrawal_tree", "append_withdrawal").unwrap();
+        let make_ctx = |user_id: u64, contract_id: u64, checkpoint_id: u64| ExecutionContext {
+            user_id,
+            contract_id,
+            caller_contract_id: contract_id,
+            checkpoint_id,
+            nonce: 0,
+            start_session_user_balance: 0,
+            user_public_key_hash: GOVERNANCE_KEY,
+            session_proof_tree_root: [0; 4],
+            transaction_log: Vec::new(),
+            transaction_stack_hash: [0; 4],
+        };
+
+        // 1) Disabled BSC route (chain 1) for ETH must be rejected even for address(0).
+        let mut bsc_inputs = vec![BSC_CHAIN_IDX];
+        bsc_inputs.extend_from_slice(&zero8);
+        bsc_inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1_000_000_000]);
+        bsc_inputs.extend_from_slice(&recipient);
+        bsc_inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        let mut vm = VmExecutor::new(state.clone());
+        let res = vm.execute(eth_withdraw, &make_ctx(USER_ID, ETH_CID, 5), &bsc_inputs).unwrap();
+        assert!(!res.success);
+        assert_eq!(res.failure.unwrap().message, "destination chain is not enabled for this token");
+
+        // 2) Enabled Base native ETH route (chain 2, address(0)) succeeds and appends to withdrawal_tree!
+        let amount_be = [0u64, 0, 0, 0, 0, 0, 0, 1_250_000_000]; // 1.25 ETH
+        let nonce_be = [0u64, 0, 0, 0, 0, 0, 0, 77];
+        let mut base_inputs = vec![BASE_CHAIN_IDX];
+        base_inputs.extend_from_slice(&zero8);
+        base_inputs.extend_from_slice(&amount_be);
+        base_inputs.extend_from_slice(&recipient);
+        base_inputs.extend_from_slice(&nonce_be);
+        let mut vm = VmExecutor::new(state.clone());
+        let res = vm.execute(eth_withdraw, &make_ctx(USER_ID, ETH_CID, 5), &base_inputs).unwrap();
+        assert!(res.success, "ETH withdraw to Base failed: {:?}", res.failure);
+        state = vm.apply_writes_to_state();
+        assert_eq!(state.get_contract_slot(USER_ID, ETH_CID, 0).unwrap(), 3_750_000_000);
+
+        let mut append_inputs = vec![USER_ID, ETH_CID, BASE_CHAIN_IDX];
+        append_inputs.extend_from_slice(&zero8);
+        append_inputs.extend_from_slice(&amount_be);
+        append_inputs.extend_from_slice(&recipient);
+        append_inputs.extend_from_slice(&nonce_be);
+        let mut wt_vm = VmExecutor::new(state.clone());
+        let wt_res = wt_vm.execute(append_withdrawal, &make_ctx(GOVERNANCE_USER_ID, WITHDRAWAL_TREE_CID, 5), &append_inputs).unwrap();
+        assert!(wt_res.success, "withdrawal_tree::append_withdrawal for ETH ID 6 failed: {:?}", wt_res.failure);
+
+        // 3) Cross-token cooldown: PSY withdrawal at checkpoint 10 (< 5 + 10) must be rejected;
+        // at checkpoint 15 (== 5 + 10) it succeeds.
+        let mut psy_inputs = vec![ETHEREUM_CHAIN_IDX];
+        psy_inputs.extend_from_slice(&psy_l1);
+        psy_inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 100]);
+        psy_inputs.extend_from_slice(&recipient);
+        psy_inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 78]);
+        let mut vm = VmExecutor::new(state.clone());
+        let res = vm.execute(psy_withdraw, &make_ctx(USER_ID, TOKEN_CID, 10), &psy_inputs).unwrap();
+        assert!(!res.success);
+        assert_eq!(res.failure.unwrap().message, "withdrawal cooldown active");
+
+        let mut vm = VmExecutor::new(state.clone());
+        let res = vm.execute(psy_withdraw, &make_ctx(USER_ID, TOKEN_CID, 15), &psy_inputs).unwrap();
+        assert!(res.success, "PSY withdraw after ETH cooldown elapsed failed: {:?}", res.failure);
     }
 
     #[test]

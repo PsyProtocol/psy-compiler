@@ -122,73 +122,36 @@ impl USDTTokenContractRef {
     fn deposit_tree_contract_id() -> Felt { 2 }
     fn deposit_tree_user_id() -> Felt { 524288 }
 
-    // Wire encoding of a bytes32 value: eight u32 limb felts, most significant
-    // limb first (big-endian word order). A u256 carries the same eight limb
-    // slots, so mem::transmute reinterprets between u256 and [u32; 8]
-    // losslessly: hash preimages, events, and storage felts are unchanged
-    // from the previous [u32; 8] representation.
-    fn felt_u64_to_u256(x: Felt) -> u256 {
-        let words = felt_u64_to_u32x2(x);
-        transmute::<u256>([0u32, 0u32, 0u32, 0u32, 0u32, 0u32, words[1], words[0]])
+    // Bridge wire u256 fields carry eight big-endian u32 words in slot order
+    // (amounts, contract IDs, 160-bit L1 addresses, nonces). Convert explicitly
+    // to/from native little-endian u256 for numeric interpretation.
+    fn felt_to_be_wire_u256(x: Felt) -> u256 {
+        u256_from_le_words(u256_to_be_words(x as u256))
     }
     fn psy_token_contract_id() -> Felt { 0 }
+    fn eth_token_contract_id() -> Felt { 6 }
     fn protocol_config_contract_id() -> Felt { 1 }
     // Dense registration 17 under UserIdBitsStrategy5 (heights 12/20/1).
     fn governance_user_id() -> Felt { 1114112 }
-    fn zero_u32x8() -> [u32; 8] {
-        [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
-    }
-    fn eq_u32x8(a: [u32; 8], b: [u32; 8]) -> bool {
-        a[0] == b[0]
-            && a[1] == b[1]
-            && a[2] == b[2]
-            && a[3] == b[3]
-            && a[4] == b[4]
-            && a[5] == b[5]
-            && a[6] == b[6]
-            && a[7] == b[7]
-    }
 
     fn current_contract_id_u256() -> u256 {
-        Self::felt_u64_to_u256(get_contract_id())
+        Self::felt_to_be_wire_u256(get_contract_id())
     }
 
-    fn u256_to_felt(x: u256) -> Felt {
-        let limbs = transmute::<[u32; 8]>(x);
-        assert(
-            limbs[0] == 0u32 && limbs[1] == 0u32 && limbs[2] == 0u32 && limbs[3] == 0u32 &&
-            limbs[4] == 0u32 && limbs[5] == 0u32,
-            "amount exceeds uint64 range"
-        );
-        assert(
-            limbs[6] < 4294967295u32 || limbs[7] == 0u32,
-            "amount exceeds Felt range"
-        );
-        (limbs[6] as Felt) * 4294967296 + (limbs[7] as Felt)
+    fn be_wire_u256_to_felt(x: u256) -> Felt {
+        u256_from_be_words(u256_to_le_words(x)) as Felt
     }
 
-    fn u256_to_hash(x: u256) -> Hash {
-        let limbs = transmute::<[u32; 8]>(x);
-        [
-            (limbs[0] as Felt) + (limbs[1] as Felt) * 4294967296,
-            (limbs[2] as Felt) + (limbs[3] as Felt) * 4294967296,
-            (limbs[4] as Felt) + (limbs[5] as Felt) * 4294967296,
-            (limbs[6] as Felt) + (limbs[7] as Felt) * 4294967296,
-        ]
+    fn wire_u256_to_hash(x: u256) -> Hash {
+        u32x8_to_hash(u256_to_le_words(x))
     }
+
     fn withdrawal_record_key(nonce: u256) -> Hash {
-        let limbs = transmute::<[u32; 8]>(nonce);
+        let limbs = u256_to_le_words(nonce);
         hash([
             limbs[0] as Felt, limbs[1] as Felt, limbs[2] as Felt, limbs[3] as Felt,
             limbs[4] as Felt, limbs[5] as Felt, limbs[6] as Felt, limbs[7] as Felt,
         ])
-    }
-
-    fn eq_hash(a: Hash, b: Hash) -> bool {
-        a[0] == b[0]
-            && a[1] == b[1]
-            && a[2] == b[2]
-            && a[3] == b[3]
     }
 
     #[contract_method]
@@ -200,12 +163,12 @@ impl USDTTokenContractRef {
         nonce: u256,
     ) {
         let c = USDTTokenContractRef::new(ContractMetadata::current());
-        let amount_felt = Self::u256_to_felt(amount);
-        let recipient_limbs = transmute::<[u32; 8]>(recipient);
-        let token_address_limbs = transmute::<[u32; 8]>(token_address);
+        let amount_felt = Self::be_wire_u256_to_felt(amount);
+        let recipient_limbs = u256_to_le_words(recipient);
+        let token_address_limbs = u256_to_le_words(token_address);
         assert(amount_felt > 0, "amount must be positive");
         assert(destination_chain_index < 256, "destination chain index out of range (0-255)");
-        assert(!Self::eq_u32x8(recipient_limbs, Self::zero_u32x8()), "recipient must be nonzero");
+        assert(recipient != 0u256, "recipient must be nonzero");
         assert(
             recipient_limbs[0] == 0u32 && recipient_limbs[1] == 0u32 && recipient_limbs[2] == 0u32,
             "recipient must be a 160-bit address",
@@ -219,33 +182,23 @@ impl USDTTokenContractRef {
         ));
         let current_checkpoint = get_checkpoint_id();
         let asset_id = get_contract_id();
-        let asset = config.get_asset_rule(asset_id, current_checkpoint);
-        let configured = asset[0];
-        let paused = asset[2];
-        let withdrawal_limit = asset[3];
-        let cooldown = asset[4];
-        assert(configured == 1, "asset is not configured");
-        assert(paused == 0, "withdrawals are paused");
+        let asset = config.read_asset(asset_id);
+        assert(asset[1] == 1, "asset is not configured or withdrawals are paused");
+        let withdrawal_limit = asset[2];
+        let cooldown = asset[3];
         assert(amount_felt <= withdrawal_limit, "amount exceeds per-withdrawal limit");
 
-        // The approved route both enables the chain and fixes the L1 token.
-        let approved_token_address = config.get_route_address(
-            asset_id,
-            destination_chain_index,
-            current_checkpoint,
-        );
-        assert(
-            !Self::eq_u32x8(approved_token_address, Self::zero_u32x8()),
-            "destination chain is not enabled for this token",
-        );
+        // The approved route both enables the chain and fixes the L1 token
+        // (including native address(0) when enabled in ProtocolConfig).
+        let approved_token = u256_from_le_words(config.read_route(asset_id, destination_chain_index));
         assert(
             token_address_limbs[0] == 0u32 && token_address_limbs[1] == 0u32 && token_address_limbs[2] == 0u32,
             "l1 token address is not 160-bit",
         );
-        assert(Self::eq_u32x8(token_address_limbs, approved_token_address), "l1 token address does not match governance mapping");
+        assert(token_address == approved_token, "l1 token address does not match governance mapping");
 
-        // The cooldown spans both bridgeable tokens so alternating PSY/USDT
-        // withdrawals cannot bypass it.
+        // The cooldown spans all bridgeable tokens (PSY/USDT/ETH) so alternating
+        // withdrawals across assets cannot bypass it.
         let own_last_withdrawal = c.last_withdrawal_checkpoint.get();
         let psy_last_withdrawal: Felt = Felt::read(
             get_contract_state_tree_height(Self::psy_token_contract_id()),
@@ -253,9 +206,18 @@ impl USDTTokenContractRef {
             Self::psy_token_contract_id(),
             1
         );
+        let eth_last_withdrawal: Felt = Felt::read(
+            get_contract_state_tree_height(Self::eth_token_contract_id()),
+            get_user_id(),
+            Self::eth_token_contract_id(),
+            1
+        );
         let mut last_withdrawal = own_last_withdrawal;
-        if psy_last_withdrawal > own_last_withdrawal {
+        if psy_last_withdrawal > last_withdrawal {
             last_withdrawal = psy_last_withdrawal;
+        };
+        if eth_last_withdrawal > last_withdrawal {
+            last_withdrawal = eth_last_withdrawal;
         };
         // Stored as `checkpoint + 1` so `0` unambiguously means "never withdrew"
         // and checkpoint `0` withdrawals still enforce cooldown (#557).
@@ -276,8 +238,8 @@ impl USDTTokenContractRef {
         c.last_withdrawal_checkpoint = current_checkpoint + 1;
 
         let sender_user_id = get_user_id();
-        let amount_limbs = transmute::<[u32; 8]>(amount);
-        let nonce_limbs = transmute::<[u32; 8]>(nonce);
+        let amount_limbs = u256_to_le_words(amount);
+        let nonce_limbs = u256_to_le_words(nonce);
 
         let leaf_hash: Hash = hash([
             sender_user_id,
@@ -318,7 +280,7 @@ impl USDTTokenContractRef {
         proof: ShieldClaimProof
     ) {
         let c = USDTTokenContractRef::new(ContractMetadata::current());
-        let amount_felt: Felt = Self::u256_to_felt(amount);
+        let amount_felt: Felt = Self::be_wire_u256_to_felt(amount);
         assert(amount_felt > 0, "amount must be positive");
         let expected_shield_address: Hash = hash([
             get_user_id(),
@@ -326,27 +288,25 @@ impl USDTTokenContractRef {
             r0,
             r1,
         ]);
-        assert(Self::eq_hash(shield_address, expected_shield_address), "shield address mismatch");
+        assert(shield_address == expected_shield_address, "shield address mismatch");
         assert(source_chain_index < 256, "source chain index out of range (0-255)");
-        let deposit_root_limbs = transmute::<[u32; 8]>(deposit_root);
-        assert(!Self::eq_u32x8(deposit_root_limbs, Self::zero_u32x8()), "deposit root cannot be zero");
+        let deposit_root_limbs = u256_to_le_words(deposit_root);
+        assert(deposit_root != 0u256, "deposit root cannot be zero");
         let deposit_tree = PsyDepositTreeContractRef::new(ContractMetadata::new(
             Self::deposit_tree_contract_id(),
             Self::deposit_tree_user_id(),
         ));
-        let deposit_root_hash = Self::u256_to_hash(deposit_root);
+        let deposit_root_hash = Self::wire_u256_to_hash(deposit_root);
         let known_key: Hash = hash([
             deposit_root_limbs[0] as Felt, deposit_root_limbs[1] as Felt, deposit_root_limbs[2] as Felt, deposit_root_limbs[3] as Felt,
             deposit_root_limbs[4] as Felt, deposit_root_limbs[5] as Felt, deposit_root_limbs[6] as Felt, deposit_root_limbs[7] as Felt,
         ]);
         let latest_root = deposit_tree.chain_roots[source_chain_index].get();
-        let latest_root_limbs = transmute::<[u32; 8]>(latest_root);
-        let mut known: bool = Self::eq_u32x8(latest_root_limbs, deposit_root_limbs);
+        let mut known: bool = latest_root == deposit_root;
         let recent_roots: [Hash; 32] = deposit_tree.recent_roots[source_chain_index].get();
         for i in 0u32..32u32 {
             let entry = recent_roots[i as Felt];
-            let entry_nonzero = entry[0] != 0 || entry[1] != 0 || entry[2] != 0 || entry[3] != 0;
-            if entry_nonzero && Self::eq_hash(entry, known_key) {
+            if entry != [0, 0, 0, 0] && entry == known_key {
                 known = true;
             };
         }
@@ -363,9 +323,9 @@ impl USDTTokenContractRef {
             note_commitment,
             deposit_index,
         };
-        let amount_limbs = transmute::<[u32; 8]>(preimage.amount);
-        let token_address_limbs = transmute::<[u32; 8]>(preimage.token_address);
-        let l2_id_limbs = transmute::<[u32; 8]>(preimage.l2_token_contract_id);
+        let amount_limbs = u256_to_le_words(preimage.amount);
+        let token_address_limbs = u256_to_le_words(preimage.token_address);
+        let l2_id_limbs = u256_to_le_words(preimage.l2_token_contract_id);
         let public_inputs_hash: Hash = hash([
             preimage.shield_address[0], preimage.shield_address[1], preimage.shield_address[2], preimage.shield_address[3],
             amount_limbs[0] as Felt, amount_limbs[1] as Felt, amount_limbs[2] as Felt, amount_limbs[3] as Felt,

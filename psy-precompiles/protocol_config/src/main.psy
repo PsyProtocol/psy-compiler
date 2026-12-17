@@ -1,919 +1,221 @@
 use std::prelude::*;
 
-#[derive(Event)]
-pub struct DelayUpdatedEvent {
-    pub version: Felt,
-    pub delay_checkpoints: Felt,
-}
-
-#[derive(Event)]
-pub struct MultisigTightenedEvent {
-    pub version: Felt,
-    pub multisig_id: Felt,
-    pub count: Felt,
-    pub threshold: Felt,
-}
-
-#[derive(Event)]
-pub struct MultisigScheduledEvent {
-    pub version: Felt,
-    pub multisig_id: Felt,
-    pub count: Felt,
-    pub threshold: Felt,
-    pub activate_at: Felt,
-}
-
-#[derive(Event)]
-pub struct AssetTightenedEvent {
-    pub version: Felt,
-    pub asset_id: Felt,
-    pub multisig_id: Felt,
-    pub paused: Felt,
-    pub limit: Felt,
-    pub cooldown: Felt,
-}
-
-#[derive(Event)]
-pub struct AssetScheduledEvent {
-    pub version: Felt,
-    pub asset_id: Felt,
-    pub multisig_id: Felt,
-    pub paused: Felt,
-    pub limit: Felt,
-    pub cooldown: Felt,
-    pub activate_at: Felt,
-}
-
-#[derive(Event)]
-pub struct RouteDisabledEvent {
-    pub version: Felt,
-    pub asset_id: Felt,
-    pub chain_index: Felt,
-}
-
-#[derive(Event)]
-pub struct RouteScheduledEvent {
-    pub version: Felt,
-    pub asset_id: Felt,
-    pub chain_index: Felt,
-    pub l1_address: [u32; 8],
-    pub activate_at: Felt,
-}
-
 #[contract]
 #[derive(Storage)]
 pub struct ProtocolConfig {
-    // Slots 0..16 (hash slots 0..3): preserved for account-level UPS multisig
-    // authentication (header = [version, threshold=2, count=3, 0], members[3]).
-    pub header: Hash,
-    pub members: [Hash; 3],
-    // Monotonic CAS version, global schedule delay, and sparse route counter.
-    // `reserved_19` keeps 4-felt leaf alignment so `config_map` starts at
-    // felt offset 20 (hash slot 5).
-    pub version: Felt,
-    pub delay_checkpoints: Felt,
-    pub route_slot_count: Felt,
-    pub reserved_19: Felt,
-    // Bounded NamespacedMap holding current tables (`multisigs[16]`,
-    // `assets[16]`, `routes[16][256]`) and their separate scheduled change
-    // tables (`multisig_changes[16]`, `asset_changes[16]`,
-    // `route_changes[16][256]`).
-    // Exact occupancy budget (1024 entries; 1 sentinel + 1024 entries = 1025
-    // leaves -> total 1030 leaves <= 2^11 = 2048, fits height 11):
-    //   - multisigs[16] + multisig_changes[16]: 16 * (9 + 9) = 288 entries
-    //   - assets[16] + asset_changes[16]:       16 * 3       =  48 entries
-    //   - routes + route_changes:               172 * 4      = 688 entries
-    //   Total:                                  288 + 48 + 688 = 1024 entries
-    pub config_map: NamespacedMap<Hash, Hash, 1024u32>,
+    pub config: NamespacedMap<Hash, Hash, 1024u32>,
 }
 
 impl ProtocolConfigRef {
-    // Dense registration 17 under UserIdBitsStrategy5 (heights 12/20/1).
-    // The governance account is distinct from the bridge account.
-    fn governance_user_id() -> Felt { 1114112 }
-
-    fn max_multisigs() -> Felt { 16 }
-    fn max_multisig_members() -> Felt { 8 }
-    fn max_assets() -> Felt { 16 }
-    fn max_chains() -> Felt { 256 }
-    fn max_configured_routes() -> Felt { 172 }
-
-    // Namespaces inside `config_map`.
-    fn ns_multisig_member() -> Felt { 1 }
-    fn ns_multisig_meta() -> Felt { 2 }
-    fn ns_multisig_change_member() -> Felt { 3 }
-    fn ns_multisig_change_meta() -> Felt { 4 }
-    fn ns_asset() -> Felt { 5 }
-    fn ns_asset_change() -> Felt { 6 }
-    fn ns_asset_state() -> Felt { 7 }
-    fn ns_route_lo() -> Felt { 8 }
-    fn ns_route_hi() -> Felt { 9 }
-    fn ns_route_change_lo() -> Felt { 10 }
-    fn ns_route_change_hi() -> Felt { 11 }
-
-    fn zero_hash() -> Hash {
-        [0, 0, 0, 0]
+    fn governance() -> Self {
+        assert(get_user_id() == 1114112 && get_contract_id() == 1, "invalid governance context");
+        ProtocolConfigRef::new(ContractMetadata::current())
     }
 
-    fn zero_members_8() -> [Hash; 8] {
-        let z = Self::zero_hash();
-        [z, z, z, z, z, z, z, z]
+    fn zero() -> Hash { [0, 0, 0, 0] }
+
+    fn policy(self: Self, id: Felt) -> [Hash; 9] {
+        assert(id < 16, "multisig id out of range");
+        let z = Self::zero();
+        let mut parts = [z, z, z, z, z, z, z, z, z];
+        for i in 0..9 {
+            parts[i] = self.config.get(1, [id, i, 0, 0]);
+        }
+        parts
     }
 
-    fn zero_u32x8() -> [u32; 8] {
-        [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    pub fn read_asset(self: Self, asset_id: Felt) -> Hash {
+        assert(asset_id < 16, "asset id out of range");
+        let asset = self.config.get(2, [asset_id, 0, 0, 0]);
+        assert(asset == Self::zero() || (asset[0] < 16 && (asset[1] == 1 || asset[1] == 2)), "invalid asset");
+        asset
     }
 
-    fn eq_u32x8(a: [u32; 8], b: [u32; 8]) -> bool {
-        a[0] == b[0]
-            && a[1] == b[1]
-            && a[2] == b[2]
-            && a[3] == b[3]
-            && a[4] == b[4]
-            && a[5] == b[5]
-            && a[6] == b[6]
-            && a[7] == b[7]
+    fn route(self: Self, asset_id: Felt, chain_index: Felt) -> Hash {
+        assert(asset_id < 16 && chain_index < 256, "route key out of range");
+        let word = self.config.get(3, [asset_id, chain_index, 0, 0]);
+        assert(word[0] < 281474976710656 && word[1] < 281474976710656, "invalid packed route");
+        assert(word[2] < 8589934592 && word[3] < 4294967296, "invalid route limb");
+        assert(word[2] >= 4294967296 || word == Self::zero(), "invalid disabled route");
+        word
     }
 
-    fn eq_members_8(a: [Hash; 8], b: [Hash; 8]) -> bool {
-        a[0] == b[0]
-            && a[1] == b[1]
-            && a[2] == b[2]
-            && a[3] == b[3]
-            && a[4] == b[4]
-            && a[5] == b[5]
-            && a[6] == b[6]
-            && a[7] == b[7]
-    }
-
-    // Nonzero 160-bit L1 address (big-endian limbs 0-2 must be zero).
-    fn valid_l1_address(address: [u32; 8]) -> bool {
-        let nonzero = !Self::eq_u32x8(address, Self::zero_u32x8());
-        let fits_160_bits = address[0] == 0u32 && address[1] == 0u32 && address[2] == 0u32;
-        nonzero && fits_160_bits
-    }
-
-    fn canonical_limb_halves(limb: Felt) -> [Felt; 2] {
-        let bits = split_bits(limb, 64);
-        let mut lo: Felt = 0;
-        let mut hi: Felt = 0;
+    fn low_half(value: Felt) -> Felt {
+        let bits = split_bits(value, 48);
+        let mut low: Felt = 0;
         let mut factor: Felt = 1;
-        for i in 0..32 {
-            lo = lo + bits[i] * factor;
-            hi = hi + bits[i + 32] * factor;
+        for i in 0..16 {
+            low = low + bits[i] * factor;
             factor = factor * 2;
         }
-        assert(hi < 4294967295 || (hi == 4294967295 && lo == 0), "member limb is not canonical");
-        [lo, hi]
+        low
     }
 
-    fn validate_member_hash(member: Hash) {
-        assert(member != Self::zero_hash(), "member is zero");
+    pub fn read_route(self: Self, asset_id: Felt, chain_index: Felt) -> [u32; 8] {
+        let word = self.route(asset_id, chain_index);
+        let enabled = word[2] >= 4294967296;
+        assert(enabled, "destination chain is not enabled for this token");
+        let hi = Self::low_half(word[0]);
+        let lo = Self::low_half(word[1]);
+        let a3 = (word[0] - hi) / 65536;
+        let a4 = (word[1] - lo) / 65536;
+        let a5 = if enabled { word[2] - 4294967296 } else { 0 };
+        [0u32, 0u32, 0u32, a3 as u32, a4 as u32, a5 as u32, word[3] as u32, (hi * 65536 + lo) as u32]
+    }
+
+    fn pending(self: Self, schedule_id: Felt) -> [Hash; 2] {
+        assert(schedule_id < 64, "schedule id out of range");
+        [self.config.get(4, [schedule_id, 0, 0, 0]), self.config.get(4, [schedule_id, 1, 0, 0])]
+    }
+
+    fn clear(self: Self, schedule_id: Felt, expected_hash: Hash, require_due: bool) {
+        let entry = self.pending(schedule_id);
+        assert(expected_hash != Self::zero() && entry[0] == expected_hash, "schedule mismatch");
+        assert(!require_due || get_checkpoint_id() >= entry[1][0], "schedule not due");
+        self.config.set(4, [schedule_id, 0, 0, 0], Self::zero());
+        self.config.set(4, [schedule_id, 1, 0, 0], Self::zero());
+    }
+
+    #[contract_method]
+    pub fn get_multisig(id: Felt) -> [Hash; 9] {
+        Self::governance().policy(id)
+    }
+
+    #[contract_method]
+    pub fn get_asset(id: Felt) -> Hash {
+        Self::governance().read_asset(id)
+    }
+
+    #[contract_method]
+    pub fn get_route(asset_id: Felt, chain_index: Felt) -> Hash {
+        Self::governance().route(asset_id, chain_index)
+    }
+
+    #[contract_method]
+    pub fn get_schedule(schedule_id: Felt) -> [Hash; 2] {
+        Self::governance().pending(schedule_id)
+    }
+
+    #[contract_method]
+    pub fn schedule(schedule_id: Felt, op_hash: Hash, activate_at: Felt) {
+        let c = Self::governance();
+        assert(schedule_id < 64, "schedule id out of range");
+        assert(op_hash != Self::zero(), "empty operation hash");
+        assert(activate_at >= get_checkpoint_id(), "activation in the past");
+        let key: Hash = [schedule_id, 0, 0, 0];
+        assert(c.config.get(4, key) == Self::zero(), "schedule occupied");
+        c.config.set(4, key, op_hash);
+        c.config.set(4, [schedule_id, 1, 0, 0], [activate_at, 0, 0, 0]);
+    }
+
+    #[contract_method]
+    pub fn cancel(schedule_id: Felt, expected_hash: Hash) {
+        let c = Self::governance();
+        c.clear(schedule_id, expected_hash, false);
+    }
+
+    fn canonical_member(member: Hash) {
         for j in 0..4 {
-            let halves = Self::canonical_limb_halves(member[j]);
-            assert(halves[0] + halves[1] * 4294967296 == member[j], "invalid member limb");
+            let bits = split_bits(member[j], 64);
+            let mut lo: Felt = 0;
+            let mut hi: Felt = 0;
+            let mut factor: Felt = 1;
+            for k in 0..32 {
+                lo = lo + bits[k] * factor;
+                hi = hi + bits[k + 32] * factor;
+                factor = factor * 2;
+            }
+            assert(hi < 4294967295 || lo == 0, "noncanonical member limb");
+            assert(lo + hi * 4294967296 == member[j], "invalid member limb");
         }
     }
 
-    fn validate_account_members(members: [Hash; 3]) {
-        for i in 0..3 {
-            Self::validate_member_hash(members[i]);
-        }
-        assert(members[0] != members[1], "duplicate members");
-        assert(members[0] != members[2], "duplicate members");
-        assert(members[1] != members[2], "duplicate members");
-    }
-
-    fn validate_multisig_members(count: Felt, members: [Hash; 8]) {
-        let zero = Self::zero_hash();
+    #[contract_method]
+    pub fn set_multisig(schedule_id: Felt, multisig_id: Felt, count: Felt, threshold: Felt, members: [Hash; 8], salt: Hash) {
+        let c = Self::governance();
+        let old = c.policy(multisig_id);
+        assert(threshold >= 1 && threshold <= count && count <= 8, "invalid quorum");
         for i in 0..8 {
-            if i < count {
-                Self::validate_member_hash(members[i]);
-            } else {
-                assert(members[i] == zero, "inactive multisig member slot must be zero");
-            };
-        }
-        for i in 0..8 {
+            Self::canonical_member(members[i]);
+            assert((i < count) == (members[i] != Self::zero()), "invalid member padding");
             for j in 0..8 {
-                if j > i && j < count {
-                    assert(members[i] != members[j], "duplicate multisig members");
-                };
+                assert(j <= i || j >= count || members[i] != members[j], "duplicate member");
             }
         }
-    }
-
-    // Schedules a change at `max(prior_activate_at, current_checkpoint + delay)`.
-    // Returns `(apply_now, next_activate_at)` so `delay == 0` applies
-    // immediately even at checkpoint 0 (where `activate_at == 0` means no
-    // scheduled change).
-    fn compute_schedule(
-        current_checkpoint: Felt,
-        delay: Felt,
-        prior_activate_at: Felt,
-    ) -> (bool, Felt) {
-        assert(delay < 4294967296, "delay must fit in 32 bits");
-        let deadline = current_checkpoint + delay;
-        assert(deadline >= current_checkpoint, "activate_at checkpoint overflow");
-        let mut next_activate_at = deadline;
-        if prior_activate_at != 0 && prior_activate_at > next_activate_at {
-            next_activate_at = prior_activate_at;
-        };
-        if next_activate_at <= current_checkpoint {
-            (true, 0)
-        } else {
-            (false, next_activate_at)
-        }
-    }
-
-    fn decode_route_address(lo: Hash, hi_word: Felt) -> [u32; 8] {
-        [
-            0u32,
-            0u32,
-            0u32,
-            lo[0] as u32,
-            lo[1] as u32,
-            lo[2] as u32,
-            lo[3] as u32,
-            hi_word as u32
-        ]
-    }
-
-    fn encode_route_lo(address: [u32; 8]) -> Hash {
-        [
-            address[3] as Felt,
-            address[4] as Felt,
-            address[5] as Felt,
-            address[6] as Felt
-        ]
-    }
-
-    // ---------------------------------------------------------------------
-    // Reusable query helpers (also called cross-contract by token / usdt_token)
-    // ---------------------------------------------------------------------
-
-    pub fn get_asset_rule(self: Self, asset_id: Felt, current_checkpoint: Felt) -> [Felt; 5] {
-        assert(asset_id < Self::max_assets(), "asset id out of range (0-15)");
-        let key: Hash = [asset_id, 0, 0, 0];
-        let current = self.config_map.get(Self::ns_asset(), key);
-        let scheduled = self.config_map.get(Self::ns_asset_change(), key);
-        let status = self.config_map.get(Self::ns_asset_state(), key);
-
-        let mut configured = status[0];
-        let activate_at = status[1];
-        let mut multisig_id = current[0];
-        let mut paused = current[1];
-        let mut withdrawal_limit = current[2];
-        let mut cooldown = current[3];
-
-        if activate_at != 0 && current_checkpoint >= activate_at {
-            configured = 1;
-            multisig_id = scheduled[0];
-            paused = scheduled[1];
-            withdrawal_limit = scheduled[2];
-            cooldown = scheduled[3];
-        };
-
-        [configured, multisig_id, paused, withdrawal_limit, cooldown]
-    }
-
-    pub fn get_route_address(
-        self: Self,
-        asset_id: Felt,
-        chain_index: Felt,
-        current_checkpoint: Felt,
-    ) -> [u32; 8] {
-        assert(asset_id < Self::max_assets(), "asset id out of range (0-15)");
-        assert(chain_index < Self::max_chains(), "chain index out of range (0-255)");
-        let key: Hash = [asset_id, chain_index, 0, 0];
-        let current_words_lo = self.config_map.get(Self::ns_route_lo(), key);
-        let current_words_hi = self.config_map.get(Self::ns_route_hi(), key);
-        let scheduled_words_lo = self.config_map.get(Self::ns_route_change_lo(), key);
-        let scheduled_words_hi = self.config_map.get(Self::ns_route_change_hi(), key);
-        let activate_at = scheduled_words_hi[1];
-
-        let mut address = Self::decode_route_address(current_words_lo, current_words_hi[0]);
-        if activate_at != 0 && current_checkpoint >= activate_at {
-            address = Self::decode_route_address(scheduled_words_lo, scheduled_words_hi[0]);
-        };
-        address
-    }
-
-    // ---------------------------------------------------------------------
-    // Account-level UPS multisig header (slots 0..16)
-    // ---------------------------------------------------------------------
-
-    #[contract_method]
-    pub fn account_multisig() -> (Hash, [Hash; 3]) {
-        let c = ProtocolConfigRef::new(ContractMetadata::current());
-        (c.header.get(), [c.members[0].get(), c.members[1].get(), c.members[2].get()])
-    }
-
-    #[contract_method]
-    pub fn rotate_account_multisig(
-        expected_header: Hash,
-        expected_members: [Hash; 3],
-        next_members: [Hash; 3],
-    ) {
-        let c = ProtocolConfigRef::new(ContractMetadata::current());
-        let header = c.header.get();
-        let members = [c.members[0].get(), c.members[1].get(), c.members[2].get()];
-        assert(header == expected_header, "expected header mismatch");
-        for i in 0..3 {
-            assert(members[i] == expected_members[i], "expected members mismatch");
-        }
-        Self::validate_account_members(next_members);
-        let zero = Self::zero_hash();
-        let mut version: Felt = 1;
-        if header == zero && members[0] == zero && members[1] == zero && members[2] == zero {
-            version = 1;
-        } else {
-            assert(header[1] == 2 && header[2] == 3 && header[3] == 0, "invalid account multisig header");
-            let version_halves = Self::canonical_limb_halves(header[0]);
-            assert(version_halves[1] == 0 && version_halves[0] != 0, "invalid account multisig version");
-            assert(version_halves[0] < 4294967295, "account multisig version overflow");
-            Self::validate_account_members(members);
-            assert(
-                members[0] != next_members[0]
-                    || members[1] != next_members[1]
-                    || members[2] != next_members[2],
-                "account multisig members unchanged",
-            );
-            version = header[0] + 1;
-        };
-        c.header = [version, 2, 3, 0];
-        c.members = next_members;
-    }
-
-    // ---------------------------------------------------------------------
-    // Config metadata & monotonic schedule delay
-    // ---------------------------------------------------------------------
-
-    #[contract_method]
-    pub fn config_meta() -> [Felt; 3] {
-        let c = ProtocolConfigRef::new(ContractMetadata::current());
-        [c.version.get(), c.delay_checkpoints.get(), c.route_slot_count.get()]
-    }
-
-    // Monotonic tightening: delay_checkpoints may only stay the same or
-    // increase, so scheduled changes can never have their delay shortened.
-    #[contract_method]
-    pub fn set_delay(expected_version: Felt, next_delay: Felt) {
-        assert(get_user_id() == Self::governance_user_id(), "only the governance account can set delay");
-        assert(next_delay < 4294967296, "delay must fit in 32 bits");
-
-        let c = ProtocolConfigRef::new(ContractMetadata::current());
-        let version = c.version.get();
-        assert(version == expected_version, "expected config version mismatch");
-        assert(version < 4294967295, "config version overflow");
-
-        let current_delay = c.delay_checkpoints.get();
-        assert(next_delay >= current_delay, "delay cannot be shortened");
-
-        c.delay_checkpoints = next_delay;
-        let next_version = version + 1;
-        c.version = next_version;
-
-        let event_data = DelayUpdatedEvent {
-            version: next_version,
-            delay_checkpoints: next_delay,
-        };
-        event_data.emit();
-    }
-
-    // ---------------------------------------------------------------------
-    // Table 1: multisigs[16] & multisig_changes[16]
-    // ---------------------------------------------------------------------
-
-    #[contract_method]
-    pub fn multisig(multisig_id: Felt) -> ([Hash; 8], [Felt; 2]) {
-        assert(multisig_id < Self::max_multisigs(), "multisig id out of range (0-15)");
-        let c = ProtocolConfigRef::new(ContractMetadata::current());
-        let key: Hash = [multisig_id, 0, 0, 0];
-        let current_summary = c.config_map.get(Self::ns_multisig_meta(), key);
-        let scheduled_summary = c.config_map.get(Self::ns_multisig_change_meta(), key);
-        let activate_at = scheduled_summary[2];
-        let current_checkpoint = get_checkpoint_id();
-
-        let mut count = current_summary[0];
-        let mut threshold = current_summary[1];
-        let mut members = Self::zero_members_8();
+        let pk = get_user_public_key_hash();
+        let op = hash([
+            0x50535943, get_user_id(), get_contract_id(), pk[0], pk[1], pk[2], pk[3], 1, schedule_id, multisig_id,
+            old[0][0], old[0][1], old[0][2], old[0][3],
+            old[1][0], old[1][1], old[1][2], old[1][3],
+            old[2][0], old[2][1], old[2][2], old[2][3],
+            old[3][0], old[3][1], old[3][2], old[3][3],
+            old[4][0], old[4][1], old[4][2], old[4][3],
+            old[5][0], old[5][1], old[5][2], old[5][3],
+            old[6][0], old[6][1], old[6][2], old[6][3],
+            old[7][0], old[7][1], old[7][2], old[7][3],
+            old[8][0], old[8][1], old[8][2], old[8][3],
+            count, threshold, 0, 0,
+            members[0][0], members[0][1], members[0][2], members[0][3],
+            members[1][0], members[1][1], members[1][2], members[1][3],
+            members[2][0], members[2][1], members[2][2], members[2][3],
+            members[3][0], members[3][1], members[3][2], members[3][3],
+            members[4][0], members[4][1], members[4][2], members[4][3],
+            members[5][0], members[5][1], members[5][2], members[5][3],
+            members[6][0], members[6][1], members[6][2], members[6][3],
+            members[7][0], members[7][1], members[7][2], members[7][3],
+            salt[0], salt[1], salt[2], salt[3]
+        ]);
+        c.clear(schedule_id, op, true);
+        c.config.set(1, [multisig_id, 0, 0, 0], [count, threshold, 0, 0]);
         for i in 0..8 {
-            members[i] = c.config_map.get(Self::ns_multisig_member(), [multisig_id, i, 0, 0]);
+            c.config.set(1, [multisig_id, i + 1, 0, 0], members[i]);
         }
+    }
 
-        if activate_at != 0 && current_checkpoint >= activate_at {
-            count = scheduled_summary[0];
-            threshold = scheduled_summary[1];
-            for i in 0..8 {
-                members[i] = c.config_map.get(Self::ns_multisig_change_member(), [multisig_id, i, 0, 0]);
+    #[contract_method]
+    pub fn set_asset(schedule_id: Felt, asset_id: Felt, multisig_id: Felt, paused: Felt, limit: Felt, cooldown: Felt, salt: Hash) {
+        let c = Self::governance();
+        let old = c.read_asset(asset_id);
+        assert(multisig_id < 16 && (paused == 0 || paused == 1), "invalid asset configuration");
+        let next: Hash = [multisig_id, 1 + paused, limit, cooldown];
+        let pk = get_user_public_key_hash();
+        let op = hash([
+            0x50535943, get_user_id(), get_contract_id(), pk[0], pk[1], pk[2], pk[3], 2, schedule_id, asset_id,
+            old[0], old[1], old[2], old[3], next[0], next[1], next[2], next[3], salt[0], salt[1], salt[2], salt[3]
+        ]);
+        c.clear(schedule_id, op, true);
+        c.config.set(2, [asset_id, 0, 0, 0], next);
+    }
+
+    #[contract_method]
+    pub fn set_route(schedule_id: Felt, asset_id: Felt, chain_index: Felt, enabled: Felt, l1_address: [u32; 8], salt: Hash) {
+        let c = Self::governance();
+        let old = c.route(asset_id, chain_index);
+        assert(enabled == 0 || enabled == 1, "invalid route enabled flag");
+        assert(l1_address[0] == 0u32 && l1_address[1] == 0u32 && l1_address[2] == 0u32, "route exceeds 160 bits");
+        for i in 3..8 {
+            assert((l1_address[i] as Felt) < 4294967296, "invalid address limb");
+        }
+        if enabled == 0 {
+            for i in 3..8 {
+                assert(l1_address[i] == 0u32, "disabled route requires zero address");
             }
         };
-
-        (members, [count, threshold])
-    }
-
-    // Tightening applies immediately to `multisigs[multisig_id]` and clears
-    // `multisig_changes[multisig_id]`. For a configured multisig, `threshold`
-    // must be in `current_threshold..=count`. For an unconfigured multisig
-    // (`count == 0`), passing `threshold == 0` cancels any scheduled creation.
-    #[contract_method]
-    pub fn tighten_multisig(expected_version: Felt, multisig_id: Felt, threshold: Felt) {
-        assert(get_user_id() == Self::governance_user_id(), "only the governance account can tighten multisig");
-        assert(multisig_id < Self::max_multisigs(), "multisig id out of range (0-15)");
-
-        let c = ProtocolConfigRef::new(ContractMetadata::current());
-        let version = c.version.get();
-        assert(version == expected_version, "expected config version mismatch");
-        assert(version < 4294967295, "config version overflow");
-
-        let current_checkpoint = get_checkpoint_id();
-        let key: Hash = [multisig_id, 0, 0, 0];
-        let current_summary = c.config_map.get(Self::ns_multisig_meta(), key);
-        let scheduled_summary = c.config_map.get(Self::ns_multisig_change_meta(), key);
-
-        let mut count = current_summary[0];
-        let mut current_threshold = current_summary[1];
-        let mut members = Self::zero_members_8();
-        for i in 0..8 {
-            members[i] = c.config_map.get(Self::ns_multisig_member(), [multisig_id, i, 0, 0]);
-        }
-
-        let activate_at = scheduled_summary[2];
-        if activate_at != 0 && current_checkpoint >= activate_at {
-            count = scheduled_summary[0];
-            current_threshold = scheduled_summary[1];
-            for i in 0..8 {
-                members[i] = c.config_map.get(Self::ns_multisig_change_member(), [multisig_id, i, 0, 0]);
-            }
-        };
-
-        if count == 0 {
-            assert(threshold == 0, "multisig is not configured");
-        } else {
-            assert(
-                threshold >= current_threshold && threshold <= count,
-                "tighten_multisig threshold must be in current_threshold..=count",
-            );
-            current_threshold = threshold;
-        };
-
-        let zero = Self::zero_hash();
-        for i in 0..8 {
-            c.config_map.insert(Self::ns_multisig_member(), [multisig_id, i, 0, 0], members[i]);
-            c.config_map.insert(Self::ns_multisig_change_member(), [multisig_id, i, 0, 0], zero);
-        }
-        c.config_map.insert(Self::ns_multisig_meta(), key, [count, current_threshold, 0, 0]);
-        c.config_map.insert(Self::ns_multisig_change_meta(), key, zero);
-
-        let next_version = version + 1;
-        c.version = next_version;
-
-        let event_data = MultisigTightenedEvent {
-            version: next_version,
-            multisig_id,
-            count,
-            threshold: current_threshold,
-        };
-        event_data.emit();
-    }
-
-    // Schedules a multisig change in `multisig_changes[multisig_id]` with
-    // `activate_at`. Re-asserting the active config clears any scheduled
-    // change; re-asserting the identical scheduled change keeps `activate_at`.
-    #[contract_method]
-    pub fn schedule_multisig(
-        expected_version: Felt,
-        multisig_id: Felt,
-        count: Felt,
-        threshold: Felt,
-        members: [Hash; 8],
-    ) {
-        assert(get_user_id() == Self::governance_user_id(), "only the governance account can schedule multisig");
-        assert(multisig_id < Self::max_multisigs(), "multisig id out of range (0-15)");
-        assert(count >= 1 && count <= Self::max_multisig_members(), "multisig count must be in 1..=8");
-        assert(threshold >= 1 && threshold <= count, "multisig threshold must be in 1..=count");
-        Self::validate_multisig_members(count, members);
-
-        let c = ProtocolConfigRef::new(ContractMetadata::current());
-        let version = c.version.get();
-        assert(version == expected_version, "expected config version mismatch");
-        assert(version < 4294967295, "config version overflow");
-
-        let current_checkpoint = get_checkpoint_id();
-        let delay = c.delay_checkpoints.get();
-        let key: Hash = [multisig_id, 0, 0, 0];
-        let current_summary = c.config_map.get(Self::ns_multisig_meta(), key);
-        let scheduled_summary = c.config_map.get(Self::ns_multisig_change_meta(), key);
-
-        let mut current_count = current_summary[0];
-        let mut current_threshold = current_summary[1];
-        let mut current_members = Self::zero_members_8();
-        let mut scheduled_count = scheduled_summary[0];
-        let mut scheduled_threshold = scheduled_summary[1];
-        let mut activate_at = scheduled_summary[2];
-        let mut scheduled_members = Self::zero_members_8();
-
-        for i in 0..8 {
-            current_members[i] = c.config_map.get(Self::ns_multisig_member(), [multisig_id, i, 0, 0]);
-            scheduled_members[i] = c.config_map.get(Self::ns_multisig_change_member(), [multisig_id, i, 0, 0]);
-        }
-
-        // Fold matured scheduled change into current config first.
-        if activate_at != 0 && current_checkpoint >= activate_at {
-            current_count = scheduled_count;
-            current_threshold = scheduled_threshold;
-            current_members = scheduled_members;
-            scheduled_count = 0;
-            scheduled_threshold = 0;
-            activate_at = 0;
-            scheduled_members = Self::zero_members_8();
-        };
-
-        let matches_current = current_count != 0
-            && count == current_count
-            && threshold == current_threshold
-            && Self::eq_members_8(members, current_members);
-        let matches_scheduled = activate_at != 0
-            && count == scheduled_count
-            && threshold == scheduled_threshold
-            && Self::eq_members_8(members, scheduled_members);
-
-        if matches_current {
-            scheduled_count = 0;
-            scheduled_threshold = 0;
-            activate_at = 0;
-            scheduled_members = Self::zero_members_8();
-        } else if matches_scheduled {
-            // Identical scheduled change already recorded: keep `activate_at`.
-        } else {
-            let schedule = Self::compute_schedule(current_checkpoint, delay, activate_at);
-            if schedule.0 {
-                current_count = count;
-                current_threshold = threshold;
-                current_members = members;
-                scheduled_count = 0;
-                scheduled_threshold = 0;
-                activate_at = 0;
-                scheduled_members = Self::zero_members_8();
-            } else {
-                scheduled_count = count;
-                scheduled_threshold = threshold;
-                activate_at = schedule.1;
-                scheduled_members = members;
-            };
-        };
-
-        for i in 0..8 {
-            c.config_map.insert(Self::ns_multisig_member(), [multisig_id, i, 0, 0], current_members[i]);
-            c.config_map.insert(Self::ns_multisig_change_member(), [multisig_id, i, 0, 0], scheduled_members[i]);
-        }
-        c.config_map.insert(Self::ns_multisig_meta(), key, [current_count, current_threshold, 0, 0]);
-        c.config_map.insert(
-            Self::ns_multisig_change_meta(),
-            key,
-            [scheduled_count, scheduled_threshold, activate_at, 0],
-        );
-
-        let next_version = version + 1;
-        c.version = next_version;
-
-        let event_data = MultisigScheduledEvent {
-            version: next_version,
-            multisig_id,
-            count,
-            threshold,
-            activate_at,
-        };
-        event_data.emit();
-    }
-
-    // ---------------------------------------------------------------------
-    // Table 2: assets[16] & asset_changes[16] (asset_id == L2 contract_id)
-    // ---------------------------------------------------------------------
-
-    #[contract_method]
-    pub fn asset_rule(asset_id: Felt) -> [Felt; 5] {
-        let c = ProtocolConfigRef::new(ContractMetadata::current());
-        c.get_asset_rule(asset_id, get_checkpoint_id())
-    }
-
-    // Tightening modifies `assets[asset_id]` directly and clears
-    // `asset_changes[asset_id]`. Loosening (unpause, higher limit, shorter
-    // cooldown) is rejected here and must use `schedule_asset`.
-    #[contract_method]
-    pub fn tighten_asset(
-        expected_version: Felt,
-        asset_id: Felt,
-        paused: Felt,
-        limit: Felt,
-        cooldown: Felt,
-    ) {
-        assert(get_user_id() == Self::governance_user_id(), "only the governance account can tighten asset");
-        assert(asset_id < Self::max_assets(), "asset id out of range (0-15)");
-        assert(paused == 0 || paused == 1, "paused must be 0 or 1");
-        assert(cooldown < 4294967296, "cooldown must fit in 32 bits");
-
-        let c = ProtocolConfigRef::new(ContractMetadata::current());
-        let version = c.version.get();
-        assert(version == expected_version, "expected config version mismatch");
-        assert(version < 4294967295, "config version overflow");
-
-        let current_checkpoint = get_checkpoint_id();
-        let key: Hash = [asset_id, 0, 0, 0];
-        let current = c.config_map.get(Self::ns_asset(), key);
-        let scheduled = c.config_map.get(Self::ns_asset_change(), key);
-        let status = c.config_map.get(Self::ns_asset_state(), key);
-
-        let mut configured = status[0];
-        let activate_at = status[1];
-        let mut multisig_id = current[0];
-        let mut current_paused = current[1];
-        let mut current_limit = current[2];
-        let mut current_cooldown = current[3];
-
-        if activate_at != 0 && current_checkpoint >= activate_at {
-            configured = 1;
-            multisig_id = scheduled[0];
-            current_paused = scheduled[1];
-            current_limit = scheduled[2];
-            current_cooldown = scheduled[3];
-        };
-
-        assert(paused >= current_paused, "tighten_asset cannot unpause");
-        assert(limit <= current_limit, "tighten_asset cannot raise limit");
-        assert(cooldown >= current_cooldown, "tighten_asset cannot shorten cooldown");
-
-        let zero = Self::zero_hash();
-        if configured == 1 {
-            current_paused = paused;
-            current_limit = limit;
-            current_cooldown = cooldown;
-            c.config_map.insert(Self::ns_asset(), key, [multisig_id, current_paused, current_limit, current_cooldown]);
-        } else {
-            c.config_map.insert(Self::ns_asset(), key, zero);
-        };
-        c.config_map.insert(Self::ns_asset_change(), key, zero);
-        c.config_map.insert(Self::ns_asset_state(), key, [configured, 0, 0, 0]);
-
-        let next_version = version + 1;
-        c.version = next_version;
-
-        let event_data = AssetTightenedEvent {
-            version: next_version,
-            asset_id,
-            multisig_id,
-            paused: current_paused,
-            limit: current_limit,
-            cooldown: current_cooldown,
-        };
-        event_data.emit();
-    }
-
-    // Schedules a new rule in `asset_changes[asset_id]` with a single
-    // `activate_at` checkpoint. Re-asserting the active rule clears the
-    // scheduled change; re-asserting the identical scheduled change preserves
-    // `activate_at`.
-    #[contract_method]
-    pub fn schedule_asset(
-        expected_version: Felt,
-        asset_id: Felt,
-        multisig_id: Felt,
-        paused: Felt,
-        limit: Felt,
-        cooldown: Felt,
-    ) {
-        assert(get_user_id() == Self::governance_user_id(), "only the governance account can schedule asset");
-        assert(asset_id < Self::max_assets(), "asset id out of range (0-15)");
-        assert(multisig_id < Self::max_multisigs(), "multisig id out of range (0-15)");
-        assert(paused == 0 || paused == 1, "paused must be 0 or 1");
-        assert(cooldown < 4294967296, "cooldown must fit in 32 bits");
-
-        let c = ProtocolConfigRef::new(ContractMetadata::current());
-        let version = c.version.get();
-        assert(version == expected_version, "expected config version mismatch");
-        assert(version < 4294967295, "config version overflow");
-
-        let current_checkpoint = get_checkpoint_id();
-        let delay = c.delay_checkpoints.get();
-        let key: Hash = [asset_id, 0, 0, 0];
-        let current = c.config_map.get(Self::ns_asset(), key);
-        let scheduled = c.config_map.get(Self::ns_asset_change(), key);
-        let status = c.config_map.get(Self::ns_asset_state(), key);
-
-        let mut configured = status[0];
-        let mut activate_at = status[1];
-        let mut current_multisig_id = current[0];
-        let mut current_paused = current[1];
-        let mut current_limit = current[2];
-        let mut current_cooldown = current[3];
-        let mut scheduled_multisig_id = scheduled[0];
-        let mut scheduled_paused = scheduled[1];
-        let mut scheduled_limit = scheduled[2];
-        let mut scheduled_cooldown = scheduled[3];
-
-        // Fold matured scheduled change into current asset rule first.
-        if activate_at != 0 && current_checkpoint >= activate_at {
-            configured = 1;
-            current_multisig_id = scheduled_multisig_id;
-            current_paused = scheduled_paused;
-            current_limit = scheduled_limit;
-            current_cooldown = scheduled_cooldown;
-            scheduled_multisig_id = 0;
-            scheduled_paused = 0;
-            scheduled_limit = 0;
-            scheduled_cooldown = 0;
-            activate_at = 0;
-        };
-
-        let matches_current = configured == 1
-            && multisig_id == current_multisig_id
-            && paused == current_paused
-            && limit == current_limit
-            && cooldown == current_cooldown;
-        let matches_scheduled = activate_at != 0
-            && multisig_id == scheduled_multisig_id
-            && paused == scheduled_paused
-            && limit == scheduled_limit
-            && cooldown == scheduled_cooldown;
-
-        if matches_current {
-            scheduled_multisig_id = 0;
-            scheduled_paused = 0;
-            scheduled_limit = 0;
-            scheduled_cooldown = 0;
-            activate_at = 0;
-        } else if matches_scheduled {
-            // Identical scheduled asset change already recorded: keep `activate_at`.
-        } else {
-            let schedule = Self::compute_schedule(current_checkpoint, delay, activate_at);
-            if schedule.0 {
-                configured = 1;
-                current_multisig_id = multisig_id;
-                current_paused = paused;
-                current_limit = limit;
-                current_cooldown = cooldown;
-                scheduled_multisig_id = 0;
-                scheduled_paused = 0;
-                scheduled_limit = 0;
-                scheduled_cooldown = 0;
-                activate_at = 0;
-            } else {
-                scheduled_multisig_id = multisig_id;
-                scheduled_paused = paused;
-                scheduled_limit = limit;
-                scheduled_cooldown = cooldown;
-                activate_at = schedule.1;
-            };
-        };
-
-        c.config_map.insert(Self::ns_asset(), key, [current_multisig_id, current_paused, current_limit, current_cooldown]);
-        c.config_map.insert(Self::ns_asset_change(), key, [scheduled_multisig_id, scheduled_paused, scheduled_limit, scheduled_cooldown]);
-        c.config_map.insert(Self::ns_asset_state(), key, [configured, activate_at, 0, 0]);
-
-        let next_version = version + 1;
-        c.version = next_version;
-
-        let event_data = AssetScheduledEvent {
-            version: next_version,
-            asset_id,
-            multisig_id,
-            paused,
-            limit,
-            cooldown,
-            activate_at,
-        };
-        event_data.emit();
-    }
-
-    // ---------------------------------------------------------------------
-    // Table 3: routes[16][256] & route_changes[16][256]
-    // ---------------------------------------------------------------------
-
-    #[contract_method]
-    pub fn route_address(asset_id: Felt, chain_index: Felt) -> [u32; 8] {
-        let c = ProtocolConfigRef::new(ContractMetadata::current());
-        c.get_route_address(asset_id, chain_index, get_checkpoint_id())
-    }
-
-    // Tightening: immediately disables `routes[asset_id][chain_index]` and
-    // clears `route_changes[asset_id][chain_index]`. Idempotent on unallocated
-    // routes (zero-cost without consuming sparse route capacity).
-    #[contract_method]
-    pub fn disable_route(expected_version: Felt, asset_id: Felt, chain_index: Felt) {
-        assert(get_user_id() == Self::governance_user_id(), "only the governance account can disable route");
-        assert(asset_id < Self::max_assets(), "asset id out of range (0-15)");
-        assert(chain_index < Self::max_chains(), "chain index out of range (0-255)");
-
-        let c = ProtocolConfigRef::new(ContractMetadata::current());
-        let version = c.version.get();
-        assert(version == expected_version, "expected config version mismatch");
-        assert(version < 4294967295, "config version overflow");
-
-        let key: Hash = [asset_id, chain_index, 0, 0];
-        let current_words_hi = c.config_map.get(Self::ns_route_hi(), key);
-        let route_allocated = current_words_hi[1] != 0;
-
-        if route_allocated {
-            let zero = Self::zero_hash();
-            c.config_map.insert(Self::ns_route_lo(), key, zero);
-            c.config_map.insert(Self::ns_route_hi(), key, [0, 1, 0, 0]);
-            c.config_map.insert(Self::ns_route_change_lo(), key, zero);
-            c.config_map.insert(Self::ns_route_change_hi(), key, zero);
-        };
-
-        let next_version = version + 1;
-        c.version = next_version;
-
-        let event_data = RouteDisabledEvent {
-            version: next_version,
-            asset_id,
-            chain_index,
-        };
-        event_data.emit();
-    }
-
-    // Schedules enabling or changing a route in `route_changes[asset_id][chain_index]`
-    // with `activate_at`. Disabling must use `disable_route`. Re-asserting the
-    // active address cancels any scheduled change; re-asserting the identical
-    // scheduled address preserves `activate_at`.
-    #[contract_method]
-    pub fn schedule_route(
-        expected_version: Felt,
-        asset_id: Felt,
-        chain_index: Felt,
-        l1_address: [u32; 8],
-    ) {
-        assert(get_user_id() == Self::governance_user_id(), "only the governance account can schedule route");
-        assert(asset_id < Self::max_assets(), "asset id out of range (0-15)");
-        assert(chain_index < Self::max_chains(), "chain index out of range (0-255)");
-        assert(
-            Self::valid_l1_address(l1_address),
-            "l1 address must be a nonzero 160-bit address",
-        );
-
-        let c = ProtocolConfigRef::new(ContractMetadata::current());
-        let version = c.version.get();
-        assert(version == expected_version, "expected config version mismatch");
-        assert(version < 4294967295, "config version overflow");
-
-        let current_checkpoint = get_checkpoint_id();
-        let delay = c.delay_checkpoints.get();
-        let key: Hash = [asset_id, chain_index, 0, 0];
-        let current_words_lo = c.config_map.get(Self::ns_route_lo(), key);
-        let current_words_hi = c.config_map.get(Self::ns_route_hi(), key);
-        let scheduled_words_lo = c.config_map.get(Self::ns_route_change_lo(), key);
-        let scheduled_words_hi = c.config_map.get(Self::ns_route_change_hi(), key);
-        let route_allocated = current_words_hi[1] != 0;
-
-        let mut current_address = Self::decode_route_address(current_words_lo, current_words_hi[0]);
-        let mut scheduled_address = Self::decode_route_address(scheduled_words_lo, scheduled_words_hi[0]);
-        let mut activate_at = scheduled_words_hi[1];
-
-        // Fold matured scheduled route into current config first.
-        if activate_at != 0 && current_checkpoint >= activate_at {
-            current_address = scheduled_address;
-            scheduled_address = Self::zero_u32x8();
-            activate_at = 0;
-        };
-
-        if Self::eq_u32x8(l1_address, current_address) {
-            scheduled_address = Self::zero_u32x8();
-            activate_at = 0;
-        } else if activate_at != 0 && Self::eq_u32x8(l1_address, scheduled_address) {
-            // Identical scheduled route already recorded: keep `activate_at`.
-        } else {
-            let schedule = Self::compute_schedule(current_checkpoint, delay, activate_at);
-            if schedule.0 {
-                current_address = l1_address;
-                scheduled_address = Self::zero_u32x8();
-                activate_at = 0;
-            } else {
-                scheduled_address = l1_address;
-                activate_at = schedule.1;
-            };
-        };
-
-        if !route_allocated {
-            let route_count = c.route_slot_count.get();
-            assert(route_count < Self::max_configured_routes(), "configured route capacity reached");
-            c.route_slot_count = route_count + 1;
-        };
-
-        c.config_map.insert(Self::ns_route_lo(), key, Self::encode_route_lo(current_address));
-        c.config_map.insert(Self::ns_route_hi(), key, [current_address[7] as Felt, 1, 0, 0]);
-        c.config_map.insert(Self::ns_route_change_lo(), key, Self::encode_route_lo(scheduled_address));
-        c.config_map.insert(Self::ns_route_change_hi(), key, [scheduled_address[7] as Felt, activate_at, 0, 0]);
-
-        let next_version = version + 1;
-        c.version = next_version;
-
-        let event_data = RouteScheduledEvent {
-            version: next_version,
-            asset_id,
-            chain_index,
-            l1_address,
-            activate_at,
-        };
-        event_data.emit();
+        let last = l1_address[7] as Felt;
+        let lo = Self::low_half(last);
+        let hi = (last - lo) / 65536;
+        let next: Hash = [
+            (l1_address[3] as Felt) * 65536 + hi,
+            (l1_address[4] as Felt) * 65536 + lo,
+            enabled * 4294967296 + (l1_address[5] as Felt),
+            l1_address[6] as Felt
+        ];
+        let pk = get_user_public_key_hash();
+        let op = hash([
+            0x50535943, get_user_id(), get_contract_id(), pk[0], pk[1], pk[2], pk[3], 3, schedule_id, asset_id, chain_index,
+            old[0], old[1], old[2], old[3], next[0], next[1], next[2], next[3], salt[0], salt[1], salt[2], salt[3]
+        ]);
+        c.clear(schedule_id, op, true);
+        c.config.set(3, [asset_id, chain_index, 0, 0], next);
     }
 }

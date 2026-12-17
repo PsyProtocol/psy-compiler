@@ -1,0 +1,653 @@
+use std::prelude::*;
+use deposit_tree::PsyDepositTreeContractRef;
+use protocol_config::ProtocolConfigRef;
+
+#[derive(Storage)]
+struct OtherUserInfo {
+    pub amount_sent: Felt,
+    pub amount_claimed: Felt,
+}
+
+#[derive(Event)]
+pub struct TransferEvent {
+    pub to: Felt,
+    pub amount: Felt,
+}
+
+#[derive(Event)]
+pub struct ClaimEvent {
+    pub from: Felt,
+    pub amount: Felt,
+    pub amount_claimed: Felt,
+}
+#[derive(Event)]
+pub struct PrivateClaimEvent {
+    pub shield_address: Hash,
+    pub nullifier_hash: Hash,
+    pub amount: Felt,
+}
+
+#[derive(Event)]
+pub struct PrivateTransferEvent {
+    // Do not emit receiver, value, or note_commitment: they contain private or
+    // linkable transfer data.
+    // pub receiver: Hash,
+    // pub value: Felt,
+    // pub note_commitment: Hash,
+    pub index: Felt,
+    pub commitment: Hash,
+    pub new_root: Hash,
+}
+
+#[derive(Event)]
+pub struct DepositClaimEvent {
+    pub shield_address: Hash,
+    pub nullifier_hash: Hash,
+    pub amount: Felt,
+    pub source_chain_index: Felt,
+    pub note_commitment: Hash,
+    pub deposit_index: Felt,
+}
+
+
+#[derive(Event)]
+pub struct UserInfoEvent {
+    pub balance: Felt,
+}
+
+#[derive(Event)]
+pub struct WithdrawalEvent {
+    pub sender_user_id: Felt,
+    pub destination_chain_index: Felt,
+    pub token_address: u256,
+    pub amount: u256,
+    pub recipient: u256,
+    pub nonce: u256,
+}
+
+struct PrivateClaimProof {
+    pub siblings: [Hash; 16],
+    pub index: Felt,
+}
+
+struct ShieldClaimProof {
+    pub siblings: [Hash; 16],
+    pub index: Felt,
+}
+
+struct ProofPublicInputsPreimage {
+    pub receiver: Hash,
+    pub amount: Felt,
+    pub user_tree_root: Hash,
+    pub checkpoint_id: Felt,
+    pub note_root_slot: Felt,
+    pub token_contract_id: Felt,
+    pub nullifier_hash: Hash,
+    pub note_commitment: Hash,
+}
+
+struct ShieldClaimPublicInputsPreimage {
+    pub shield_address: Hash,
+    pub amount: u256,
+    pub token_address: u256,
+    pub l2_token_contract_id: u256,
+    pub source_chain_index: Felt,
+    pub deposit_root: Hash,
+    pub nullifier_hash: Hash,
+    pub note_commitment: Hash,
+    pub deposit_index: Felt,
+}
+
+#[contract]
+#[derive(Storage)]
+pub struct ETHTokenContract {
+    pub balance: Felt,
+    // Slot 1 was `reserved_1`; it now records `checkpoint_id + 1` of the user's
+    // most recent withdrawal (`0` = never withdrew) for the per-user cooldown.
+    // Offset must stay 1.
+    pub last_withdrawal_checkpoint: Felt,
+    // Reserved to preserve the deployed storage layout.
+    pub reserved_2: Felt,
+    pub other_user_info: [OtherUserInfo; 4294967296],
+
+    pub note_count: Felt,
+
+    pub note_root: Hash,
+    pub last_path: [Hash; 20],
+
+    pub state_map: Map<Hash, Hash, 1048576u32>,
+}
+
+impl ETHTokenContractRef {
+    fn deposit_tree_contract_id() -> Felt { 2 }
+    fn deposit_tree_user_id() -> Felt { 524288 }
+
+    // Bridge wire u256 fields carry eight big-endian u32 words in slot order
+    // (amounts, contract IDs, 160-bit L1 addresses, nonces). Convert explicitly
+    // to/from native little-endian u256 for numeric interpretation.
+    fn felt_to_be_wire_u256(x: Felt) -> u256 {
+        u256_from_le_words(u256_to_be_words(x as u256))
+    }
+    fn psy_token_contract_id() -> Felt { 0 }
+    fn usdt_token_contract_id() -> Felt { 4 }
+    fn protocol_config_contract_id() -> Felt { 1 }
+    // Dense registration 17 under UserIdBitsStrategy5 (heights 12/20/1).
+    fn governance_user_id() -> Felt { 1114112 }
+
+    fn current_contract_id_u256() -> u256 {
+        Self::felt_to_be_wire_u256(get_contract_id())
+    }
+
+    fn be_wire_u256_to_felt(x: u256) -> Felt {
+        u256_from_be_words(u256_to_le_words(x)) as Felt
+    }
+
+    fn wire_u256_to_hash(x: u256) -> Hash {
+        u32x8_to_hash(u256_to_le_words(x))
+    }
+
+    fn withdrawal_record_key(nonce: u256) -> Hash {
+        let limbs = u256_to_le_words(nonce);
+        hash([
+            limbs[0] as Felt, limbs[1] as Felt, limbs[2] as Felt, limbs[3] as Felt,
+            limbs[4] as Felt, limbs[5] as Felt, limbs[6] as Felt, limbs[7] as Felt,
+        ])
+    }
+
+    #[contract_method]
+    pub fn withdraw(
+        destination_chain_index: Felt,
+        token_address: u256,
+        amount: u256,
+        recipient: u256,
+        nonce: u256,
+    ) {
+        let c = ETHTokenContractRef::new(ContractMetadata::current());
+        let amount_felt = Self::be_wire_u256_to_felt(amount);
+        let recipient_limbs = u256_to_le_words(recipient);
+        let token_address_limbs = u256_to_le_words(token_address);
+        assert(amount_felt > 0, "amount must be positive");
+        assert(destination_chain_index < 256, "destination chain index out of range (0-255)");
+        assert(recipient != 0u256, "recipient must be nonzero");
+        assert(
+            recipient_limbs[0] == 0u32 && recipient_limbs[1] == 0u32 && recipient_limbs[2] == 0u32,
+            "recipient must be a 160-bit address",
+        );
+
+        // The protocol config lives in the fixed governance account's own
+        // instance of contract 1; callers cannot influence which state is read.
+        let config = ProtocolConfigRef::new(ContractMetadata::new(
+            Self::protocol_config_contract_id(),
+            Self::governance_user_id(),
+        ));
+        let current_checkpoint = get_checkpoint_id();
+        let asset_id = get_contract_id();
+        let asset = config.read_asset(asset_id);
+        assert(asset[1] == 1, "asset is not configured or withdrawals are paused");
+        let withdrawal_limit = asset[2];
+        let cooldown = asset[3];
+        assert(amount_felt <= withdrawal_limit, "amount exceeds per-withdrawal limit");
+
+        // The approved route both enables the chain and fixes the L1 token
+        // (including native address(0) when enabled in ProtocolConfig).
+        let approved_token = u256_from_le_words(config.read_route(asset_id, destination_chain_index));
+        assert(
+            token_address_limbs[0] == 0u32 && token_address_limbs[1] == 0u32 && token_address_limbs[2] == 0u32,
+            "l1 token address is not 160-bit",
+        );
+        assert(token_address == approved_token, "l1 token address does not match governance mapping");
+
+        // The cooldown spans all bridgeable tokens (PSY/USDT/ETH) so alternating
+        // withdrawals across assets cannot bypass it.
+        let own_last_withdrawal = c.last_withdrawal_checkpoint.get();
+        let psy_last_withdrawal: Felt = Felt::read(
+            get_contract_state_tree_height(Self::psy_token_contract_id()),
+            get_user_id(),
+            Self::psy_token_contract_id(),
+            1
+        );
+        let usdt_last_withdrawal: Felt = Felt::read(
+            get_contract_state_tree_height(Self::usdt_token_contract_id()),
+            get_user_id(),
+            Self::usdt_token_contract_id(),
+            1
+        );
+        let mut last_withdrawal = own_last_withdrawal;
+        if psy_last_withdrawal > last_withdrawal {
+            last_withdrawal = psy_last_withdrawal;
+        };
+        if usdt_last_withdrawal > last_withdrawal {
+            last_withdrawal = usdt_last_withdrawal;
+        };
+        // Stored as `checkpoint + 1` so `0` unambiguously means "never withdrew"
+        // and checkpoint `0` withdrawals still enforce cooldown (#557).
+        if last_withdrawal != 0 {
+            assert(
+                current_checkpoint + 1 >= last_withdrawal + cooldown,
+                "withdrawal cooldown active",
+            );
+        };
+
+        let current_balance = c.balance.get();
+        assert(current_balance >= amount_felt, "insufficient balance");
+
+        let record_key: Hash = Self::withdrawal_record_key(nonce);
+        assert(!c.state_map.contains_ns(6, record_key), "nonce already used for withdrawal");
+
+        c.balance = current_balance - amount_felt;
+        c.last_withdrawal_checkpoint = current_checkpoint + 1;
+
+        let sender_user_id = get_user_id();
+        let amount_limbs = u256_to_le_words(amount);
+        let nonce_limbs = u256_to_le_words(nonce);
+
+        let leaf_hash: Hash = hash([
+            sender_user_id,
+            recipient_limbs[0] as Felt, recipient_limbs[1] as Felt, recipient_limbs[2] as Felt, recipient_limbs[3] as Felt,
+            recipient_limbs[4] as Felt, recipient_limbs[5] as Felt, recipient_limbs[6] as Felt, recipient_limbs[7] as Felt,
+            token_address_limbs[0] as Felt, token_address_limbs[1] as Felt, token_address_limbs[2] as Felt, token_address_limbs[3] as Felt,
+            token_address_limbs[4] as Felt, token_address_limbs[5] as Felt, token_address_limbs[6] as Felt, token_address_limbs[7] as Felt,
+            amount_limbs[0] as Felt, amount_limbs[1] as Felt, amount_limbs[2] as Felt, amount_limbs[3] as Felt,
+            amount_limbs[4] as Felt, amount_limbs[5] as Felt, amount_limbs[6] as Felt, amount_limbs[7] as Felt,
+            nonce_limbs[0] as Felt, nonce_limbs[1] as Felt, nonce_limbs[2] as Felt, nonce_limbs[3] as Felt,
+            nonce_limbs[4] as Felt, nonce_limbs[5] as Felt, nonce_limbs[6] as Felt, nonce_limbs[7] as Felt,
+            destination_chain_index,
+            get_contract_id(),
+        ]);
+        c.state_map.insert_ns(6, record_key, leaf_hash);
+        let event_data = WithdrawalEvent {
+            sender_user_id,
+            destination_chain_index,
+            token_address,
+            amount,
+            recipient,
+            nonce,
+        };
+        event_data.emit();
+    }
+    #[contract_method]
+    pub fn claim_deposit(
+        nullifier_hash: Hash,
+        shield_address: Hash,
+        token_address: u256,
+        amount: u256,
+        source_chain_index: Felt,
+        deposit_root: u256,
+        note_commitment: Hash,
+        deposit_index: Felt,
+        r0: Felt,
+        r1: Felt,
+        proof: ShieldClaimProof
+    ) {
+        let c = ETHTokenContractRef::new(ContractMetadata::current());
+        let amount_felt: Felt = Self::be_wire_u256_to_felt(amount);
+        assert(amount_felt > 0, "amount must be positive");
+        let expected_shield_address: Hash = hash([
+            get_user_id(),
+            1337,
+            r0,
+            r1,
+        ]);
+        assert(shield_address == expected_shield_address, "shield address mismatch");
+        assert(source_chain_index < 256, "source chain index out of range (0-255)");
+        let deposit_root_limbs = u256_to_le_words(deposit_root);
+        assert(deposit_root != 0u256, "deposit root cannot be zero");
+        let deposit_tree = PsyDepositTreeContractRef::new(ContractMetadata::new(
+            Self::deposit_tree_contract_id(),
+            Self::deposit_tree_user_id(),
+        ));
+        let deposit_root_hash = Self::wire_u256_to_hash(deposit_root);
+        let known_key: Hash = hash([
+            deposit_root_limbs[0] as Felt, deposit_root_limbs[1] as Felt, deposit_root_limbs[2] as Felt, deposit_root_limbs[3] as Felt,
+            deposit_root_limbs[4] as Felt, deposit_root_limbs[5] as Felt, deposit_root_limbs[6] as Felt, deposit_root_limbs[7] as Felt,
+        ]);
+        let latest_root = deposit_tree.chain_roots[source_chain_index].get();
+        let mut known: bool = latest_root == deposit_root;
+        let recent_roots: [Hash; 32] = deposit_tree.recent_roots[source_chain_index].get();
+        for i in 0u32..32u32 {
+            let entry = recent_roots[i as Felt];
+            if entry != [0, 0, 0, 0] && entry == known_key {
+                known = true;
+            };
+        }
+        assert(known, "deposit root is not known");
+
+        let preimage = ShieldClaimPublicInputsPreimage {
+            shield_address,
+            amount,
+            token_address,
+            l2_token_contract_id: Self::current_contract_id_u256(),
+            source_chain_index,
+            deposit_root: deposit_root_hash,
+            nullifier_hash,
+            note_commitment,
+            deposit_index,
+        };
+        let amount_limbs = u256_to_le_words(preimage.amount);
+        let token_address_limbs = u256_to_le_words(preimage.token_address);
+        let l2_id_limbs = u256_to_le_words(preimage.l2_token_contract_id);
+        let public_inputs_hash: Hash = hash([
+            preimage.shield_address[0], preimage.shield_address[1], preimage.shield_address[2], preimage.shield_address[3],
+            amount_limbs[0] as Felt, amount_limbs[1] as Felt, amount_limbs[2] as Felt, amount_limbs[3] as Felt,
+            amount_limbs[4] as Felt, amount_limbs[5] as Felt, amount_limbs[6] as Felt, amount_limbs[7] as Felt,
+            token_address_limbs[0] as Felt, token_address_limbs[1] as Felt, token_address_limbs[2] as Felt, token_address_limbs[3] as Felt,
+            token_address_limbs[4] as Felt, token_address_limbs[5] as Felt, token_address_limbs[6] as Felt, token_address_limbs[7] as Felt,
+            l2_id_limbs[0] as Felt, l2_id_limbs[1] as Felt, l2_id_limbs[2] as Felt, l2_id_limbs[3] as Felt,
+            l2_id_limbs[4] as Felt, l2_id_limbs[5] as Felt, l2_id_limbs[6] as Felt, l2_id_limbs[7] as Felt,
+            preimage.source_chain_index,
+            preimage.deposit_root[0], preimage.deposit_root[1], preimage.deposit_root[2], preimage.deposit_root[3],
+            preimage.nullifier_hash[0], preimage.nullifier_hash[1], preimage.nullifier_hash[2], preimage.nullifier_hash[3],
+            preimage.note_commitment[0], preimage.note_commitment[1], preimage.note_commitment[2], preimage.note_commitment[3],
+            preimage.deposit_index
+        ]);
+        let shield_claim_fingerprint: Hash = [
+            18265717640233486511,
+            9033757262014302599,
+            14740727223708730766,
+            13727352385071218022
+        ];
+        let leaf: Hash = hash_two_to_one(shield_claim_fingerprint, public_inputs_hash);
+        assert(proof.index < 65536, "proof index exceeds 16-level tree");
+        let index = proof.index as u32;
+        let mut current: Hash = leaf;
+        for i in 0u32..16u32 {
+            let level_index = i as Felt;
+            let sibling: Hash = proof.siblings[level_index];
+            let index_bit = (index >> i) & 1u32;
+
+            if index_bit == 0u32 {
+                current = hash_two_to_one(current, sibling);
+            } else {
+                current = hash_two_to_one(sibling, current);
+            };
+        }
+
+        let expected_root: Hash = get_session_proof_tree_root();
+        assert(current == expected_root, "proof tree root mismatch");
+
+        assert(c.state_map.contains_ns(4, nullifier_hash) == false, "shield claim already used");
+        let current_balance = c.balance.get();
+        let new_balance = current_balance + amount_felt;
+        assert(new_balance > current_balance, "balance overflow");
+        c.state_map.insert_ns(4, nullifier_hash, [1, 0, 0, 0]);
+        c.balance = new_balance;
+        let event_data = DepositClaimEvent {
+            shield_address,
+            nullifier_hash,
+            amount: amount_felt,
+            source_chain_index,
+            note_commitment,
+            deposit_index,
+        };
+        event_data.emit();
+
+    }
+
+    #[contract_method]
+    pub fn burn(amount: Felt) {
+        let c = ETHTokenContractRef::new(ContractMetadata::current());
+        let current_balance = c.balance.get();
+        assert(current_balance >= amount, "insufficient balance");
+        c.balance = current_balance - amount;
+    }
+
+    #[contract_method]
+    pub fn transfer(recipient: Felt, amount: Felt) {
+        let transfer_info_event = TransferEvent {
+            to: recipient,
+            amount,
+        };
+        transfer_info_event.emit();
+
+        let c = ETHTokenContractRef::new(ContractMetadata::current());
+        let current_balance = c.balance.get();
+        assert(current_balance >= amount, "insufficient balance");
+
+        let mut recipient_info = c.other_user_info[recipient].get();
+        assert(recipient_info.amount_sent + amount > recipient_info.amount_sent, "amount sent overflow");
+
+        c.other_user_info[recipient] = OtherUserInfo {
+            amount_sent: recipient_info.amount_sent + amount,
+            amount_claimed: recipient_info.amount_claimed
+        };
+
+        let sender_start_info = UserInfoEvent {
+            balance: c.balance.get(),
+        };
+        sender_start_info.emit();
+        c.balance = current_balance - amount;
+        let sender_end_info = UserInfoEvent {
+            balance: c.balance.get(),
+        };
+        sender_end_info.emit();
+    }
+
+    #[contract_method]
+    pub fn claim(sender: Felt) {
+        let self_user_id = get_user_id();
+        // Self-claim is allowed in this storage layout because balance and
+        // per-sender claim metadata are stored in separate slots.
+        // assert(sender != self_user_id, "you cannot claim from your self");
+
+        let c = ETHTokenContractRef::new(ContractMetadata::current());
+
+        let sender_user_contract = ETHTokenContractRef::new(ContractMetadata::new(get_contract_id(), sender));
+        let sender_total_sent = sender_user_contract.other_user_info[self_user_id].get().amount_sent;
+
+        let mut sender_info = c.other_user_info[sender].get();
+        assert(sender_info.amount_claimed < sender_total_sent, "no tokens to claim from this sender");
+        let claimed = sender_total_sent - sender_info.amount_claimed;
+        let current_balance = c.balance.get();
+        let new_balance = current_balance + claimed;
+        assert(new_balance > current_balance, "balance overflow");
+
+        c.other_user_info[sender] = OtherUserInfo {
+            amount_sent: sender_info.amount_sent,
+            amount_claimed: sender_total_sent
+        };
+
+        c.balance = new_balance;
+
+        let claim_event = ClaimEvent {
+            from: sender,
+            amount: claimed,
+            amount_claimed: sender_total_sent,
+        };
+        claim_event.emit();
+    }
+
+    #[contract_method]
+    pub fn batch_transfer_2(recipients: [Felt; 2], amounts: [Felt; 2]) {
+        let c = ETHTokenContractRef::new(ContractMetadata::current());
+        let current_balance = c.balance.get();
+
+        let mut total_amount = 0;
+        for i in 0u32..2u32 {
+            total_amount = total_amount + amounts[i as Felt];
+            assert(total_amount >= amounts[i as Felt], "total amount overflow");
+        }
+
+        assert(current_balance >= total_amount, "insufficient balance for batch transfer");
+
+        for i in 0u32..2u32 {
+            let recipient = recipients[i as Felt];
+            let amount = amounts[i as Felt];
+
+            if amount > 0 {
+                let transfer_event = TransferEvent { to: recipient, amount };
+                transfer_event.emit();
+
+                let mut recipient_info = c.other_user_info[recipient].get();
+                assert(recipient_info.amount_sent + amount > recipient_info.amount_sent, "amount sent overflow");
+
+                c.other_user_info[recipient] = OtherUserInfo {
+                    amount_sent: recipient_info.amount_sent + amount,
+                    amount_claimed: recipient_info.amount_claimed
+                };
+            }
+        }
+
+        c.balance = current_balance - total_amount;
+    }
+
+    #[contract_method]
+    pub fn batch_transfer_5(recipients: [Felt; 5], amounts: [Felt; 5]) {
+        let c = ETHTokenContractRef::new(ContractMetadata::current());
+        let current_balance = c.balance.get();
+
+        let mut total_amount = 0;
+        for i in 0u32..5u32 {
+            total_amount = total_amount + amounts[i as Felt];
+            assert(total_amount >= amounts[i as Felt], "total amount overflow");
+        }
+
+        assert(current_balance >= total_amount, "insufficient balance for batch transfer");
+
+        for i in 0u32..5u32 {
+            let recipient = recipients[i as Felt];
+            let amount = amounts[i as Felt];
+
+            if amount > 0 {
+                let transfer_event = TransferEvent { to: recipient, amount };
+                transfer_event.emit();
+
+                let mut recipient_info = c.other_user_info[recipient].get();
+                assert(recipient_info.amount_sent + amount > recipient_info.amount_sent, "amount sent overflow");
+
+                c.other_user_info[recipient] = OtherUserInfo {
+                    amount_sent: recipient_info.amount_sent + amount,
+                    amount_claimed: recipient_info.amount_claimed
+                };
+            }
+        }
+
+        c.balance = current_balance - total_amount;
+    }
+
+    #[contract_method]
+    pub fn private_transfer(receiver: Hash, value: Felt, note_commitment: Hash) {
+        let c = ETHTokenContractRef::new(ContractMetadata::current());
+        let current_balance = c.balance.get();
+        assert(value > 0, "value must be positive");
+        assert(current_balance >= value, "insufficient balance");
+        c.balance = current_balance - value;
+
+        let value_hash: Hash = [value, 0, 0, 0];
+        let commitment: Hash = hash_two_to_one(hash_two_to_one(receiver, value_hash), note_commitment);
+        let idx = c.note_count.get();
+        assert(idx < 1048576, "note tree is full");
+
+        let mut current: Hash = commitment;
+        let mut zero: Hash = [0, 0, 0, 0];
+        let mut path_index = idx as u32;
+
+        for level in 0u32..20u32 {
+            let level_index = level as Felt;
+            let is_right = path_index & 1u32;
+            if is_right == 0u32 {
+                c.last_path[level_index] = current;
+                current = hash_two_to_one(current, zero);
+            } else {
+                let left = c.last_path[level_index].get();
+                current = hash_two_to_one(left, current);
+            };
+            zero = hash_two_to_one(zero, zero);
+            path_index = path_index >> 1u32;
+        }
+
+        c.note_root = current;
+        c.note_count = idx + 1;
+
+        let transfer_event = PrivateTransferEvent {
+            index: idx,
+            commitment,
+            new_root: current,
+        };
+        transfer_event.emit();
+    }
+
+    #[contract_method]
+    pub fn private_claim(
+        nullifier_hash: Hash,
+        note_commitment: Hash,
+        receiver: Hash,
+        amount: Felt,
+        user_tree_root: Hash,
+        checkpoint_id: Felt,
+        note_root_slot: Felt,
+        random0: Felt,
+        random1: Felt,
+        proof: PrivateClaimProof
+    ) {
+        let c = ETHTokenContractRef::new(ContractMetadata::current());
+
+        let preimage = ProofPublicInputsPreimage {
+            receiver,
+            amount,
+            user_tree_root,
+            checkpoint_id,
+            note_root_slot,
+            token_contract_id: get_contract_id(),
+            note_commitment,
+            nullifier_hash
+        };
+
+        let public_inputs_hash: Hash = hash([
+            preimage.receiver[0], preimage.receiver[1], preimage.receiver[2], preimage.receiver[3],
+            preimage.amount,
+            preimage.user_tree_root[0], preimage.user_tree_root[1], preimage.user_tree_root[2], preimage.user_tree_root[3],
+            preimage.checkpoint_id,
+            preimage.note_root_slot,
+            preimage.token_contract_id,
+            preimage.nullifier_hash[0], preimage.nullifier_hash[1], preimage.nullifier_hash[2], preimage.nullifier_hash[3],
+            preimage.note_commitment[0], preimage.note_commitment[1], preimage.note_commitment[2], preimage.note_commitment[3]
+        ]);
+        let private_note_inclusion_fingerprint: Hash = [
+            10738301016415189513,
+            5986222276620211797,
+            5966347786143973070,
+            4151950075113707730
+        ];
+        let leaf: Hash = hash_two_to_one(private_note_inclusion_fingerprint, public_inputs_hash);
+
+        assert(proof.index < 65536, "proof index exceeds 16-level tree");
+        let index = proof.index as u32;
+        let mut current: Hash = leaf;
+        for i in 0u32..16u32 {
+            let level_index = i as Felt;
+            let sibling: Hash = proof.siblings[level_index];
+            let index_bit = (index >> i) & 1u32;
+
+            if index_bit == 0u32 {
+                current = hash_two_to_one(current, sibling);
+            } else {
+                current = hash_two_to_one(sibling, current);
+            };
+        }
+
+        let expected_root: Hash = get_session_proof_tree_root();
+        assert(current == expected_root, "proof tree root mismatch");
+
+        let expected_user_tree_root: Hash = get_checkpoint_user_tree_root(preimage.checkpoint_id);
+        assert(preimage.user_tree_root == expected_user_tree_root, "user tree root does not match checkpoint state");
+
+        assert(preimage.note_root_slot == 2147483649, "invalid note root slot id");
+
+        let expected_receiver: Hash = hash([get_user_id(), 1337, random0, random1]);
+        assert(preimage.receiver == expected_receiver, "receiver does not match claiming user");
+        let current_balance = c.balance.get();
+        let new_balance = current_balance + preimage.amount;
+        assert(new_balance > current_balance, "balance overflow");
+        let nullifier_key: Hash = preimage.nullifier_hash;
+        assert(c.state_map.contains_ns(1, nullifier_key) == false, "nullifier already claimed");
+        c.state_map.insert_ns(1, nullifier_key, [1, 0, 0, 0]);
+
+        c.balance = new_balance;
+        let claim_event = PrivateClaimEvent {
+            shield_address: receiver,
+            nullifier_hash,
+            amount: preimage.amount,
+        };
+        claim_event.emit();
+    }
+}

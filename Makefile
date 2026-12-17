@@ -72,6 +72,7 @@ DARGO_CLI_TEST    = RUST_LOG=${LOG_LEVEL} ./target/${PROFILE}/dargo test --file
 
 DARGO = RUST_LOG=$(LOG_LEVEL) $(PWD)/target/${PROFILE}/dargo
 USDT_TOKEN_CONTRACT_PATH := $(PWD)/psy-precompiles/usdt_token
+ETH_TOKEN_CONTRACT_PATH := $(PWD)/psy-precompiles/eth_token
 TOKEN_CONTRACT_PATH := $(PWD)/psy-precompiles/token
 WITHDRAWAL_TREE_CONTRACT_PATH := $(PWD)/psy-precompiles/withdrawal_tree
 DEPOSIT_TREE_CONTRACT_PATH := $(PWD)/psy-precompiles/deposit_tree
@@ -242,6 +243,12 @@ compile-usdt-token-contract: build
 compile-usdt-token-abi:
 	@cd $(USDT_TOKEN_CONTRACT_PATH) && $(DARGO) generate-abi -c USDTTokenContractRef --abi-name usdt_token --method-names withdraw claim_deposit transfer claim batch_transfer_2 batch_transfer_5 burn private_transfer private_claim
 
+compile-eth-token-contract: build
+	@cd $(ETH_TOKEN_CONTRACT_PATH) && $(DARGO) compile --contract-name=ETHTokenContractRef --method-names withdraw claim_deposit transfer claim batch_transfer_2 batch_transfer_5 burn private_transfer private_claim
+
+compile-eth-token-abi:
+	@cd $(ETH_TOKEN_CONTRACT_PATH) && $(DARGO) generate-abi -c ETHTokenContractRef --abi-name eth_token --method-names withdraw claim_deposit transfer claim batch_transfer_2 batch_transfer_5 burn private_transfer private_claim
+
 compile-token-abi:
 	@cd $(TOKEN_CONTRACT_PATH) && $(DARGO) generate-abi -c PsyTokenContractRef --abi-name token --method-names withdraw claim_deposit mint transfer claim batch_transfer_2 batch_transfer_5 burn private_transfer private_claim claim_da_fee
 
@@ -270,11 +277,12 @@ compile-counter-abi:
 	@cd $(COUNTER_CONTRACT_PATH) && $(DARGO) generate-abi -c PsyCounterContractRef --abi-name counter --method-names set_value increment
 
 compile-protocol-config-contract: build
-	@cd $(PROTOCOL_CONFIG_CONTRACT_PATH) && $(DARGO) compile --contract-name=ProtocolConfigRef --method-names account_multisig rotate_account_multisig config_meta set_delay multisig tighten_multisig schedule_multisig asset_rule tighten_asset schedule_asset route_address disable_route schedule_route
+	@cd $(PROTOCOL_CONFIG_CONTRACT_PATH) && $(DARGO) compile --contract-name=ProtocolConfigRef --method-names get_multisig get_asset get_route get_schedule schedule cancel set_multisig set_asset set_route
 
 compile-protocol-config-abi:
-	@cd $(PROTOCOL_CONFIG_CONTRACT_PATH) && $(DARGO) generate-abi -c ProtocolConfigRef --abi-name protocol_config --output-dir $(ABI_OUTPUT_DIR) --method-names account_multisig rotate_account_multisig config_meta set_delay multisig tighten_multisig schedule_multisig asset_rule tighten_asset schedule_asset route_address disable_route schedule_route
+	@cd $(PROTOCOL_CONFIG_CONTRACT_PATH) && $(DARGO) generate-abi -c ProtocolConfigRef --abi-name protocol_config --output-dir $(ABI_OUTPUT_DIR) --method-names get_multisig get_asset get_route get_schedule schedule cancel set_multisig set_asset set_route
 
+PSY_NODE_DIR ?= $(PWD)/../psy-node
 PSY_GENESIS ?= $(PWD)/../psy-node/psy-genesis
 GENESIS_CONTRACTS_FILE := $(PSY_GENESIS)/genesis_contracts.json
 GENESIS_ABI_DIR := $(PSY_GENESIS)/genesis_abi
@@ -284,7 +292,7 @@ ABI_OUTPUT_DIR := $(PWD)/target/genesis_abi
 # psy-genesis contract artifact, then regenerate ABI files into
 # psy-genesis/genesis_abi/. psy-genesis owns all token artifacts.
 gen-deploy-json: build \
-	compile-usdt-token-contract \
+	compile-usdt-token-contract compile-eth-token-contract \
 	compile-deposit-tree-contract compile-withdrawal-tree-contract \
 	compile-faucet-contract compile-protocol-config-contract
 	@cd $(TOKEN_CONTRACT_PATH) && $(DARGO) compile --contract-name=PsyTokenContractRef --method-names withdraw claim_deposit transfer claim batch_transfer_2 batch_transfer_5 burn private_transfer private_claim claim_da_fee
@@ -296,22 +304,25 @@ gen-deploy-json: build \
 	@cp $(TOKEN_CONTRACT_PATH)/target/token.json $(PSY_GENESIS)/token.json
 	@cp $(TOKEN_CONTRACT_PATH)/target/token.update.json $(PSY_GENESIS)/token.update.json
 	@echo "refreshed $(PSY_GENESIS)/token.json and token.update.json from compiled token artifacts"
-	@cargo run --release --package dargo --example gen_deploy_json -- \
-		$(GENESIS_CONTRACTS_FILE) \
+	@# Fingerprints must come from the consuming node, not dargo's pinned prover.
+	@cd "$(PSY_NODE_DIR)" && cargo run --locked --release -p psy_dev_cli --example gen_genesis_deployments -- \
+		"$(abspath $(GENESIS_CONTRACTS_FILE))" \
 		$(TOKEN_CONTRACT_PATH)/target/token.json \
 		$(PROTOCOL_CONFIG_CONTRACT_PATH)/target/protocol_config.json \
 		$(DEPOSIT_TREE_CONTRACT_PATH)/target/deposit_tree.json \
 		$(WITHDRAWAL_TREE_CONTRACT_PATH)/target/withdrawal_tree.json \
 		$(USDT_TOKEN_CONTRACT_PATH)/target/usdt_token.json \
-		$(FAUCET_CONTRACT_PATH)/target/faucet.json
+		$(FAUCET_CONTRACT_PATH)/target/faucet.json \
+		$(ETH_TOKEN_CONTRACT_PATH)/target/eth_token.json
 	@# Regenerate ABI files to a separate dir (avoids overwriting compiled .json)
 	@mkdir -p $(ABI_OUTPUT_DIR)
 	@cd $(TOKEN_CONTRACT_PATH) && $(DARGO) generate-abi -c PsyTokenContractRef --abi-name token --output-dir $(ABI_OUTPUT_DIR) --method-names withdraw claim_deposit mint transfer claim batch_transfer_2 batch_transfer_5 burn private_transfer private_claim claim_da_fee
 	@cd $(USDT_TOKEN_CONTRACT_PATH) && $(DARGO) generate-abi -c USDTTokenContractRef --abi-name usdt_token --output-dir $(ABI_OUTPUT_DIR) --method-names withdraw claim_deposit transfer claim batch_transfer_2 batch_transfer_5 burn private_transfer private_claim
+	@cd $(ETH_TOKEN_CONTRACT_PATH) && $(DARGO) generate-abi -c ETHTokenContractRef --abi-name eth_token --output-dir $(ABI_OUTPUT_DIR) --method-names withdraw claim_deposit transfer claim batch_transfer_2 batch_transfer_5 burn private_transfer private_claim
 	@cd $(DEPOSIT_TREE_CONTRACT_PATH) && $(DARGO) generate-abi -c PsyDepositTreeContractRef --abi-name deposit_tree --output-dir $(ABI_OUTPUT_DIR) --method-names get_root get_chain_root is_known_root_hash is_known_root set_chain_root append_leaf append_deposit batch_append_deposits_2 batch_append_deposits_5
 	@cd $(WITHDRAWAL_TREE_CONTRACT_PATH) && $(DARGO) generate-abi -c PsyWithdrawalTreeContractRef --abi-name withdrawal_tree --output-dir $(ABI_OUTPUT_DIR) --method-names get_root get_chain_root append_withdrawal batch_append_withdrawals_2 batch_append_withdrawals_5
 	@cd $(FAUCET_CONTRACT_PATH) && $(DARGO) generate-abi -c PsyFaucetContractRef --abi-name faucet --output-dir $(ABI_OUTPUT_DIR) --method-names faucet
-	@cd $(PROTOCOL_CONFIG_CONTRACT_PATH) && $(DARGO) generate-abi -c ProtocolConfigRef --abi-name protocol_config --output-dir $(ABI_OUTPUT_DIR) --method-names account_multisig rotate_account_multisig config_meta set_delay multisig tighten_multisig schedule_multisig asset_rule tighten_asset schedule_asset route_address disable_route schedule_route
+	@cd $(PROTOCOL_CONFIG_CONTRACT_PATH) && $(DARGO) generate-abi -c ProtocolConfigRef --abi-name protocol_config --output-dir $(ABI_OUTPUT_DIR) --method-names get_multisig get_asset get_route get_schedule schedule cancel set_multisig set_asset set_route
 	@# `compile` does not emit .abi.json — always source it from the freshly generated $(ABI_OUTPUT_DIR)
 	@rm -f $(GENESIS_ABI_DIR)/MultisigPolicyContract.json
 	@cargo run --release --package dargo --example gen_deploy_abi_json -- \
@@ -321,6 +332,7 @@ gen-deploy-json: build \
 		$(ABI_OUTPUT_DIR)/deposit_tree.abi.json:deposit_tree \
 		$(ABI_OUTPUT_DIR)/withdrawal_tree.abi.json:withdrawal_tree \
 		$(ABI_OUTPUT_DIR)/usdt_token.abi.json:usdt \
-		$(ABI_OUTPUT_DIR)/faucet.abi.json:faucet
+		$(ABI_OUTPUT_DIR)/faucet.abi.json:faucet \
+		$(ABI_OUTPUT_DIR)/eth_token.abi.json:eth
 	@node -e 'const fs=require("fs"),cp=require("child_process"),crypto=require("crypto"),path=require("path"); const compilerRevision=cp.execFileSync("git",["rev-parse","HEAD"],{encoding:"utf8"}).trim(); const isSource=relativePath=>{const normalized=relativePath.replace(/\\/g,"/"); const lower=normalized.toLowerCase(); if(normalized===".compiler-artifact.json")return false; if(["Cargo.toml","Cargo.lock","rust-toolchain.toml","Makefile"].includes(normalized))return true; if(["build.rs","precompiles.json","package.json"].includes(path.posix.basename(normalized)))return true; return [".rs",".psy",".toml",".lock"].some(extension=>lower.endsWith(extension));}; const entries=cp.execFileSync("git",["ls-tree","-r","--full-tree",compilerRevision],{encoding:"utf8"}).trim().split("\n").filter(Boolean).map(line=>{const match=line.match(/^[0-9]+ blob ([0-9a-f]+)\t(.+)$$/); if(!match)throw new Error(`invalid tree entry: $${line}`); return {blob:match[1],path:match[2]};}).filter(entry=>isSource(entry.path)).sort((a,b)=>Buffer.compare(Buffer.from(a.path),Buffer.from(b.path))); const hash=crypto.createHash("sha256"); for(const entry of entries){const blob=cp.execFileSync("git",["cat-file","blob",entry.blob]); hash.update(entry.path); hash.update("\0"); hash.update(blob); hash.update("\0");} const digest=file=>{const bytes=fs.readFileSync(file); return {sha256:crypto.createHash("sha256").update(bytes).digest("hex"),byteSize:bytes.length};}; const genesis=digest("$(GENESIS_CONTRACTS_FILE)"),token=digest("$(PSY_GENESIS)/token.json"),tokenUpdate=digest("$(PSY_GENESIS)/token.update.json"); const sidecar={compilerRevision,compilerSourcesHash:hash.digest("hex"),artifactSha256:genesis.sha256,artifactByteSize:genesis.byteSize,tokenArtifactSha256:token.sha256,tokenArtifactByteSize:token.byteSize,tokenUpdateArtifactSha256:tokenUpdate.sha256,tokenUpdateArtifactByteSize:tokenUpdate.byteSize}; fs.writeFileSync("$(PSY_GENESIS)/.genesis_contracts.compiler-artifact.json",JSON.stringify(sidecar,null,2)+"\n");'
 	@echo "psy-genesis contract artifact + genesis_abi/ + compiler provenance regenerated"

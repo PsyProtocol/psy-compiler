@@ -24,19 +24,15 @@
       "contract_name": "ProtocolConfigRef",
       "declared_state_tree_height": 11,
       "method_names": [
-        "account_multisig",
-        "rotate_account_multisig",
-        "config_meta",
-        "set_delay",
-        "multisig",
-        "tighten_multisig",
-        "schedule_multisig",
-        "asset_rule",
-        "tighten_asset",
-        "schedule_asset",
-        "route_address",
-        "disable_route",
-        "schedule_route"
+        "get_multisig",
+        "get_asset",
+        "get_route",
+        "get_schedule",
+        "schedule",
+        "cancel",
+        "set_multisig",
+        "set_asset",
+        "set_route"
       ]
     },
     {
@@ -89,6 +85,22 @@
       "contract_name": "PsyFaucetContractRef",
       "method_names": [
         "faucet"
+      ]
+    },
+    {
+      "name": "eth_token",
+      "path": "eth_token",
+      "contract_name": "ETHTokenContractRef",
+      "method_names": [
+        "withdraw",
+        "claim_deposit",
+        "transfer",
+        "claim",
+        "batch_transfer_2",
+        "batch_transfer_5",
+        "burn",
+        "private_transfer",
+        "private_claim"
       ]
     }
   ]

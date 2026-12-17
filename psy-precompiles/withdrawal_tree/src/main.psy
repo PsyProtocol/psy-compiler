@@ -24,25 +24,21 @@ pub struct PsyWithdrawalTreeContract {
 }
 
 impl PsyWithdrawalTreeContractRef {
-    // Wire encoding of a bytes32 value: eight u32 limb felts, most significant
-    // limb first (big-endian word order). A u256 carries the same eight limb
-    // slots, so transmute reinterprets between u256 and [u32; 8] losslessly:
-    // hash preimages, events, and storage felts are unchanged from the
-    // previous [u32; 8] representation.
+    // Bridge tree u256 slots store either low-word-paired Poseidon Hash lanes
+    // (`hash_to_u32x8` / `u32x8_to_hash`), ordered 8-word Keccak digests, or
+    // big-endian wire fields (`token_address`, `amount`, `recipient`, `nonce`).
     // Must match the token contract's state_map field offset (after note_root + last_path[20]).
     fn token_state_map_offset() -> Felt { 8589934680 }
     fn withdrawal_record_namespace() -> Felt { 6 }
     fn token_contract_id() -> Felt { 0 }
     fn usdt_token_contract_id() -> Felt { 4 }
+    fn eth_token_contract_id() -> Felt { 6 }
     fn withdrawal_record_key(nonce: u256) -> Hash {
-        let limbs = transmute::<[u32; 8]>(nonce);
+        let limbs = u256_to_le_words(nonce);
         hash([
             limbs[0] as Felt, limbs[1] as Felt, limbs[2] as Felt, limbs[3] as Felt,
             limbs[4] as Felt, limbs[5] as Felt, limbs[6] as Felt, limbs[7] as Felt,
         ])
-    }
-    fn eq_hash(a: Hash, b: Hash) -> bool {
-        a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
     }
     fn compute_withdrawal_leaf_hash(
         sender_user_id: Felt,
@@ -53,10 +49,10 @@ impl PsyWithdrawalTreeContractRef {
         nonce: u256,
         token_contract_id: Felt,
     ) -> Hash {
-        let token_address = transmute::<[u32; 8]>(token_address);
-        let amount = transmute::<[u32; 8]>(amount);
-        let recipient = transmute::<[u32; 8]>(recipient);
-        let nonce = transmute::<[u32; 8]>(nonce);
+        let token_address = u256_to_le_words(token_address);
+        let amount = u256_to_le_words(amount);
+        let recipient = u256_to_le_words(recipient);
+        let nonce = u256_to_le_words(nonce);
         hash([
             sender_user_id,
             recipient[0] as Felt, recipient[1] as Felt, recipient[2] as Felt, recipient[3] as Felt,
@@ -71,68 +67,24 @@ impl PsyWithdrawalTreeContractRef {
             token_contract_id,
         ])
     }
-    fn is_zero_u256(x: u256) -> bool {
-        let limbs = transmute::<[u32; 8]>(x);
-        limbs[0] == 0u32
-            && limbs[1] == 0u32
-            && limbs[2] == 0u32
-            && limbs[3] == 0u32
-            && limbs[4] == 0u32
-            && limbs[5] == 0u32
-            && limbs[6] == 0u32
-            && limbs[7] == 0u32
-    }
-    fn hash_to_u32x8(x: Hash) -> [u32; 8] {
-        let x0 = felt_u64_to_u32x2(x[0]);
-        let x1 = felt_u64_to_u32x2(x[1]);
-        let x2 = felt_u64_to_u32x2(x[2]);
-        let x3 = felt_u64_to_u32x2(x[3]);
-        let x0_lo: u32 = x0[0];
-        let x0_hi: u32 = x0[1];
-        let x1_lo: u32 = x1[0];
-        let x1_hi: u32 = x1[1];
-        let x2_lo: u32 = x2[0];
-        let x2_hi: u32 = x2[1];
-        let x3_lo: u32 = x3[0];
-        let x3_hi: u32 = x3[1];
-        [x0_lo, x0_hi, x1_lo, x1_hi, x2_lo, x2_hi, x3_lo, x3_hi]
+    fn hash_to_wire_u256(x: Hash) -> u256 {
+        u256_from_le_words(hash_to_u32x8(x))
     }
 
-    fn hash_to_u256(x: Hash) -> u256 {
-        transmute::<u256>(Self::hash_to_u32x8(x))
-    }
-
-    fn u32_shift_factor() -> Felt {
-        let mut factor: Felt = 1;
-        for _i in 0u32..32u32 {
-            factor *= 2;
-        }
-        factor
-    }
-
-    fn u32x8_to_hash(x: [u32; 8]) -> Hash {
-        [
-            (x[0] as Felt) + (x[1] as Felt) * Self::u32_shift_factor(),
-            (x[2] as Felt) + (x[3] as Felt) * Self::u32_shift_factor(),
-            (x[4] as Felt) + (x[5] as Felt) * Self::u32_shift_factor(),
-            (x[6] as Felt) + (x[7] as Felt) * Self::u32_shift_factor(),
-        ]
-    }
-
-    fn u256_to_hash(x: u256) -> Hash {
-        Self::u32x8_to_hash(transmute::<[u32; 8]>(x))
+    fn wire_u256_to_hash(x: u256) -> Hash {
+        u32x8_to_hash(u256_to_le_words(x))
     }
 
     fn keccak_two_to_one(left: u256, right: u256) -> u256 {
-        let l = transmute::<[u32; 8]>(left);
-        let r = transmute::<[u32; 8]>(right);
+        let l = u256_to_le_words(left);
+        let r = u256_to_le_words(right);
         let data: [Felt; 16] = [
             l[0] as Felt, l[1] as Felt, l[2] as Felt, l[3] as Felt,
             l[4] as Felt, l[5] as Felt, l[6] as Felt, l[7] as Felt,
             r[0] as Felt, r[1] as Felt, r[2] as Felt, r[3] as Felt,
             r[4] as Felt, r[5] as Felt, r[6] as Felt, r[7] as Felt
         ];
-        transmute::<u256>(keccak256(data))
+        u256_from_le_words(keccak256(data))
     }
 
     fn chain_frontier_offset(chain_index: Felt, level: Felt) -> Felt {
@@ -170,10 +122,10 @@ impl PsyWithdrawalTreeContractRef {
             let slot = Self::chain_frontier_offset(chain_index, level_index);
             let is_right = path_index & 1u32;
             if is_right == 0u32 {
-                c.frontiers[slot] = Self::hash_to_u256(current);
+                c.frontiers[slot] = Self::hash_to_wire_u256(current);
                 current = hash_two_to_one(current, zero);
             } else {
-                let left = Self::u256_to_hash(c.frontiers[slot].get());
+                let left = Self::wire_u256_to_hash(c.frontiers[slot].get());
                 current = hash_two_to_one(left, current);
             };
             zero = hash_two_to_one(zero, zero);
@@ -182,16 +134,16 @@ impl PsyWithdrawalTreeContractRef {
 
         c.chain_counts[chain_index] = idx + 1;
         c.global_count = Self::get_global_count_value() + 1;
-        c.chain_roots[chain_index] = Self::hash_to_u256(current);
+        c.chain_roots[chain_index] = Self::hash_to_wire_u256(current);
 
         current
     }
 
-    fn update_global_root_for_chain_hash(chain_index: Felt, chain_root: Hash) -> Hash {
+    fn update_global_root_for_chain_root(chain_index: Felt, chain_root: u256) -> u256 {
         let c = PsyWithdrawalTreeContractRef::new(ContractMetadata::current());
         let mut node = 256 + chain_index;
-        c.agg_tree[node] = Self::hash_to_u256(chain_root);
-        let mut zero: u256 = transmute::<u256>([0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]);
+        c.agg_tree[node] = chain_root;
+        let mut zero: u256 = 0u256;
 
         for i in 0u32..8u32 {
             let _level = i as Felt;
@@ -205,10 +157,10 @@ impl PsyWithdrawalTreeContractRef {
             // Unwritten aggregate-tree slots are storage zeroes. Interpret them
             // as the canonical empty subtree for this level so the root follows
             // the same standard Merkle semantics as the L1 verifier.
-            if Self::is_zero_u256(left_hash) {
+            if left_hash == 0u256 {
                 left_hash = zero;
             };
-            if Self::is_zero_u256(right_hash) {
+            if right_hash == 0u256 {
                 right_hash = zero;
             };
             let parent_hash = Self::keccak_two_to_one(left_hash, right_hash);
@@ -219,16 +171,16 @@ impl PsyWithdrawalTreeContractRef {
 
         let global_root = c.agg_tree[1].get();
         c.root = global_root;
-        Self::u256_to_hash(global_root)
+        global_root
     }
 
     fn append_leaf_to_chain(chain_index: Felt, leaf: u256) -> (Felt, u256) {
         let c = PsyWithdrawalTreeContractRef::new(ContractMetadata::current());
-        assert(Self::is_zero_u256(leaf) == false, "withdrawal leaf is zero");
+        assert(leaf != 0u256, "withdrawal leaf is zero");
 
         let idx = Self::get_chain_count_value(chain_index);
-        let new_chain_root_hash = Self::append_to_chain_hash(chain_index, Self::u256_to_hash(leaf));
-        let new_chain_root = Self::hash_to_u256(new_chain_root_hash);
+        let new_chain_root_hash = Self::append_to_chain_hash(chain_index, Self::wire_u256_to_hash(leaf));
+        let new_chain_root = Self::hash_to_wire_u256(new_chain_root_hash);
         (idx, new_chain_root)
     }
 
@@ -244,7 +196,8 @@ impl PsyWithdrawalTreeContractRef {
         assert(destination_chain_index < 256, "destination chain index out of range (0-255)");
         assert(
             token_contract_id == Self::token_contract_id()
-                || token_contract_id == Self::usdt_token_contract_id(),
+                || token_contract_id == Self::usdt_token_contract_id()
+                || token_contract_id == Self::eth_token_contract_id(),
             "unsupported withdrawal token contract"
         );
 
@@ -265,17 +218,13 @@ impl PsyWithdrawalTreeContractRef {
             Self::withdrawal_record_namespace(),
             Self::withdrawal_record_key(nonce)
         );
-        assert(Self::eq_hash(recorded, leaf_hash_hash), "withdrawal leaf does not match sender withdrawal record");
+        assert(recorded == leaf_hash_hash, "withdrawal leaf does not match sender withdrawal record");
 
-        let leaf_hash: u256 = Self::hash_to_u256(leaf_hash_hash);
+        let leaf_hash: u256 = Self::hash_to_wire_u256(leaf_hash_hash);
         let append_result = Self::append_leaf_to_chain(destination_chain_index, leaf_hash);
         let idx = append_result.0;
         let new_chain_root = append_result.1;
-        let new_global_root_hash = Self::update_global_root_for_chain_hash(
-            destination_chain_index,
-            Self::u256_to_hash(new_chain_root)
-        );
-        let new_global_root = Self::hash_to_u256(new_global_root_hash);
+        let new_global_root = Self::update_global_root_for_chain_root(destination_chain_index, new_chain_root);
         (idx, leaf_hash, new_chain_root, new_global_root)
     }
 
@@ -368,10 +317,10 @@ impl PsyWithdrawalTreeContractRef {
                 assert(sender_user_ids[item_index] == 0, "non-zero dummy sender_user_id");
                 assert(token_contract_ids[item_index] == 0, "non-zero dummy token_contract_id");
                 assert(destination_chain_indices[item_index] == 0, "non-zero dummy destination_chain_index");
-                assert(Self::is_zero_u256(token_address), "non-zero dummy token_address");
-                assert(Self::is_zero_u256(amount), "non-zero dummy amount");
-                assert(Self::is_zero_u256(recipient), "non-zero dummy recipient");
-                assert(Self::is_zero_u256(nonce), "non-zero dummy nonce");
+                assert(token_address == 0u256, "non-zero dummy token_address");
+                assert(amount == 0u256, "non-zero dummy amount");
+                assert(recipient == 0u256, "non-zero dummy recipient");
+                assert(nonce == 0u256, "non-zero dummy nonce");
             };
         }
     }
@@ -420,10 +369,10 @@ impl PsyWithdrawalTreeContractRef {
                 assert(sender_user_ids[item_index] == 0, "non-zero dummy sender_user_id");
                 assert(token_contract_ids[item_index] == 0, "non-zero dummy token_contract_id");
                 assert(destination_chain_indices[item_index] == 0, "non-zero dummy destination_chain_index");
-                assert(Self::is_zero_u256(token_address), "non-zero dummy token_address");
-                assert(Self::is_zero_u256(amount), "non-zero dummy amount");
-                assert(Self::is_zero_u256(recipient), "non-zero dummy recipient");
-                assert(Self::is_zero_u256(nonce), "non-zero dummy nonce");
+                assert(token_address == 0u256, "non-zero dummy token_address");
+                assert(amount == 0u256, "non-zero dummy amount");
+                assert(recipient == 0u256, "non-zero dummy recipient");
+                assert(nonce == 0u256, "non-zero dummy nonce");
             };
         }
     }
