@@ -443,6 +443,19 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                 checked_assignment_node.type_id = self.substitute_all(checked_assignment_node.type_id, ctx)?;
                 checked_assignment_node.target = self.rewrite_expr(checked_assignment_node.target, ctx)?;
                 checked_assignment_node.value = self.rewrite_expr(checked_assignment_node.value, ctx)?;
+                let lhs_ty = self.program[checked_assignment_node.target].ty();
+                if self.is_storage_ref_type(lhs_ty, ctx)? {
+                    let checked_lhs = self.program[checked_assignment_node.target].clone();
+                    let checked_rhs = self.program[checked_assignment_node.value].clone();
+                    checked_stmt = self.lower_assignment_method_call(
+                        checked_lhs,
+                        checked_rhs,
+                        checked_assignment_node.operator,
+                        checked_assignment_node.location,
+                        true,
+                        ctx,
+                    )?;
+                }
             }
             CheckedStmtNode::Variable(checked_variable_node) => {
                 checked_variable_node.ty = self.substitute_all(checked_variable_node.ty, ctx)?;

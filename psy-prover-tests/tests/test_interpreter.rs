@@ -102,3 +102,153 @@ async fn test_interpreter() {
         insta::assert_snapshot!("prover_tests__test_interpreter", ctx.debug_scope(psy_sema::ScopeId::root()));
     });
 }
+
+fn compile_inline_contract(
+    label: &str,
+    source: &str,
+    methods: &[&str],
+) -> Vec<psy_vm::dpn::vm::def::DPNFunctionCircuitDefinition> {
+    let path = std::env::temp_dir().join(format!(
+        "psy_repro_{label}_{}.psy",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&path, source).unwrap();
+    let mut interpreter = Interpreter::<SymFeltRef, _>::new(QExecContext::new());
+    let (mut typechecker, mut ctx) = interpreter.typecheck_single(path.clone()).unwrap();
+    let compiled = interpreter
+        .interpret(
+            &mut typechecker,
+            &mut ctx,
+            None::<String>,
+            methods.iter().map(|m| (*m).to_string()).collect(),
+            |context, (method_name, method_id, outputs)| {
+                PsyCompileResult::compile_exec(method_name, method_id, &context.store, context, &outputs)
+            },
+        )
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    compiled
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn regression_533_non_transmute_storage_read_and_external_return_enforce_bool_canonicality() {
+    use psy_vm::dpn::{
+        eval::executor::{ExecutionContext, InMemoryStateBackend, VmExecutor},
+        ops::op_types::DPNOpType,
+    };
+
+    // 1) Non-transmute user code reading scalar `bool` and composite `[bool; 2]` from storage,
+    //    plus an external `context::invoke_sync::<bool, ...>` return value.
+    let storage_contract_src = r#"
+use std::prelude::*;
+
+#[contract]
+#[derive(Storage)]
+pub struct BoolVault {
+    pub flag: bool,
+    pub flags: [bool; 2],
+}
+
+pub fn read_scalar_flag() -> (Felt, bool, bool) {
+    let c = BoolVaultRef::new(ContractMetadata::current());
+    let b: bool = c.flag.get();
+    let mut if_res: Felt = 20;
+    if b {
+        if_res = 10;
+    };
+    (if_res, b == true, b == false)
+}
+
+pub fn read_array_flags() -> (Felt, bool, bool) {
+    let c = BoolVaultRef::new(ContractMetadata::current());
+    let arr: [bool; 2] = c.flags.get();
+    let b: bool = arr[1];
+    let mut if_res: Felt = 20;
+    if b {
+        if_res = 10;
+    };
+    (if_res, b == true, b == false)
+}
+
+pub fn read_external_bool(target_cid: Felt) -> (Felt, bool, bool) {
+    let args: [Felt; 1] = [0];
+    let b: bool = invoke_sync::<bool, [Felt; 1]>(target_cid, 0, args);
+    let mut if_res: Felt = 20;
+    if b {
+        if_res = 10;
+    };
+    (if_res, b == true, b == false)
+}
+"#;
+
+    let fns = compile_inline_contract(
+        "533_non_transmute",
+        storage_contract_src,
+        &["read_scalar_flag", "read_array_flags", "read_external_bool"],
+    );
+    let read_scalar = &fns[0];
+    let read_array = &fns[1];
+    let read_external = &fns[2];
+
+    // All three non-transmute entry points must emit CastBool so Plonky2 asserts `b ∈ {0, 1}`.
+    assert!(
+        read_scalar.definitions.iter().any(|d| d.op_type == DPNOpType::CastBool),
+        "scalar bool storage read must emit CastBool"
+    );
+    assert!(
+        read_array.definitions.iter().any(|d| d.op_type == DPNOpType::CastBool),
+        "composite [bool; 2] storage read must emit CastBool"
+    );
+    assert!(
+        read_external.definitions.iter().any(|d| d.op_type == DPNOpType::CastBool),
+        "InvokeSync returning bool must emit CastBool"
+    );
+
+    const CID: u64 = 2;
+    const UID: u64 = 5;
+    let make_ctx = || ExecutionContext {
+        user_id: UID,
+        contract_id: CID,
+        caller_contract_id: 0,
+        checkpoint_id: 1,
+        nonce: 0,
+        start_session_user_balance: 0,
+        user_public_key_hash: [0; 4],
+        session_proof_tree_root: [0; 4],
+        transaction_log: Vec::new(),
+        transaction_stack_hash: [0; 4],
+    };
+
+    let make_backend = |slot0: u64, slot1: u64, slot2: u64| {
+        let mut backend = InMemoryStateBackend::new();
+        let mut leaf = vec![0u64; 17];
+        leaf[9] = 16;
+        backend.set_contract_leaf(CID, leaf);
+        backend.set_slot(UID, CID, 0, slot0);
+        backend.set_slot(UID, CID, 1, slot1);
+        backend.set_slot(UID, CID, 2, slot2);
+        backend
+    };
+
+    // Canonical storage values 0 / 1 succeed cleanly.
+    let res0 = VmExecutor::new(make_backend(0, 0, 0)).execute(read_scalar, &make_ctx(), &[]).unwrap();
+    assert!(res0.success && res0.outputs == vec![20, 0, 1]);
+    let res1 = VmExecutor::new(make_backend(1, 0, 1)).execute(read_array, &make_ctx(), &[]).unwrap();
+    assert!(res1.success && res1.outputs == vec![10, 1, 0]);
+
+    // Non-canonical storage value 2 MUST fail in BOTH scalar bool read and composite [bool; 2] read.
+    let bad_scalar = VmExecutor::new(make_backend(2, 0, 0)).execute(read_scalar, &make_ctx(), &[]);
+    assert!(
+        bad_scalar.is_err(),
+        "non-canonical scalar bool=2 from storage must be rejected, got {bad_scalar:?}"
+    );
+    let bad_array = VmExecutor::new(make_backend(0, 0, 2)).execute(read_array, &make_ctx(), &[]);
+    assert!(
+        bad_array.is_err(),
+        "non-canonical composite [bool; 2] element=2 from storage must be rejected, got {bad_array:?}"
+    );
+}

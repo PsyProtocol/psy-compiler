@@ -18,7 +18,7 @@
 ///   cargo run --release --example gen_deploy_abi_json -- \
 ///     ../../psy-genesis/genesis_abi \
 ///     ../psy-precompiles/token/target/token.abi.json:token \
-///     ../../target/genesis_abi/multisig_policy.abi.json:multisig_policy
+///     ../../target/genesis_abi/protocol_config.abi.json:protocol_config
 use std::{env, fs, path::Path};
 
 // Same default genesis deployer user id as gen_deploy_json: 0 is reserved, so

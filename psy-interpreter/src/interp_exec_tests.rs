@@ -2183,7 +2183,7 @@ fn u256_execution_covers_all_limbs_and_checked_casts() {
     match run_with(source, "u256_execution", None, &["main"], true) {
         Outcome::Executed(defs) => {
             assert_eq!(defs.len(), 1);
-            let mut executor = psy_vm::dpn::vm::exec::SimpleDPNExecutor::<plonky2::field::goldilocks_field::GoldilocksField>::new();
+            let mut executor = psy_vm::dpn::vm::exec::SimpleDPNExecutor::<psy_data::config::store_config::PsyFelt>::new();
             for definition in &defs[0].definitions { executor.process_var_def(definition); }
             assert!(!defs[0].assertions.is_empty(), "execution test must retain its assertions");
             for assertion in &defs[0].assertions {
@@ -2570,4 +2570,428 @@ fn unsuffixed_u64_max_promotes_to_wide_uint_without_goldilocks_wraparound() {
             other => panic!("`{label}` must not silently wrap around Goldilocks prime, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn storage_ref_u64_array_and_struct_keep_offsets() {
+    expect_exec(
+        "storage_ref_u64_assign",
+        r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct Wide {
+            pub alice: u64,
+            pub bob: u64,
+        }
+
+        fn main() -> Felt {
+            let c = WideRef::new(ContractMetadata::current());
+            c.alice = c.bob;
+            assert_eq(c.alice.offset, 0, "u64 alice offset");
+            assert_eq(c.bob.offset, 2, "u64 bob offset");
+            c.alice.offset
+        }
+        "#,
+    );
+
+    expect_exec(
+        "array_ref_assign",
+        r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct Arrays {
+            pub a: [Felt; 2],
+            pub b: [Felt; 2],
+        }
+
+        fn main() -> Felt {
+            let c = ArraysRef::new(ContractMetadata::current());
+            c.a = c.b;
+            assert_eq(c.a.offset, 0, "array a offset");
+            assert_eq(c.b.offset, 2, "array b offset");
+            c.a.offset
+        }
+        "#,
+    );
+
+    expect_exec(
+        "ref_struct_assign",
+        r#"
+        #[derive(Storage)]
+        pub struct Profile {
+            pub age: Felt,
+            pub level: Felt,
+        }
+
+        #[contract]
+        #[derive(Storage)]
+        pub struct Players {
+            #[ref]
+            pub p1: Profile,
+            #[ref]
+            pub p2: Profile,
+        }
+
+        fn main() -> Felt {
+            let c = PlayersRef::new(ContractMetadata::current());
+            c.p1 = c.p2;
+            assert_eq(c.p1.age.offset, 0, "p1 age offset");
+            assert_eq(c.p2.age.offset, 2, "p2 age offset");
+            c.p1.age.offset
+        }
+        "#,
+    );
+}
+
+#[test]
+fn storage_ref_assignment_copies_value_and_keeps_offset() {
+    expect_exec(
+        "storage_ref_felt_assign",
+        r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct Pair {
+            pub alice: Felt,
+            pub bob: Felt,
+        }
+
+        fn copy<T: Storage>(a: StorageRef<T>, b: StorageRef<T>) {
+            a = b;
+        }
+
+        fn main() -> Felt {
+            let c = PairRef::new(ContractMetadata::current());
+            c.alice = c.bob;
+            assert_eq(c.alice.offset, 0, "alice offset stays");
+            assert_eq(c.bob.offset, 1, "bob offset stays");
+            let mut r = c.alice;
+            r = c.bob;
+            assert_eq(r.offset, 0, "local ref offset stays");
+            c.alice += c.bob;
+            assert_eq(c.alice.offset, 0, "compound assign keeps offset");
+            copy(c.alice, c.bob);
+            c.alice.offset
+        }
+        "#,
+    );
+}
+
+#[test]
+fn storage_ref_assignment_rejects_maps_and_mismatches() {
+    expect_failure(
+        "map_ref_assign",
+        r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct Maps {
+            pub m1: Map<Felt, Felt, 4u32>,
+        }
+
+        fn main() -> Felt {
+            let c = MapsRef::new(ContractMetadata::current());
+            c.m1 = c.m1;
+            return 0;
+        }
+        "#,
+        "unresolved member",
+    );
+    expect_failure(
+        "map_ref_local_assign",
+        r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct Maps {
+            pub m1: Map<Felt, Felt, 4u32>,
+        }
+
+        fn main() -> Felt {
+            let c = MapsRef::new(ContractMetadata::current());
+            let mut m = c.m1;
+            m = c.m1;
+            return 0;
+        }
+        "#,
+        "unresolved member",
+    );
+    expect_failure(
+        "namespaced_map_ref_assign",
+        r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct Ns {
+            pub nm1: NamespacedMap<Felt, Felt, 4u32>,
+        }
+
+        fn main() -> Felt {
+            let c = NsRef::new(ContractMetadata::current());
+            c.nm1 = c.nm1;
+            return 0;
+        }
+        "#,
+        "unresolved member",
+    );
+    expect_failure(
+        "contract_ref_with_map_assign",
+        r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct Vault {
+            pub note: Felt,
+            pub cells: Map<Felt, Felt, 4u32>,
+        }
+
+        fn main() -> Felt {
+            let c1 = VaultRef::new(ContractMetadata::current());
+            let c2 = VaultRef::new(ContractMetadata::current());
+            c1 = c2;
+            return 0;
+        }
+        "#,
+        "unresolved member",
+    );
+    expect_failure(
+        "storage_ref_array_assign",
+        r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct Pair {
+            pub alice: Felt,
+            pub bob: Felt,
+        }
+
+        fn main() -> Felt {
+            let c = PairRef::new(ContractMetadata::current());
+            let refs: [StorageRef<Felt>; 2] = [c.alice, c.bob];
+            let mut copy: [StorageRef<Felt>; 2] = [c.bob, c.alice];
+            copy = refs;
+            return 0;
+        }
+        "#,
+        "unresolved member",
+    );
+    expect_failure(
+        "storage_ref_type_mismatch",
+        r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct Mixed {
+            pub felt_slot: Felt,
+            pub word: u32,
+        }
+
+        fn main() -> Felt {
+            let c = MixedRef::new(ContractMetadata::current());
+            c.felt_slot = c.word;
+            return 0;
+        }
+        "#,
+        "unresolved member",
+    );
+    expect_failure(
+        "ref_struct_compound_assign",
+        r#"
+        #[derive(Storage)]
+        pub struct Profile {
+            pub age: Felt,
+            pub level: Felt,
+        }
+
+        #[contract]
+        #[derive(Storage)]
+        pub struct Players {
+            #[ref]
+            pub p1: Profile,
+            #[ref]
+            pub p2: Profile,
+        }
+
+        fn main() -> Felt {
+            let c = PlayersRef::new(ContractMetadata::current());
+            c.p1 += c.p2;
+            return 0;
+        }
+        "#,
+        "unresolved member",
+    );
+    expect_failure(
+        "map_ref_compound_assign",
+        r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct Maps {
+            pub m1: Map<Felt, Felt, 4u32>,
+        }
+
+        fn main() -> Felt {
+            let c = MapsRef::new(ContractMetadata::current());
+            c.m1 += c.m1;
+            return 0;
+        }
+        "#,
+        "unresolved member",
+    );
+    expect_failure(
+        "namespaced_map_ref_compound_assign",
+        r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct Ns {
+            pub nm1: NamespacedMap<Felt, Felt, 4u32>,
+        }
+
+        fn main() -> Felt {
+            let c = NsRef::new(ContractMetadata::current());
+            c.nm1 += c.nm1;
+            return 0;
+        }
+        "#,
+        "unresolved member",
+    );
+    expect_failure(
+        "wrapper_storage_ref_assign",
+        r#"
+        struct Wrapper {
+            pub slot: StorageRef<Felt>,
+        }
+
+        #[contract]
+        #[derive(Storage)]
+        pub struct Pair {
+            pub alice: Felt,
+        }
+
+        fn main() -> Felt {
+            let c = PairRef::new(ContractMetadata::current());
+            let mut a = Wrapper { slot: c.alice };
+            let b = Wrapper { slot: c.alice };
+            a = b;
+            return 0;
+        }
+        "#,
+        "unresolved member",
+    );
+    expect_exec(
+        "plain_struct_assign",
+        r#"
+        struct Plain {
+            pub slot: Felt,
+        }
+
+        fn main() -> Felt {
+            let mut a = Plain { slot: 1 };
+            let b = Plain { slot: 2 };
+            a = b;
+            a.slot
+        }
+        "#,
+    );
+    expect_failure(
+        "boxed_storage_ref_assign",
+        r#"
+        struct Boxed<T> {
+            pub v: T,
+        }
+
+        #[contract]
+        #[derive(Storage)]
+        pub struct Pair {
+            pub alice: Felt,
+        }
+
+        fn main() -> Felt {
+            let c = PairRef::new(ContractMetadata::current());
+            let mut a = Boxed { v: c.alice };
+            let b = Boxed { v: c.alice };
+            a = b;
+            return 0;
+        }
+        "#,
+        "unresolved member",
+    );
+    expect_exec(
+        "boxed_felt_assign",
+        r#"
+        struct Boxed<T> {
+            pub v: T,
+        }
+
+        fn main() -> Felt {
+            let mut a = Boxed { v: 1 };
+            let b = Boxed { v: 2 };
+            a = b;
+            a.v
+        }
+        "#,
+    );
+    expect_failure(
+        "replace_map_ref",
+        r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct Maps {
+            pub m1: Map<Felt, Felt, 4u32>,
+        }
+
+        fn replace<T>(a: T, b: T) -> T {
+            let mut r = a;
+            r = b;
+            r
+        }
+
+        fn main() -> Felt {
+            let c = MapsRef::new(ContractMetadata::current());
+            let _m = replace(c.m1, c.m1);
+            return 0;
+        }
+        "#,
+        "unresolved member",
+    );
+    expect_failure(
+        "replace_wrapper",
+        r#"
+        struct Wrapper {
+            pub slot: StorageRef<Felt>,
+        }
+
+        #[contract]
+        #[derive(Storage)]
+        pub struct Pair {
+            pub alice: Felt,
+        }
+
+        fn replace<T>(a: T, b: T) -> T {
+            let mut r = a;
+            r = b;
+            r
+        }
+
+        fn main() -> Felt {
+            let c = PairRef::new(ContractMetadata::current());
+            let a = Wrapper { slot: c.alice };
+            let _w = replace(a, a);
+            return 0;
+        }
+        "#,
+        "unresolved member",
+    );
+    expect_failure(
+        "storage_ref_tuple_assign",
+        r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct Pair {
+            pub alice: Felt,
+            pub bob: Felt,
+        }
+
+        fn main() -> Felt {
+            let c = PairRef::new(ContractMetadata::current());
+            let mut pair: (StorageRef<Felt>, Felt) = (c.alice, 1);
+            let other: (StorageRef<Felt>, Felt) = (c.bob, 2);
+            pair = other;
+            return 0;
+        }
+        "#,
+        "unresolved member",
+    );
 }

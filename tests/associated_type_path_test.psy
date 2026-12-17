@@ -13,6 +13,7 @@ impl HasValueType for FeltNumber {
 
 pub trait TypedValue<T> {
     pub type Typed;
+
 }
 
 impl TypedValue<u32> for FeltNumber {

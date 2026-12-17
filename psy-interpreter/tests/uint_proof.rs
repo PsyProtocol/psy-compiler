@@ -380,3 +380,165 @@ fn unsuffixed_u64_max_and_goldilocks_prime_prove_exact_wide_uint_limbs() {
     let bad_felt = compile_result("fn main() -> Felt { 18446744069414584321 }");
     assert!(bad_felt.is_err(), "Felt literal >= Goldilocks prime must fail compilation");
 }
+
+fn eval_vm_and_circuit(
+    function: &DPNFunctionCircuitDefinition,
+    inputs: &[u64],
+) -> (Result<Vec<u64>, String>, Result<Vec<u64>, String>) {
+    let vm_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut native = SimpleDPNExecutor::<F>::new();
+        native.inputs = inputs.iter().map(|v| F::from_canonical_u64(*v)).collect();
+        function
+            .definitions
+            .iter()
+            .try_for_each(|def| native.process_var_def(def))
+            .and_then(|()| {
+                for assertion in &function.assertions {
+                    let left = native.resolve_target(assertion.left);
+                    let right = native.resolve_target(assertion.right);
+                    if left != right {
+                        return Err(format!("assertion failed: left={left} != right={right}"));
+                    }
+                }
+                Ok(native
+                    .resolve_targets(&function.circuit_outputs)
+                    .iter()
+                    .map(|v| v.to_canonical_u64())
+                    .collect())
+            })
+    }))
+    .unwrap_or_else(|panic_payload| {
+        let msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = panic_payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic>".to_string()
+        };
+        Err(format!("PANIC in SimpleDPNExecutor: {msg}"))
+    });
+
+    let mut builder = CircuitBuilder::<F, 2>::new(CircuitConfig::standard_recursion_config());
+    let targets = builder.add_virtual_targets(inputs.len());
+    let zero = builder.zero();
+    let hash = HashOutTarget { elements: [zero; 4] };
+    let mut circuit =
+        SimpleDPNBuilder::new_with_contract_ctx(targets.clone(), zero, zero, zero, zero, zero, zero, hash, hash);
+    for definition in &function.definitions {
+        circuit.process_var_def(&mut builder, definition);
+    }
+    for assertion in &function.assertions {
+        builder.connect(circuit.resolve_target(assertion.left), circuit.resolve_target(assertion.right));
+    }
+    for output in &function.circuit_outputs {
+        builder.register_public_input(circuit.resolve_target(*output));
+    }
+    let data = builder.build::<PoseidonGoldilocksConfig>();
+    let mut witness = PartialWitness::new();
+    for (target, input) in targets.iter().zip(inputs) {
+        witness.set_target(*target, F::from_canonical_u64(*input)).unwrap();
+    }
+    let circuit_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        data.prove(witness).map_err(|err| format!("{err:#}")).and_then(|proof| {
+            let outputs = proof.public_inputs.iter().map(|v| v.to_canonical_u64()).collect::<Vec<_>>();
+            data.verify(proof).map_err(|err| format!("verify failed: {err:#}"))?;
+            Ok(outputs)
+        })
+    }))
+    .unwrap_or_else(|panic_payload| {
+        let msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = panic_payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic>".to_string()
+        };
+        Err(format!("PANIC in prove(): {msg}"))
+    });
+
+    (vm_result, circuit_result)
+}
+
+#[test]
+fn repro_533_non_canonical_bool_from_mem_transmute_splits_control_flow() {
+    // Without `else`, `if b { ... }` lowers to `Select(b, ...)` (truthy check `b != 0`),
+    // while `match` initializes to the first arm and only tests `op_eq(b, pattern)`,
+    // and `b == true` / `b == false` test `op_eq(b, 1)` / `op_eq(b, 0)`.
+    // None of them enforces `b ∈ {0, 1}`, so `transmute::<bool, Felt>(2)` proves & verifies!
+    let function = compile(
+        "use std::prelude::*;
+        fn main(raw: Felt) -> (Felt, Felt, Felt, bool, bool) {
+            let b: bool = transmute::<bool, Felt>(raw);
+            let mut if_res: Felt = 20;
+            if b {
+                if_res = 10;
+            };
+            let match_tf: Felt = match b {
+                true => 10,
+                false => 20,
+            };
+            let match_ft: Felt = match b {
+                false => 20,
+                true => 10,
+            };
+            let eq_true: bool = b == true;
+            let eq_false: bool = b == false;
+            (if_res, match_tf, match_ft, eq_true, eq_false)
+        }",
+    );
+
+    // Canonical inputs agree across if, both match arm orders, and == true / == false.
+    prove(&function, &[1], Some(&[10, 10, 10, 1, 0]));
+    prove(&function, &[0], Some(&[20, 20, 20, 0, 1]));
+
+    // Non-canonical raw=2 transmuted into `bool` should be rejected; instead both VM and Plonky2
+    // circuit accept it and produce mutually contradictory results across if / match / ==.
+    let (vm_raw_2, circuit_raw_2) = eval_vm_and_circuit(&function, &[2]);
+
+    assert!(
+        vm_raw_2.is_err() && circuit_raw_2.is_err(),
+        "#533 repro: transmute::<bool, Felt>(2) was accepted by BOTH VM and Plonky2 circuit with split semantics:\n  outputs (if_b, match_true_first, match_false_first, b==true, b==false):\n    vm={vm_raw_2:?}\n    circuit={circuit_raw_2:?}"
+    );
+}
+
+#[test]
+fn regression_533_bool_canonicality_constant_conditional_and_composite() {
+    // 1) Constant non-canonical bool transmute returns a structured compile error (no panic).
+    let const_err = compile_result("use std::prelude::*; fn main() -> bool { transmute::<bool, Felt>(2) }");
+    assert!(const_err.is_err(), "constant transmute::<bool, Felt>(2) must fail compilation");
+
+    // 2) Conditional branch: untaken branch with raw=2 still proves; active branch with raw=2 fails.
+    let guarded = compile(
+        "use std::prelude::*;
+        fn main(enabled: bool, raw: Felt) -> bool {
+            if enabled {
+                transmute::<bool, Felt>(raw)
+            } else {
+                false
+            }
+        }",
+    );
+    prove(&guarded, &[0, 2], Some(&[0]));
+    prove(&guarded, &[1, 1], Some(&[1]));
+    let (vm_bad, circuit_bad) = eval_vm_and_circuit(&guarded, &[1, 2]);
+    assert!(vm_bad.is_err() && circuit_bad.is_err(), "active branch raw=2 must fail: vm={vm_bad:?}, circuit={circuit_bad:?}");
+
+    // 3) Composite struct/array/tuple containing bool must constrain every bool element to {0, 1}.
+    let composite = compile(
+        "use std::prelude::*;
+        struct Flagged {
+            pub tag: Felt,
+            pub flags: [bool; 2],
+        }
+        fn main(tag: Felt, f0: Felt, f1: Felt) -> (Felt, bool, bool) {
+            let s: Flagged = transmute::<Flagged, [Felt; 3]>([tag, f0, f1]);
+            (s.tag, s.flags[0], s.flags[1])
+        }",
+    );
+    prove(&composite, &[7, 0, 1], Some(&[7, 0, 1]));
+    let (vm_comp_bad, circuit_comp_bad) = eval_vm_and_circuit(&composite, &[7, 0, 2]);
+    assert!(
+        vm_comp_bad.is_err() && circuit_comp_bad.is_err(),
+        "composite bool=2 must fail: vm={vm_comp_bad:?}, circuit={circuit_comp_bad:?}"
+    );
+}

@@ -1954,11 +1954,15 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         let key = self.interpret_expr(program, key.clone(), ctx)?.to_array();
                         let base_offset = self.interpret_expr(program, base_offset.clone(), ctx)?.to_felt();
                         let capacity = self.interpret_expr(program, capacity.clone(), ctx)?.to_felt();
-                        CheckedValueRef::from_vec(
-                            type_id.clone(),
+                        let is_current = self.context.get_op_type(contract_id) == DPNOpType::GetContractId
+                            && self.context.get_op_type(user_id) == DPNOpType::GetUserId;
+                        let value = if is_current {
+                            self.context.imt_get_value(key, base_offset, capacity)
+                        } else {
                             self.context
-                                .imt_get_other_user_value(contract_state_tree_height, user_id, contract_id, key, base_offset, capacity),
-                        )
+                                .imt_get_other_user_value(contract_state_tree_height, user_id, contract_id, key, base_offset, capacity)
+                        };
+                        CheckedValueRef::from_vec(type_id.clone(), value)
                     }
                     CheckedIntrinsicExprNode::GetOtherContractStateHashAt {
                         contract_state_tree_height,
@@ -2041,14 +2045,15 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         let key = self.interpret_expr(program, key.clone(), ctx)?.to_array();
                         let base_offset = self.interpret_expr(program, base_offset.clone(), ctx)?.to_felt();
                         let capacity = self.interpret_expr(program, capacity.clone(), ctx)?.to_felt();
-                        CheckedValueRef::from_bool(self.context.imt_contains_other_user(
-                            contract_state_tree_height,
-                            user_id,
-                            contract_id,
-                            key,
-                            base_offset,
-                            capacity,
-                        ))
+                        let is_current = self.context.get_op_type(contract_id) == DPNOpType::GetContractId
+                            && self.context.get_op_type(user_id) == DPNOpType::GetUserId;
+                        let present = if is_current {
+                            self.context.imt_contains(key, base_offset, capacity)
+                        } else {
+                            self.context
+                                .imt_contains_other_user(contract_state_tree_height, user_id, contract_id, key, base_offset, capacity)
+                        };
+                        CheckedValueRef::from_bool(present)
                     }
                     CheckedIntrinsicExprNode::StorageRead {
                         contract_state_tree_height,
@@ -2112,7 +2117,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         }
                         self.charge_materialized(Self::zero_sized_array_footprint(*target_type, ctx), Some(*location))?;
                         let value = CheckedValueRef::decode_felts(&felts, ctx, *target_type);
-                        self.validate_u256_limbs(&value);
+                        self.validate_decoded_value(&value, *location)?;
                         return Ok(value);
                     }
                     CheckedIntrinsicExprNode::MemSizeOf { query_type: ty, .. } => {
@@ -2193,7 +2198,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                                 .cinvoke_external_contract_function_sync(contract_id, method_id, inputs, output_size.try_into().unwrap());
                         self.charge_materialized(Self::zero_sized_array_footprint(*type_id, ctx), None)?;
                         let value = CheckedValueRef::decode_felts(&outputs, ctx, type_id.clone());
-                        self.validate_u256_limbs(&value);
+                        self.validate_decoded_value(&value, *location)?;
                         return Ok(value);
                     }
                     CheckedIntrinsicExprNode::InvokeDeferred {
@@ -2986,22 +2991,45 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         }
     }
 
-    fn validate_u256_limbs(&mut self, value: &CheckedValueRef<F>) {
+    fn validate_decoded_value(&mut self, value: &CheckedValueRef<F>, location: Location) -> Result<()> {
         match &mut *value.borrow_mut() {
+            CheckedValue::Bool(b) => {
+                let condition = self.context.get_current_condition();
+                let false_val = self.context.op_false();
+                let guarded = self.context.op_select(condition, b.clone(), false_val);
+                if self.is_constant(guarded) {
+                    let const_value = self.context.get_constant_value(guarded);
+                    if const_value > 1 {
+                        return Err(Error::SemaError(psy_sema::Error::InvalidCast {
+                            location,
+                            expected: "canonical bool (0 or 1)".to_string(),
+                            found: format!("value {} > 1", const_value),
+                        }));
+                    }
+                }
+                *b = self.context.op_cast_bool(guarded);
+            }
             CheckedValue::Uint(limbs, width) => {
                 dispatch_uint_width!(self, *width, uint_revalidate(&mut *limbs));
             }
             CheckedValue::Array(_, values) => {
-                for element in values { self.validate_u256_limbs(element); }
+                for element in values {
+                    self.validate_decoded_value(element, location)?;
+                }
             }
             CheckedValue::Struct(_, fields) => {
-                for element in fields.values() { self.validate_u256_limbs(element); }
+                for element in fields.values() {
+                    self.validate_decoded_value(element, location)?;
+                }
             }
             CheckedValue::Tuple { elements, .. } => {
-                for (_, element) in elements { self.validate_u256_limbs(element); }
+                for (_, element) in elements {
+                    self.validate_decoded_value(element, location)?;
+                }
             }
             _ => {}
         }
+        Ok(())
     }
 
     pub fn is_constant(&self, value: F) -> bool {

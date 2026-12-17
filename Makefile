@@ -77,7 +77,7 @@ WITHDRAWAL_TREE_CONTRACT_PATH := $(PWD)/psy-precompiles/withdrawal_tree
 DEPOSIT_TREE_CONTRACT_PATH := $(PWD)/psy-precompiles/deposit_tree
 FAUCET_CONTRACT_PATH := $(PWD)/psy-precompiles/faucet
 COUNTER_CONTRACT_PATH := $(PWD)/psy-precompiles/counter
-MULTISIG_POLICY_CONTRACT_PATH := $(PWD)/psy-precompiles/multisig_policy
+PROTOCOL_CONFIG_CONTRACT_PATH := $(PWD)/psy-precompiles/protocol_config
 
 ci:
 	# @$(DARGO_CLI_TEST) tests/in_mod_attr_test.psy
@@ -269,11 +269,11 @@ compile-counter-contract:
 compile-counter-abi:
 	@cd $(COUNTER_CONTRACT_PATH) && $(DARGO) generate-abi -c PsyCounterContractRef --abi-name counter --method-names set_value increment
 
-compile-multisig-policy-contract: build
-	@cd $(MULTISIG_POLICY_CONTRACT_PATH) && $(DARGO) compile --contract-name=MultisigPolicyContractRef --method-names get_policy set_policy get_params set_params get_chain_mapping set_chain_mapping
+compile-protocol-config-contract: build
+	@cd $(PROTOCOL_CONFIG_CONTRACT_PATH) && $(DARGO) compile --contract-name=ProtocolConfigRef --method-names account_multisig rotate_account_multisig config_meta set_delay multisig tighten_multisig schedule_multisig asset_rule tighten_asset schedule_asset route_address disable_route schedule_route
 
-compile-multisig-policy-abi:
-	@cd $(MULTISIG_POLICY_CONTRACT_PATH) && $(DARGO) generate-abi -c MultisigPolicyContractRef --abi-name multisig_policy --output-dir $(ABI_OUTPUT_DIR) --method-names get_policy set_policy get_params set_params get_chain_mapping set_chain_mapping
+compile-protocol-config-abi:
+	@cd $(PROTOCOL_CONFIG_CONTRACT_PATH) && $(DARGO) generate-abi -c ProtocolConfigRef --abi-name protocol_config --output-dir $(ABI_OUTPUT_DIR) --method-names account_multisig rotate_account_multisig config_meta set_delay multisig tighten_multisig schedule_multisig asset_rule tighten_asset schedule_asset route_address disable_route schedule_route
 
 PSY_GENESIS ?= $(PWD)/../psy-node/psy-genesis
 GENESIS_CONTRACTS_FILE := $(PSY_GENESIS)/genesis_contracts.json
@@ -286,7 +286,7 @@ ABI_OUTPUT_DIR := $(PWD)/target/genesis_abi
 gen-deploy-json: build \
 	compile-usdt-token-contract \
 	compile-deposit-tree-contract compile-withdrawal-tree-contract \
-	compile-faucet-contract compile-multisig-policy-contract
+	compile-faucet-contract compile-protocol-config-contract
 	@cd $(TOKEN_CONTRACT_PATH) && $(DARGO) compile --contract-name=PsyTokenContractRef --method-names withdraw claim_deposit transfer claim batch_transfer_2 batch_transfer_5 burn private_transfer private_claim claim_da_fee
 	@mv $(TOKEN_CONTRACT_PATH)/target/token.json $(TOKEN_CONTRACT_PATH)/target/token.update.json
 	@cd $(TOKEN_CONTRACT_PATH) && $(DARGO) compile --contract-name=PsyTokenContractRef --method-names withdraw claim_deposit mint transfer claim batch_transfer_2 batch_transfer_5 burn private_transfer private_claim claim_da_fee
@@ -299,7 +299,7 @@ gen-deploy-json: build \
 	@cargo run --release --package dargo --example gen_deploy_json -- \
 		$(GENESIS_CONTRACTS_FILE) \
 		$(TOKEN_CONTRACT_PATH)/target/token.json \
-		$(MULTISIG_POLICY_CONTRACT_PATH)/target/multisig_policy.json \
+		$(PROTOCOL_CONFIG_CONTRACT_PATH)/target/protocol_config.json \
 		$(DEPOSIT_TREE_CONTRACT_PATH)/target/deposit_tree.json \
 		$(WITHDRAWAL_TREE_CONTRACT_PATH)/target/withdrawal_tree.json \
 		$(USDT_TOKEN_CONTRACT_PATH)/target/usdt_token.json \
@@ -311,12 +311,13 @@ gen-deploy-json: build \
 	@cd $(DEPOSIT_TREE_CONTRACT_PATH) && $(DARGO) generate-abi -c PsyDepositTreeContractRef --abi-name deposit_tree --output-dir $(ABI_OUTPUT_DIR) --method-names get_root get_chain_root is_known_root_hash is_known_root set_chain_root append_leaf append_deposit batch_append_deposits_2 batch_append_deposits_5
 	@cd $(WITHDRAWAL_TREE_CONTRACT_PATH) && $(DARGO) generate-abi -c PsyWithdrawalTreeContractRef --abi-name withdrawal_tree --output-dir $(ABI_OUTPUT_DIR) --method-names get_root get_chain_root append_withdrawal batch_append_withdrawals_2 batch_append_withdrawals_5
 	@cd $(FAUCET_CONTRACT_PATH) && $(DARGO) generate-abi -c PsyFaucetContractRef --abi-name faucet --output-dir $(ABI_OUTPUT_DIR) --method-names faucet
-	@cd $(MULTISIG_POLICY_CONTRACT_PATH) && $(DARGO) generate-abi -c MultisigPolicyContractRef --abi-name multisig_policy --output-dir $(ABI_OUTPUT_DIR) --method-names get_policy set_policy get_params set_params get_chain_mapping set_chain_mapping
+	@cd $(PROTOCOL_CONFIG_CONTRACT_PATH) && $(DARGO) generate-abi -c ProtocolConfigRef --abi-name protocol_config --output-dir $(ABI_OUTPUT_DIR) --method-names account_multisig rotate_account_multisig config_meta set_delay multisig tighten_multisig schedule_multisig asset_rule tighten_asset schedule_asset route_address disable_route schedule_route
 	@# `compile` does not emit .abi.json — always source it from the freshly generated $(ABI_OUTPUT_DIR)
+	@rm -f $(GENESIS_ABI_DIR)/MultisigPolicyContract.json
 	@cargo run --release --package dargo --example gen_deploy_abi_json -- \
 		$(GENESIS_ABI_DIR) \
 		$(ABI_OUTPUT_DIR)/token.abi.json:token \
-		$(ABI_OUTPUT_DIR)/multisig_policy.abi.json:multisig_policy \
+		$(ABI_OUTPUT_DIR)/protocol_config.abi.json:protocol_config \
 		$(ABI_OUTPUT_DIR)/deposit_tree.abi.json:deposit_tree \
 		$(ABI_OUTPUT_DIR)/withdrawal_tree.abi.json:withdrawal_tree \
 		$(ABI_OUTPUT_DIR)/usdt_token.abi.json:usdt \

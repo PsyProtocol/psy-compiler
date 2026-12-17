@@ -1,6 +1,6 @@
 use std::prelude::*;
 use deposit_tree::PsyDepositTreeContractRef;
-use multisig_policy::MultisigPolicyContractRef;
+use protocol_config::ProtocolConfigRef;
 
 #[derive(Storage)]
 struct OtherUserInfo {
@@ -132,9 +132,9 @@ impl USDTTokenContractRef {
         transmute::<u256>([0u32, 0u32, 0u32, 0u32, 0u32, 0u32, words[1], words[0]])
     }
     fn psy_token_contract_id() -> Felt { 0 }
-    fn multisig_policy_contract_id() -> Felt { 1 }
+    fn protocol_config_contract_id() -> Felt { 1 }
     // Dense registration 17 under UserIdBitsStrategy5 (heights 12/20/1).
-    fn multisig_policy_user_id() -> Felt { 1114112 }
+    fn governance_user_id() -> Felt { 1114112 }
     fn zero_u32x8() -> [u32; 8] {
         [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
     }
@@ -211,35 +211,29 @@ impl USDTTokenContractRef {
             "recipient must be a 160-bit address",
         );
 
-        // The withdrawal policy lives in the fixed governance account's own
+        // The protocol config lives in the fixed governance account's own
         // instance of contract 1; callers cannot influence which state is read.
-        let policy = MultisigPolicyContractRef::new(ContractMetadata::new(
-            Self::multisig_policy_contract_id(),
-            Self::multisig_policy_user_id(),
+        let config = ProtocolConfigRef::new(ContractMetadata::new(
+            Self::protocol_config_contract_id(),
+            Self::governance_user_id(),
         ));
         let current_checkpoint = get_checkpoint_id();
-        let scheduled_checkpoint = policy.effective_checkpoint.get();
-        let pending_matured = scheduled_checkpoint != 0 && current_checkpoint >= scheduled_checkpoint;
-
-        let mut paused = policy.paused.get();
-        if pending_matured {
-            paused = policy.pending_paused.get();
-        };
+        let asset_id = get_contract_id();
+        let asset = config.get_asset_rule(asset_id, current_checkpoint);
+        let configured = asset[0];
+        let paused = asset[2];
+        let withdrawal_limit = asset[3];
+        let cooldown = asset[4];
+        assert(configured == 1, "asset is not configured");
         assert(paused == 0, "withdrawals are paused");
+        assert(amount_felt <= withdrawal_limit, "amount exceeds per-withdrawal limit");
 
-        let mut per_tx_limit = policy.usdt_per_tx_limit.get();
-        if pending_matured {
-            per_tx_limit = policy.pending_usdt_limit.get();
-        };
-        assert(amount_felt <= per_tx_limit, "amount exceeds per-withdrawal limit");
-
-        let mut cooldown = policy.cooldown_checkpoints.get();
-        if pending_matured {
-            cooldown = policy.pending_cooldown.get();
-        };
-
-        // The approved mapping both enables the chain and fixes the L1 token.
-        let approved_token_address = policy.usdt_l1_addresses[destination_chain_index].get();
+        // The approved route both enables the chain and fixes the L1 token.
+        let approved_token_address = config.get_route_address(
+            asset_id,
+            destination_chain_index,
+            current_checkpoint,
+        );
         assert(
             !Self::eq_u32x8(approved_token_address, Self::zero_u32x8()),
             "destination chain is not enabled for this token",

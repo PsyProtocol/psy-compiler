@@ -395,7 +395,14 @@ impl<K: ToHash, V: ToHash, C: u32> MapRef<K, V, C> {
     }
 
     pub fn get(self: Self, key: K) -> Hash {
-        return __imt_get(key.to_hash(), self.offset, C as Felt);
+        return __imt_get_other_user(
+            self.metadata.contract_state_tree_height,
+            self.metadata.user_id,
+            self.metadata.contract_id,
+            key.to_hash(),
+            self.offset,
+            C as Felt
+        );
     }
 
     pub fn insert(self: Self, key: K, value: V) -> Hash {
@@ -407,7 +414,14 @@ impl<K: ToHash, V: ToHash, C: u32> MapRef<K, V, C> {
     }
 
     pub fn contains(self: Self, key: K) -> bool {
-        return __imt_contains(key.to_hash(), self.offset, C as Felt);
+        return context::imt_contains_other_user(
+            self.metadata.contract_state_tree_height,
+            self.metadata.user_id,
+            self.metadata.contract_id,
+            key.to_hash(),
+            self.offset,
+            C as Felt
+        );
     }
 
     fn key_with_namespace(namespace: Felt, key: K) -> Hash {
@@ -416,7 +430,14 @@ impl<K: ToHash, V: ToHash, C: u32> MapRef<K, V, C> {
     }
 
     pub fn get_ns(self: Self, namespace: Felt, key: K) -> Hash {
-        return __imt_get(Self::key_with_namespace(namespace, key), self.offset, C as Felt);
+        return __imt_get_other_user(
+            self.metadata.contract_state_tree_height,
+            self.metadata.user_id,
+            self.metadata.contract_id,
+            Self::key_with_namespace(namespace, key),
+            self.offset,
+            C as Felt
+        );
     }
 
     pub fn insert_ns(self: Self, namespace: Felt, key: K, value: V) -> Hash {
@@ -428,7 +449,14 @@ impl<K: ToHash, V: ToHash, C: u32> MapRef<K, V, C> {
     }
 
     pub fn contains_ns(self: Self, namespace: Felt, key: K) -> bool {
-        return __imt_contains(Self::key_with_namespace(namespace, key), self.offset, C as Felt);
+        return context::imt_contains_other_user(
+            self.metadata.contract_state_tree_height,
+            self.metadata.user_id,
+            self.metadata.contract_id,
+            Self::key_with_namespace(namespace, key),
+            self.offset,
+            C as Felt
+        );
     }
 
     pub fn get_other(self: Self, key: K) -> Hash {
@@ -494,7 +522,14 @@ impl<K: ToHash, V: ToHash, C: u32> NamespacedMapRef<K, V, C> {
     }
 
     pub fn get(self: Self, namespace: Felt, key: K) -> Hash {
-        return __imt_get(Self::key_with_namespace(namespace, key), self.offset, C as Felt);
+        return __imt_get_other_user(
+            self.metadata.contract_state_tree_height,
+            self.metadata.user_id,
+            self.metadata.contract_id,
+            Self::key_with_namespace(namespace, key),
+            self.offset,
+            C as Felt
+        );
     }
 
     pub fn insert(self: Self, namespace: Felt, key: K, value: V) -> Hash {
@@ -506,7 +541,14 @@ impl<K: ToHash, V: ToHash, C: u32> NamespacedMapRef<K, V, C> {
     }
 
     pub fn contains(self: Self, namespace: Felt, key: K) -> bool {
-        return __imt_contains(Self::key_with_namespace(namespace, key), self.offset, C as Felt);
+        return context::imt_contains_other_user(
+            self.metadata.contract_state_tree_height,
+            self.metadata.user_id,
+            self.metadata.contract_id,
+            Self::key_with_namespace(namespace, key),
+            self.offset,
+            C as Felt
+        );
     }
 
     pub fn get_other(self: Self, namespace: Felt, key: K) -> Hash {
@@ -543,7 +585,14 @@ impl<K: ToHash, V: ToHash, C: u32> StorageRef<NamespacedMap<K, V, C>> {
     }
 
     pub fn get(self: Self, namespace: Felt, key: K) -> Hash {
-        return __imt_get(Self::key_with_namespace(namespace, key), self.offset, C as Felt);
+        return __imt_get_other_user(
+            self.metadata.contract_state_tree_height,
+            self.metadata.user_id,
+            self.metadata.contract_id,
+            Self::key_with_namespace(namespace, key),
+            self.offset,
+            C as Felt
+        );
     }
 
     pub fn insert(self: Self, namespace: Felt, key: K, value: V) -> Hash {
@@ -555,7 +604,14 @@ impl<K: ToHash, V: ToHash, C: u32> StorageRef<NamespacedMap<K, V, C>> {
     }
 
     pub fn contains(self: Self, namespace: Felt, key: K) -> bool {
-        return __imt_contains(Self::key_with_namespace(namespace, key), self.offset, C as Felt);
+        return context::imt_contains_other_user(
+            self.metadata.contract_state_tree_height,
+            self.metadata.user_id,
+            self.metadata.contract_id,
+            Self::key_with_namespace(namespace, key),
+            self.offset,
+            C as Felt
+        );
     }
 }
 
@@ -1312,7 +1368,7 @@ pub fn uint_map_key_hash(namespace: Felt, key_hash: Hash, width: Felt) -> Hash {
 impl<K: ToHash, C: u32> MapRef<K, u64, C> {
     pub fn get_value(self: Self, key: K) -> u64 {
         assert(C >= 1u32, "u64 map values require one IMT entry");
-        let words = __imt_get(uint_map_key_hash(0, key.to_hash(), 64), self.offset, C as Felt);
+        let words = __imt_get_other_user(self.metadata.contract_state_tree_height, self.metadata.user_id, self.metadata.contract_id, uint_map_key_hash(0, key.to_hash(), 64), self.offset, C as Felt);
         mem::transmute::<u64>([words[0], words[1]])
     }
 
@@ -1334,7 +1390,7 @@ impl<K: ToHash, C: u32> MapRef<K, u64, C> {
 impl<K: ToHash, C: u32> NamespacedMapRef<K, u64, C> {
     pub fn get_value(self: Self, namespace: Felt, key: K) -> u64 {
         assert(C >= 1u32, "u64 map values require one IMT entry");
-        let words = __imt_get(uint_map_key_hash(namespace, key.to_hash(), 64), self.offset, C as Felt);
+        let words = __imt_get_other_user(self.metadata.contract_state_tree_height, self.metadata.user_id, self.metadata.contract_id, uint_map_key_hash(namespace, key.to_hash(), 64), self.offset, C as Felt);
         mem::transmute::<u64>([words[0], words[1]])
     }
 
@@ -1356,7 +1412,7 @@ impl<K: ToHash, C: u32> NamespacedMapRef<K, u64, C> {
 impl<K: ToHash, C: u32> MapRef<K, u128, C> {
     pub fn get_value(self: Self, key: K) -> u128 {
         assert(C >= 1u32, "u128 map values require one IMT entry");
-        let words = __imt_get(uint_map_key_hash(0, key.to_hash(), 128), self.offset, C as Felt);
+        let words = __imt_get_other_user(self.metadata.contract_state_tree_height, self.metadata.user_id, self.metadata.contract_id, uint_map_key_hash(0, key.to_hash(), 128), self.offset, C as Felt);
         mem::transmute::<u128>([words[0], words[1], words[2], words[3]])
     }
 
@@ -1378,7 +1434,7 @@ impl<K: ToHash, C: u32> MapRef<K, u128, C> {
 impl<K: ToHash, C: u32> NamespacedMapRef<K, u128, C> {
     pub fn get_value(self: Self, namespace: Felt, key: K) -> u128 {
         assert(C >= 1u32, "u128 map values require one IMT entry");
-        let words = __imt_get(uint_map_key_hash(namespace, key.to_hash(), 128), self.offset, C as Felt);
+        let words = __imt_get_other_user(self.metadata.contract_state_tree_height, self.metadata.user_id, self.metadata.contract_id, uint_map_key_hash(namespace, key.to_hash(), 128), self.offset, C as Felt);
         mem::transmute::<u128>([words[0], words[1], words[2], words[3]])
     }
 
@@ -1413,8 +1469,8 @@ impl<K: ToHash, C: u32> MapRef<K, u256, C> {
     pub fn get_value(self: Self, key: K) -> u256 {
         assert(C >= 2u32, "u256 map values require two IMT entries");
         let key_hash = key.to_hash();
-        let low = __imt_get(u256_map_key_hash(0, key_hash, 0), self.offset, C as Felt);
-        let high = __imt_get(u256_map_key_hash(0, key_hash, 1), self.offset, C as Felt);
+        let low = __imt_get_other_user(self.metadata.contract_state_tree_height, self.metadata.user_id, self.metadata.contract_id, u256_map_key_hash(0, key_hash, 0), self.offset, C as Felt);
+        let high = __imt_get_other_user(self.metadata.contract_state_tree_height, self.metadata.user_id, self.metadata.contract_id, u256_map_key_hash(0, key_hash, 1), self.offset, C as Felt);
         mem::transmute::<u256>([low[0], low[1], low[2], low[3], high[0], high[1], high[2], high[3]])
     }
 
@@ -1441,8 +1497,8 @@ impl<K: ToHash, C: u32> NamespacedMapRef<K, u256, C> {
     pub fn get_value(self: Self, namespace: Felt, key: K) -> u256 {
         assert(C >= 2u32, "u256 map values require two IMT entries");
         let key_hash = key.to_hash();
-        let low = __imt_get(u256_map_key_hash(namespace, key_hash, 0), self.offset, C as Felt);
-        let high = __imt_get(u256_map_key_hash(namespace, key_hash, 1), self.offset, C as Felt);
+        let low = __imt_get_other_user(self.metadata.contract_state_tree_height, self.metadata.user_id, self.metadata.contract_id, u256_map_key_hash(namespace, key_hash, 0), self.offset, C as Felt);
+        let high = __imt_get_other_user(self.metadata.contract_state_tree_height, self.metadata.user_id, self.metadata.contract_id, u256_map_key_hash(namespace, key_hash, 1), self.offset, C as Felt);
         mem::transmute::<u256>([low[0], low[1], low[2], low[3], high[0], high[1], high[2], high[3]])
     }
 

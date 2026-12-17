@@ -19,17 +19,24 @@
       ]
     },
     {
-      "name": "multisig_policy",
-      "path": "multisig_policy",
-      "contract_name": "MultisigPolicyContractRef",
+      "name": "protocol_config",
+      "path": "protocol_config",
+      "contract_name": "ProtocolConfigRef",
       "declared_state_tree_height": 11,
       "method_names": [
-        "get_policy",
-        "set_policy",
-        "get_params",
-        "set_params",
-        "get_chain_mapping",
-        "set_chain_mapping"
+        "account_multisig",
+        "rotate_account_multisig",
+        "config_meta",
+        "set_delay",
+        "multisig",
+        "tighten_multisig",
+        "schedule_multisig",
+        "asset_rule",
+        "tighten_asset",
+        "schedule_asset",
+        "route_address",
+        "disable_route",
+        "schedule_route"
       ]
     },
     {

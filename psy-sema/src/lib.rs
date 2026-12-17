@@ -2204,11 +2204,12 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
 
         let lhs_ty = checked_lhs.ty();
         let rhs_ty = checked_rhs.ty();
+        let lhs_is_storage_ref = self.is_storage_ref_type(lhs_ty, ctx)?;
 
         if wide_shift && rhs_ty != U32_TYPE {
             return Err(Error::TypeMismatch { location: assignment_node.location, expected: vec![U32_TYPE], found: rhs_ty });
         }
-        if self.unify(lhs_ty, rhs_ty, ctx) || wide_shift {
+        if !lhs_is_storage_ref && (self.unify(lhs_ty, rhs_ty, ctx) || wide_shift) {
             let resolved_lhs_ty = self.substitute_all(lhs_ty, ctx)?;
             if matches!(&ctx.symbols[resolved_lhs_ty], Type::Bool)
                 && !matches!(assignment_node.operator, AssignmentOperator::Eq | AssignmentOperator::BitXorAssign)
@@ -2229,55 +2230,14 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
             }));
         }
 
-        let assign_method = match assignment_node.operator {
-            AssignmentOperator::Eq => "eq_assign",
-            AssignmentOperator::AddAssign => "add_assign",
-            AssignmentOperator::SubAssign => "sub_assign",
-            AssignmentOperator::MulAssign => "mul_assign",
-            AssignmentOperator::DivAssign => "div_assign",
-            AssignmentOperator::ModAssign => "rem_assign",
-            AssignmentOperator::BitAndAssign => "bitand_assign",
-            AssignmentOperator::BitOrAssign => "bitor_assign",
-            AssignmentOperator::BitXorAssign => "bitxor_assign",
-            AssignmentOperator::BitShlAssign => "shl_assign",
-            AssignmentOperator::BitShrAssign => "shr_assign",
-        };
-
-        let method_ident = Identifier::new(ctx.intern(assign_method), assignment_node.location);
-        let method_ty = self.find_member(lhs_ty, None, Some(assignment_node.location), method_ident, Some(&[lhs_ty, rhs_ty]), ctx)?;
-        let signature = ctx.symbols[method_ty].try_signature().ok_or_else(|| Error::InvalidFunctionArguments {
-            location: assignment_node.location,
-            method_name: method_ty,
-            expected: "a callable assignment method".to_string(),
-            found: "a non-callable member".to_string(),
-        })?;
-
-        let callee_target = self.program.exprs.alloc_item(checked_lhs.clone());
-        let callee = self.program.exprs.alloc_item(CheckedExprNode::MemberAccess(CheckedMemberAccessNode {
-            target: callee_target,
-            field: method_ident,
-            type_id: method_ty,
-            location: assignment_node.location,
-        }));
-        let receiver = self.program.exprs.alloc_item(checked_lhs);
-        let arg = self.program.exprs.alloc_item(checked_rhs);
-        let generic_parameters = ctx.symbols[method_ty]
-            .generic_parameters()
-            .into_iter()
-            .map(|generic_param| self.substitute_all(generic_param, ctx))
-            .collect::<Result<Vec<TypeId>>>()?;
-        let return_ty = self.substitute_all(signature.return_type, ctx)?;
-
-        Ok(CheckedStmtNode::Expression(self.program.exprs.alloc_item(CheckedExprNode::MemberCall(
-            CheckedMemberCallNode {
-                callee,
-                receiver,
-                generic_parameters,
-                args: vec![arg],
-                type_id: return_ty,
-                location: assignment_node.location,
-            },
-        ))))
+        self.lower_assignment_method_call(
+            checked_lhs,
+            checked_rhs,
+            assignment_node.operator,
+            assignment_node.location,
+            lhs_is_storage_ref,
+            ctx,
+        )
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -3435,6 +3395,199 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
 }
 
 impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
+    /// `rhs.get()` when `get` takes only the receiver. Keyed `get` (maps) is not a value copy.
+    fn storage_ref_value_arg(
+        &mut self,
+        rhs_ty: TypeId,
+        checked_rhs: &CheckedExprNode<F>,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> Result<Option<(TypeId, CheckedExprNode<F>)>> {
+        let get_ident = Identifier::new(ctx.intern("get"), checked_rhs.location());
+        let get_method_ty = match self.find_member(rhs_ty, None, Some(checked_rhs.location()), get_ident, Some(&[rhs_ty]), ctx) {
+            Ok(method_ty) => method_ty,
+            Err(Error::UnresolvedMember { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let Some(get_signature) = ctx.symbols[get_method_ty].try_signature() else { return Ok(None) };
+        if get_signature.parameters.len() != 1 {
+            return Ok(None);
+        }
+        let rhs_val_ty = self.substitute_all(get_signature.return_type, ctx)?;
+        let generic_parameters = ctx.symbols[get_method_ty]
+            .generic_parameters()
+            .into_iter()
+            .map(|generic_param| self.substitute_all(generic_param, ctx))
+            .collect::<Result<Vec<TypeId>>>()?;
+        let rhs_expr = self.program.exprs.alloc_item(checked_rhs.clone());
+        let get_callee = self.program.exprs.alloc_item(CheckedExprNode::MemberAccess(CheckedMemberAccessNode {
+            target: rhs_expr,
+            field: get_ident,
+            type_id: get_method_ty,
+            location: checked_rhs.location(),
+        }));
+        let get_call = CheckedExprNode::MemberCall(CheckedMemberCallNode {
+            callee: get_callee,
+            receiver: self.program.exprs.alloc_item(checked_rhs.clone()),
+            generic_parameters,
+            args: vec![],
+            type_id: rhs_val_ty,
+            location: checked_rhs.location(),
+        });
+        Ok(Some((rhs_val_ty, get_call)))
+    }
+
+    fn assignment_method_call(
+        &mut self,
+        checked_lhs: CheckedExprNode<F>,
+        method_ident: Identifier,
+        method_ty: TypeId,
+        arg_expr: CheckedExprNode<F>,
+        location: Location,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> Result<CheckedExprNode<F>> {
+        let signature = ctx.symbols[method_ty].try_signature().ok_or_else(|| Error::InvalidFunctionArguments {
+            location,
+            method_name: method_ty,
+            expected: "a callable assignment method".to_string(),
+            found: "a non-callable member".to_string(),
+        })?;
+        let generic_parameters = ctx.symbols[method_ty]
+            .generic_parameters()
+            .into_iter()
+            .map(|generic_param| self.substitute_all(generic_param, ctx))
+            .collect::<Result<Vec<TypeId>>>()?;
+        let return_ty = self.substitute_all(signature.return_type, ctx)?;
+        let lhs_expr = self.program.exprs.alloc_item(checked_lhs.clone());
+        let callee = self.program.exprs.alloc_item(CheckedExprNode::MemberAccess(CheckedMemberAccessNode {
+            target: lhs_expr,
+            field: method_ident,
+            type_id: method_ty,
+            location,
+        }));
+        Ok(CheckedExprNode::MemberCall(CheckedMemberCallNode {
+            callee,
+            receiver: self.program.exprs.alloc_item(checked_lhs),
+            generic_parameters,
+            args: vec![self.program.exprs.alloc_item(arg_expr)],
+            type_id: return_ty,
+            location,
+        }))
+    }
+
+    pub(crate) fn lower_assignment_method_call(
+        &mut self,
+        checked_lhs: CheckedExprNode<F>,
+        checked_rhs: CheckedExprNode<F>,
+        operator: AssignmentOperator,
+        location: Location,
+        lhs_is_storage_ref: bool,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> Result<CheckedStmtNode> {
+        let lhs_ty = checked_lhs.ty();
+        let rhs_ty = checked_rhs.ty();
+        let assign_method = match operator {
+            AssignmentOperator::Eq => "eq_assign",
+            AssignmentOperator::AddAssign => "add_assign",
+            AssignmentOperator::SubAssign => "sub_assign",
+            AssignmentOperator::MulAssign => "mul_assign",
+            AssignmentOperator::DivAssign => "div_assign",
+            AssignmentOperator::ModAssign => "rem_assign",
+            AssignmentOperator::BitAndAssign => "bitand_assign",
+            AssignmentOperator::BitOrAssign => "bitor_assign",
+            AssignmentOperator::BitXorAssign => "bitxor_assign",
+            AssignmentOperator::BitShlAssign => "shl_assign",
+            AssignmentOperator::BitShrAssign => "shr_assign",
+        };
+        let method_ident = Identifier::new(ctx.intern(assign_method), location);
+        let direct = self.find_member(lhs_ty, None, Some(location), method_ident, Some(&[lhs_ty, rhs_ty]), ctx);
+        let (method_ty, arg_expr) = match direct {
+            Ok(method_ty) => (method_ty, checked_rhs),
+            Err(direct_err @ Error::UnresolvedMember { .. }) if lhs_is_storage_ref && self.is_storage_ref_type(rhs_ty, ctx)? => {
+                match self.storage_ref_value_arg(rhs_ty, &checked_rhs, ctx)? {
+                    Some((rhs_val_ty, get_call)) => {
+                        let method_ty = self.find_member(lhs_ty, None, Some(location), method_ident, Some(&[lhs_ty, rhs_val_ty]), ctx)?;
+                        (method_ty, get_call)
+                    }
+                    None => return Err(direct_err),
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        let call = self.assignment_method_call(checked_lhs, method_ident, method_ty, arg_expr, location, ctx)?;
+        Ok(CheckedStmtNode::Expression(self.program.exprs.alloc_item(call)))
+    }
+
+    fn is_storage_ref_type(&mut self, ty: TypeId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> Result<bool> {
+        self.is_storage_ref_type_inner(ty, &mut HashSet::new(), ctx)
+    }
+
+    fn is_storage_ref_type_inner(
+        &mut self,
+        ty: TypeId,
+        visiting: &mut HashSet<TypeId>,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> Result<bool> {
+        let ty = self.substitute_all(ty, ctx)?;
+        if !visiting.insert(ty) {
+            return Ok(false);
+        }
+        let found = match ctx.symbols[ty].clone() {
+            Type::Array(array_node) => self.is_storage_ref_type_inner(array_node.inner_ty, visiting, ctx)?,
+            Type::Const(const_node) => self.is_storage_ref_type_inner(const_node.ty, visiting, ctx)?,
+            Type::Tuple(elements) => {
+                let mut found = false;
+                for element in elements {
+                    if self.is_storage_ref_type_inner(element, visiting, ctx)? {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            }
+            Type::TypeVariable(generic_param) => {
+                let storage_new_id = ctx.intern("StorageNew");
+                let mut found = false;
+                for constraint_ty in generic_param.constraints {
+                    let Some(poly) = self.poly_of(constraint_ty, ctx) else { continue };
+                    if ctx.symbols[poly].as_trait().is_some_and(|t| t.name.id == storage_new_id) {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            }
+            Type::Struct(struct_node) => {
+                if matches!(ctx.ident(struct_node.name.id).0.as_str(), "StorageRef" | "ArrayRef" | "MapRef" | "NamespacedMapRef") {
+                    true
+                } else {
+                    let storage_new_id = ctx.intern("StorageNew");
+                    self.infcx.enter_scope();
+                    let traits = self.implemented_traits(ty, ctx);
+                    self.infcx.exit_scope();
+                    let implements_storage_new = traits
+                        .iter()
+                        .any(|(trait_poly_ty, _)| ctx.symbols[*trait_poly_ty].as_trait().is_some_and(|t| t.name.id == storage_new_id));
+                    if implements_storage_new {
+                        true
+                    } else {
+                        let field_tys: Vec<TypeId> = struct_node.fields.values().map(|field| field.ty).collect();
+                        let mut found = false;
+                        for field_ty in field_tys {
+                            if self.is_storage_ref_type_inner(field_ty, visiting, ctx)? {
+                                found = true;
+                                break;
+                            }
+                        }
+                        found
+                    }
+                }
+            }
+            _ => false,
+        };
+        visiting.remove(&ty);
+        Ok(found)
+    }
+
     fn check_trait_impl_signature(&mut self, trait_impl_id: DefId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> Result<()> {
         // The declaration and implementation signatures are now populated. Map declaration
         // variables to their implementation counterparts before comparing types rigidly.

@@ -1,25 +1,17 @@
 // Pure-logic checks for the withdrawal policy rules enforced by
-// psy-precompiles/multisig_policy and the token withdraw entry. The dargo
+// psy-precompiles/protocol_config and the token withdraw entry. The dargo
 // test harness is single-user with empty inputs, so cross-user policy reads
 // and the pre-burn ordering are covered by the genesis generator tests and
 // the bridge e2e suite instead.
-
 fn zero_u32x8() -> [u32; 8] {
     [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
 }
 
 fn eq_u32x8(a: [u32; 8], b: [u32; 8]) -> bool {
-    a[0] == b[0]
-        && a[1] == b[1]
-        && a[2] == b[2]
-        && a[3] == b[3]
-        && a[4] == b[4]
-        && a[5] == b[5]
-        && a[6] == b[6]
-        && a[7] == b[7]
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4] && a[5] == b[5] && a[6] == b[6] && a[7] == b[7]
 }
 
-// Mirrors MultisigPolicyContractRef::valid_l1_address: all-zero disables a
+// Mirrors ProtocolConfigRef::valid_l1_address: all-zero disables a
 // mapping; any other value must fit in 160 bits (BE limbs 0-2 zero).
 fn valid_l1_address(address: [u32; 8]) -> bool {
     let nonzero = !eq_u32x8(address, zero_u32x8());
@@ -34,7 +26,8 @@ fn effective_value(live: Felt, pending: Felt, effective_checkpoint: Felt, curren
     let matured = effective_checkpoint != 0 && current_checkpoint >= effective_checkpoint;
     if matured {
         value = pending;
-    };
+    }
+;
     value
 }
 
@@ -43,7 +36,8 @@ fn effective_value(live: Felt, pending: Felt, effective_checkpoint: Felt, curren
 fn cooldown_satisfied(last_withdrawal: Felt, cooldown: Felt, current_checkpoint: Felt) -> bool {
     if last_withdrawal == 0 {
         true
-    } else {
+    }
+    else {
         current_checkpoint + 1 >= last_withdrawal + cooldown
     }
 }
@@ -91,68 +85,47 @@ fn test_cooldown_gate() {
 
 #[test]
 fn test_cross_token_cooldown_takes_max() {
-    let psy_last: Felt = 5;  // withdrew at cp 4
-    let usdt_last: Felt = 10; // withdrew at cp 9
+    let psy_last: Felt = 5;
+    // withdrew at cp 4
+    let usdt_last: Felt = 10;
+    // withdrew at cp 9
     let mut last = psy_last;
     if usdt_last > psy_last {
         last = usdt_last;
-    };
+    }
+;
     assert_eq(cooldown_satisfied(last, 3, 11), false, "alternating tokens must not bypass the cooldown");
     assert_eq(cooldown_satisfied(last, 3, 12), true, "cooldown passes from the later token's withdrawal");
 }
 
-fn reassert_live_cancels_pending(
-    live_paused: Felt,
-    live_psy_limit: Felt,
-    live_usdt_limit: Felt,
-    live_cooldown: Felt,
-    paused: Felt,
-    psy_per_tx_limit: Felt,
-    usdt_per_tx_limit: Felt,
-    cooldown_checkpoints: Felt,
-) -> bool {
+fn reassert_live_cancels_pending(live_paused: Felt, live_psy_limit: Felt, live_usdt_limit: Felt, live_cooldown: Felt, paused: Felt, psy_per_tx_limit: Felt, usdt_per_tx_limit: Felt, cooldown_checkpoints: Felt) -> bool {
     let mut next_paused = live_paused;
     let mut next_psy = live_psy_limit;
     let mut next_usdt = live_usdt_limit;
     let mut next_cooldown = live_cooldown;
     if paused > live_paused {
         next_paused = paused;
-    };
+    }
+;
     if psy_per_tx_limit < live_psy_limit {
         next_psy = psy_per_tx_limit;
-    };
+    }
+;
     if usdt_per_tx_limit < live_usdt_limit {
         next_usdt = usdt_per_tx_limit;
-    };
+    }
+;
     if cooldown_checkpoints > live_cooldown {
         next_cooldown = cooldown_checkpoints;
-    };
-    paused != next_paused
-        || psy_per_tx_limit != next_psy
-        || usdt_per_tx_limit != next_usdt
-        || cooldown_checkpoints != next_cooldown
+    }
+;
+    paused != next_paused || psy_per_tx_limit != next_psy || usdt_per_tx_limit != next_usdt || cooldown_checkpoints != next_cooldown
 }
 
 #[test]
 fn test_reasserting_live_values_cancels_pending_relaxations() {
-    assert_eq(
-        reassert_live_cancels_pending(1, 100, 200, 10, 0, 100, 200, 10),
-        true,
-        "scheduled unpause marks pending_differs",
-    );
-    assert_eq(
-        reassert_live_cancels_pending(1, 100, 200, 10, 1, 100, 200, 10),
-        false,
-        "reasserting live paused/limits/cooldown clears pending relaxations",
-    );
-    assert_eq(
-        reassert_live_cancels_pending(1, 100, 200, 10, 1, 500, 200, 10),
-        true,
-        "reasserting live paused while loosening psy limit keeps only psy pending",
-    );
-    assert_eq(
-        reassert_live_cancels_pending(0, 100, 200, 10, 0, 100, 200, 3),
-        true,
-        "shorter cooldown marks pending_differs",
-    );
+    assert_eq(reassert_live_cancels_pending(1, 100, 200, 10, 0, 100, 200, 10), true, "scheduled unpause marks pending_differs");
+    assert_eq(reassert_live_cancels_pending(1, 100, 200, 10, 1, 100, 200, 10), false, "reasserting live paused/limits/cooldown clears pending relaxations");
+    assert_eq(reassert_live_cancels_pending(1, 100, 200, 10, 1, 500, 200, 10), true, "reasserting live paused while loosening psy limit keeps only psy pending");
+    assert_eq(reassert_live_cancels_pending(0, 100, 200, 10, 0, 100, 200, 3), true, "shorter cooldown marks pending_differs");
 }

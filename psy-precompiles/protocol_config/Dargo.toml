@@ -1,5 +1,5 @@
 [package]
-name = "multisig_policy"
+name = "protocol_config"
 type = "bin"
 authors = [""]
 
