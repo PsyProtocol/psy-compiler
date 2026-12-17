@@ -235,8 +235,10 @@ fn static_imt_last_leaf(constant: &impl Fn(&u64) -> Option<u64>, base_offset_wir
     if capacity == 0 {
         return None;
     }
-    let last_felt = base_offset.checked_add(capacity.checked_mul(4)?.checked_sub(1)?)?;
-    Some(last_felt / 4)
+    // Sentinel sits at `base_leaf = ceil(base_offset / 4)` and `capacity` data leaves
+    // occupy `base_leaf + 1 ..= base_leaf + capacity` (region `[base_leaf, base_leaf + capacity + 1)`).
+    let sentinel_leaf = base_offset.div_ceil(4);
+    Some(sentinel_leaf.checked_add(capacity).unwrap_or(u64::MAX))
 }
 
 /// Options for the compile command
@@ -809,5 +811,58 @@ mod tests {
         assert_eq!(result.circuit_definitions.len(), 1);
         assert_eq!(result.circuit_definitions[0].name, "selected");
         reset_std_scope();
+    }
+
+    #[test]
+    fn static_imt_last_leaf_and_height_bounds_match_sentinel_plus_capacity() {
+        use psy_vm::dpn::ops::op_types::{encode_indexed_op_id, DPNBuiltInDataType, DPNIndexedVarDef, DPNOpType};
+        use psy_vm::dpn::ops::state_cmd::data::DPNStateCmd;
+
+        let make_circuit = |base_offset: u64, capacity: u64| {
+            let base_id = encode_indexed_op_id(DPNBuiltInDataType::Target, 0);
+            let cap_id = encode_indexed_op_id(DPNBuiltInDataType::Target, 1);
+            DPNFunctionCircuitDefinition {
+                name: "map_op".to_string(),
+                method_id: 1,
+                circuit_inputs: Vec::new(),
+                circuit_outputs: Vec::new(),
+                state_commands: vec![DPNStateCmd::set_imt_contract_state_value(1, base_id, cap_id, [0; 4], [1; 4])],
+                state_command_resolution_indices: vec![2],
+                assertions: Vec::new(),
+                definitions: vec![
+                    DPNIndexedVarDef {
+                        data_type: DPNBuiltInDataType::Target,
+                        index: 0,
+                        op_type: DPNOpType::Constant,
+                        inputs: vec![base_offset],
+                    },
+                    DPNIndexedVarDef {
+                        data_type: DPNBuiltInDataType::Target,
+                        index: 1,
+                        op_type: DPNOpType::Constant,
+                        inputs: vec![capacity],
+                    },
+                ],
+                events: Vec::new(),
+            }
+        };
+
+        // C=1, B=0 -> sentinel=0, data=1, needs height >= 1 (2 leaves).
+        assert!(super::validate_static_state_accesses(1, &[make_circuit(0, 1)]).is_ok());
+        // C=2, B=0 -> sentinel=0, data=1..=2, fails height 1 (2 leaves), passes height 2 (4 leaves).
+        assert!(super::validate_static_state_accesses(1, &[make_circuit(0, 2)]).is_err());
+        assert!(super::validate_static_state_accesses(2, &[make_circuit(0, 2)]).is_ok());
+        // C=4, B=0 -> sentinel=0, data=1..=4, fails height 2 (4 leaves), passes height 3 (8 leaves).
+        assert!(super::validate_static_state_accesses(2, &[make_circuit(0, 4)]).is_err());
+        assert!(super::validate_static_state_accesses(3, &[make_circuit(0, 4)]).is_ok());
+        // C=1024, B=0 -> sentinel=0, data=1..=1024, fails height 10 (1024 leaves), passes height 11 (2048 leaves).
+        assert!(super::validate_static_state_accesses(10, &[make_circuit(0, 1024)]).is_err());
+        assert!(super::validate_static_state_accesses(11, &[make_circuit(0, 1024)]).is_ok());
+        // Non-zero base: base_offset=12 (B=3), C=4 -> last leaf 7, passes height 3 (8 leaves); C=5 -> leaf 8, fails height 3.
+        assert!(super::validate_static_state_accesses(3, &[make_circuit(12, 4)]).is_ok());
+        assert!(super::validate_static_state_accesses(3, &[make_circuit(12, 5)]).is_err());
+        assert!(super::validate_static_state_accesses(4, &[make_circuit(12, 5)]).is_ok());
+        // Overflow must be rejected rather than silently skipped.
+        assert!(super::validate_static_state_accesses(32, &[make_circuit(u64::MAX, 4)]).is_err());
     }
 }
