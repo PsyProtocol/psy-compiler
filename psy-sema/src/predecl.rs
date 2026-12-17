@@ -260,12 +260,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
 
         ctx.symbols.enter_scope(scope_id);
 
-        let mut checked_generic_parameters = Vec::with_capacity(function.generic_parameters.len());
-        for generic_parameter in &function.generic_parameters {
-            let checked_generic_parameter = self.typecheck_generic_parameter(generic_parameter, ctx)?;
-            let type_id = ctx.symbols.add_type_variable(generic_scope_kind, checked_generic_parameter)?;
-            checked_generic_parameters.push(type_id);
-        }
+        let checked_generic_parameters = self.typecheck_generic_parameters(&function.generic_parameters, generic_scope_kind, ctx)?;
 
         let mut parameters = Vec::with_capacity(function.parameters.len());
 
@@ -308,7 +303,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
             let checked_function_mut = def.as_function_mut().unwrap();
             checked_function_mut.parameters = parameters.clone();
             checked_function_mut.return_type = return_type;
-            checked_function_mut.return_type_path = return_type_path;
+            checked_function_mut.return_type_path = return_type_path.clone();
             checked_function_mut.generic_parameters = checked_generic_parameters.clone();
             Ok(())
         })?;
@@ -317,6 +312,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
             ty_mut.generic_parameters = checked_generic_parameters;
             ty_mut.parameters = parameters;
             ty_mut.return_type = return_type;
+            ty_mut.return_type_path = return_type_path;
             Ok(())
         })?;
 
@@ -409,16 +405,31 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
         let checked_trait_impl_node = self.program[checked_def_id].as_trait_impl().cloned().unwrap();
 
         ctx.symbols.enter_scope(checked_trait_impl_node.scope_id);
+        let active_assoc_types: IndexMap<IdentId, crate::TypeId> = checked_trait_impl_node
+            .associated_types
+            .iter()
+            .map(|(ident, val)| (ident.id, val.type_id))
+            .collect();
+        self.active_trait_impl_tys.push(crate::ActiveTraitImplContext {
+            trait_ty: checked_trait_impl_node.trait_ty,
+            impl_ty: checked_trait_impl_node.ty,
+            associated_types: active_assoc_types,
+        });
 
-        for &function_id in &trait_impl_node.body {
-            ctx.push_node_id(NodeId::from(function_id));
-            self.infcx.enter_scope();
-            self.typecheck_function_body(function_id, ctx)?;
-            self.infcx.exit_scope();
-            ctx.pop_node_id();
-        }
+        let body_res: Result<()> = (|| {
+            for &function_id in &trait_impl_node.body {
+                ctx.push_node_id(NodeId::from(function_id));
+                self.infcx.enter_scope();
+                let res = self.typecheck_function_body(function_id, ctx);
+                self.infcx.exit_scope();
+                ctx.pop_node_id();
+                res?;
+            }
+            Ok(())
+        })();
 
+        self.active_trait_impl_tys.pop();
         ctx.symbols.exit_scope();
-        Ok(())
+        body_res
     }
 }

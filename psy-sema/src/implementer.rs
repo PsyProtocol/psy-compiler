@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use psy_ast::{DefId, IdentId, Location, VisitorContext};
@@ -23,6 +25,11 @@ pub struct ImplementerCtxt {
     instances: IndexMap<TypeId, IndexMap<Constraint, TypeId>>,
     // instance -> poly
     polys: IndexMap<TypeId, TypeId>,
+    // impl def -> number of non-type-variable generic arguments on the
+    // template it was instantiated from. An instance of
+    // `MapRef<K, V, C>` stays at 1 (`C`) even after `V` is substituted,
+    // so it cannot outrank the `MapRef<K, u64, C>` template (2).
+    impl_template_specificity: HashMap<DefId, usize>,
 }
 
 impl ImplementerCtxt {
@@ -33,6 +40,13 @@ impl ImplementerCtxt {
             trait_impl_constraints: IndexMap::new(),
             instances: IndexMap::new(),
             polys: IndexMap::new(),
+            impl_template_specificity: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn inherit_specificity(&mut self, template: DefId, instance: DefId) {
+        if let Some(&specificity) = self.impl_template_specificity.get(&template) {
+            self.impl_template_specificity.insert(instance, specificity);
         }
     }
 }
@@ -151,22 +165,166 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
         ok
 }
 
-/// Whether two impl trait types carry equal generic arguments (both are
-/// the impls' registered traits; compare poly + pairwise unify).
-fn trait_generics_equal(&mut self, lhs_trait_ty: TypeId, rhs_trait_ty: TypeId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> bool {
-    if self.poly_of(lhs_trait_ty, ctx) != self.poly_of(rhs_trait_ty, ctx) {
-        return false;
+    pub(crate) fn trait_generics_equal(&mut self, lhs_trait_ty: TypeId, rhs_trait_ty: TypeId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> bool {
+        if self.poly_of(lhs_trait_ty, ctx) != self.poly_of(rhs_trait_ty, ctx) {
+            return false;
+        }
+        let lhs_generics = ctx.symbols[lhs_trait_ty].generic_parameters();
+        let rhs_generics = ctx.symbols[rhs_trait_ty].generic_parameters();
+        if lhs_generics.len() != rhs_generics.len() {
+            return false;
+        }
+        self.infcx.enter_scope();
+        let ok = lhs_generics.iter().zip(rhs_generics.iter()).all(|(&l, &r)| self.unify(l, r, ctx));
+        self.infcx.exit_scope();
+        ok
     }
-    let lhs_generics = ctx.symbols[lhs_trait_ty].generic_parameters();
-    let rhs_generics = ctx.symbols[rhs_trait_ty].generic_parameters();
-    if lhs_generics.len() != rhs_generics.len() {
-        return false;
+
+    fn get_trait_member(&self, trait_type_id: TypeId, member: IdentId, ctx: &TypeCheckerVisitorContext<F, C>) -> Option<TypeId> {
+        // Read instantiated trait method/associated-type entries first because instantiated traits
+        // share the polymorphic trait's SymbolTable scope (`scope_id`), whose entries remain poly.
+        if let Some(trait_node) = ctx.symbols[trait_type_id].as_trait() {
+            if let Some(&method_id) = trait_node
+                .body
+                .iter()
+                .find(|&&def_id| self.program[def_id].as_function().is_some_and(|f| f.name == member))
+            {
+                return Some(self.program[method_id].as_function().unwrap().type_id);
+            }
+            if let Some((_, assoc_ty)) = trait_node.associated_types.iter().find(|(name, _)| name.id == member) {
+                return Some(assoc_ty.type_id);
+            }
+        }
+        let trait_scope_id = ctx.symbols[trait_type_id].scope_id();
+        ctx.symbols[trait_scope_id].types.get::<TypeKey>(&member.into()).copied()
     }
-    self.infcx.enter_scope();
-    let ok = lhs_generics.iter().zip(rhs_generics.iter()).all(|(&l, &r)| self.unify(l, r, ctx));
-    self.infcx.exit_scope();
-    ok
-}
+
+    fn type_contains(&mut self, container: TypeId, target: TypeId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> bool {
+        fn inner<F: Clone + From<u32> + ContextFelt, C>(
+            tc: &mut TypeChecker<F, C>,
+            ty: TypeId,
+            target: TypeId,
+            visited: &mut IndexSet<TypeId>,
+            ctx: &mut TypeCheckerVisitorContext<F, C>,
+        ) -> bool {
+            let ty = tc.substitute_all(ty, ctx).unwrap_or(ty);
+            if ty == target {
+                return true;
+            }
+            if !visited.insert(ty) {
+                return false;
+            }
+            match ctx.symbols[ty].clone() {
+                crate::Type::Array(arr) => {
+                    inner(tc, arr.inner_ty, target, visited, ctx) || inner(tc, arr.size_ty, target, visited, ctx)
+                }
+                crate::Type::Struct(s) => s.generic_parameters.into_iter().any(|p| inner(tc, p, target, visited, ctx)),
+                crate::Type::Enum(e) => e.generic_parameters.into_iter().any(|p| inner(tc, p, target, visited, ctx)),
+                crate::Type::Trait(t) => t.generic_parameters.into_iter().any(|p| inner(tc, p, target, visited, ctx)),
+                crate::Type::Tuple(elems) => elems.into_iter().any(|e| inner(tc, e, target, visited, ctx)),
+                crate::Type::Const(c) => inner(tc, c.ty, target, visited, ctx),
+                crate::Type::Function(f) => {
+                    f.generic_parameters.into_iter().any(|p| inner(tc, p, target, visited, ctx))
+                        || f.parameters.into_iter().any(|p| inner(tc, p.ty, target, visited, ctx))
+                        || inner(tc, f.return_type, target, visited, ctx)
+                }
+                crate::Type::FunctionSignature(sig) => {
+                    sig.parameters.into_iter().any(|p| inner(tc, p, target, visited, ctx))
+                        || inner(tc, sig.return_type, target, visited, ctx)
+                }
+                _ => false,
+            }
+        }
+        let target = self.substitute_all(target, ctx).unwrap_or(target);
+        inner(self, container, target, &mut IndexSet::new(), ctx)
+    }
+
+    fn is_scope_in_current_chain(&self, target: crate::ScopeId, ctx: &TypeCheckerVisitorContext<F, C>) -> bool {
+        let mut current = ctx.symbols.current_scope_id();
+        while let Some(scope_id) = current {
+            if scope_id == target {
+                return true;
+            }
+            if ctx.symbols[scope_id].kind == ScopeKind::Module {
+                break;
+            }
+            current = ctx.symbols[scope_id].parent;
+        }
+        false
+    }
+
+    fn get_trait_impl_ids_for_trait<R: Copy>(
+        &self,
+        ty: TypeId,
+        trait_ty: Option<TypeId>,
+        f: impl Fn(&CheckedTraitImplNode) -> Option<R>,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> Option<Vec<(Constraint, Vec<(Constraint, DefId, R)>)>> {
+        let poly_ty = self.poly_of(ty, ctx).unwrap();
+        let generic_parameters = ctx.symbols[ty].generic_parameters();
+        let requested_poly_trait = trait_ty.and_then(|t| self.poly_of(t, ctx));
+
+        let mut get_result = |impl_set: &IndexSet<DefId>| {
+            let mut result = Vec::new();
+            for &impl_id in impl_set {
+                if let Some(impl_node) = self.program[impl_id].as_trait_impl() {
+                    if let Some(function_idx) = f(impl_node) {
+                        let trait_poly_ty = self.poly_of(impl_node.trait_ty, ctx).unwrap();
+                        if let Some(req_poly) = requested_poly_trait {
+                            if trait_poly_ty != req_poly {
+                                continue;
+                            }
+                        } else if ctx
+                            .symbols
+                            .find(None, vec![ScopeKind::Module], |scope| {
+                                scope.types.values().find(|type_id| type_id == &&trait_poly_ty).cloned()
+                            })
+                            .is_none()
+                        {
+                            continue;
+                        }
+                        if let Some(trait_map) = self.implementer.trait_impls.get(&trait_poly_ty) {
+                            let declared = self.implementer.trait_impl_constraints.get(&impl_id);
+                            for (trait_constraint, trait_impl_set) in trait_map.iter() {
+                                if Some(trait_constraint) == declared && trait_impl_set.contains(&poly_ty) {
+                                    result.push((trait_constraint.clone(), impl_id, function_idx));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            result
+        };
+
+        let mut results = Vec::new();
+        let impl_map = self.implementer.impl_ids.get(&poly_ty)?;
+        let constraint = Constraint::new(generic_parameters.clone());
+
+        for (constraint, impl_set) in impl_map
+            .get(&constraint)
+            .map(|impl_set| (constraint.clone(), impl_set))
+            .into_iter()
+            .chain(
+                impl_map
+                    .iter()
+                    .filter(|(c, _)| c != &&constraint)
+                    .filter(|(c, _)| c.constraints.iter().any(|ty| ctx.symbols[*ty].is_type_variable()))
+                    .map(|(c, impl_set)| (c.clone(), impl_set)),
+            )
+        {
+            let result = get_result(impl_set);
+            if !result.is_empty() {
+                results.push((constraint.clone(), result));
+            }
+        }
+
+        if !results.is_empty() {
+            return Some(results);
+        }
+
+        None
+    }
 }
 
 impl<F: Clone + From<u32> + ContextFelt, C> Implementer<F, C> for TypeChecker<F, C> {
@@ -174,6 +332,8 @@ impl<F: Clone + From<u32> + ContextFelt, C> Implementer<F, C> for TypeChecker<F,
     fn register_impl(&mut self, impl_id: DefId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> Result<()> {
         let impl_node = self.program[impl_id].as_impl().unwrap();
         let constraint = Constraint::new(ctx.symbols[impl_node.ty].generic_parameters());
+        let parameters = ctx.symbols[impl_node.ty].generic_parameters();
+        let specificity = parameters.iter().filter(|ty| !ctx.symbols[**ty].is_type_variable()).count();
 
         let _ = self
             .implementer
@@ -183,6 +343,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> Implementer<F, C> for TypeChecker<F,
             .entry(constraint)
             .or_insert_with(IndexSet::new)
             .insert(impl_id);
+        self.implementer.impl_template_specificity.insert(impl_id, specificity);
 
         Ok(())
     }
@@ -275,8 +436,14 @@ impl<F: Clone + From<u32> + ContextFelt, C> Implementer<F, C> for TypeChecker<F,
                                 .zip(expected.iter())
                                 .all(|(parameter_ty, expected_ty)| self.unify(*parameter_ty, *expected_ty, ctx));
                             let ok = ok && expected_return.is_none_or(|ty| self.unify(signature.return_type, ty, ctx));
+                            let rigid_var_bound = ok
+                                && (trait_ty.is_some() || ctx.symbols[ty].is_type_variable())
+                                && self.infcx.top_scope_has_key(|var| {
+                                    ctx.symbols[var].is_type_variable()
+                                        && self.is_scope_in_current_chain(ctx.symbols[var].scope_id(), ctx)
+                                });
                             self.infcx.exit_scope();
-                            ok
+                            ok && !rigid_var_bound
                         }
                     } else {
                         false
@@ -290,48 +457,43 @@ impl<F: Clone + From<u32> + ContextFelt, C> Implementer<F, C> for TypeChecker<F,
             }};
         }
 
-        let get_trait_member = |trait_type_id: TypeId, ctx: &mut TypeCheckerVisitorContext<F, C>| -> Option<_> {
-            let trait_scope_id = ctx.symbols[trait_type_id].scope_id();
-            if let Some(&method_type_id) = ctx.symbols[trait_scope_id].types.get::<TypeKey>(&member.into()) {
-                return Some(method_type_id);
-            }
-            None
-        };
-
-        for (constraint, impl_id, function_idx) in self.get_impl_ids(
-            ty,
-            |impl_node: &CheckedImplNode| {
-                impl_node
-                    .body
-                    .iter()
-                    .position(|&function_id| self.program[function_id].as_function().unwrap().name == member)
-            },
-            ctx,
-        ) {
-            if generic_parameters == constraint.constraints {
-                let function_id = self.program[impl_id].as_impl().unwrap().body[function_idx];
-                let candidate = self.program[function_id].as_function().unwrap().type_id;
-                if candidate_matches!(candidate) {
-                    return Ok(candidate);
-                }
-            }
-
-            if self.satisfies_constraints(generic_parameters.clone(), &constraint, ctx) {
-                let poly_function_id = self.program[impl_id].as_impl().unwrap().body[function_idx];
-                let poly_candidate = self.program[poly_function_id].as_function().unwrap().type_id;
-                if candidate_matches!(poly_candidate) {
-                    let instance = self.instantiate_impl(impl_id, generic_parameters.clone(), ctx)?;
-                    let function_id = self.program[instance].as_impl().unwrap().body[function_idx];
+        if trait_ty.is_none() {
+            for (constraint, impl_id, function_idx) in self.get_impl_ids(
+                ty,
+                |impl_node: &CheckedImplNode| {
+                    impl_node
+                        .body
+                        .iter()
+                        .position(|&function_id| self.program[function_id].as_function().unwrap().name == member)
+                },
+                ctx,
+            ) {
+                if generic_parameters == constraint.constraints {
+                    let function_id = self.program[impl_id].as_impl().unwrap().body[function_idx];
                     let candidate = self.program[function_id].as_function().unwrap().type_id;
                     if candidate_matches!(candidate) {
                         return Ok(candidate);
                     }
                 }
+
+                if self.satisfies_constraints(generic_parameters.clone(), &constraint, ctx) {
+                    let poly_function_id = self.program[impl_id].as_impl().unwrap().body[function_idx];
+                    let poly_candidate = self.program[poly_function_id].as_function().unwrap().type_id;
+                    if candidate_matches!(poly_candidate) {
+                        let instance = self.instantiate_impl(impl_id, generic_parameters.clone(), ctx)?;
+                        let function_id = self.program[instance].as_impl().unwrap().body[function_idx];
+                        let candidate = self.program[function_id].as_function().unwrap().type_id;
+                        if candidate_matches!(candidate) {
+                            return Ok(candidate);
+                        }
+                    }
+                }
             }
         }
 
-        if let Some(results) = self.get_trait_impl_ids(
+        if let Some(results) = self.get_trait_impl_ids_for_trait(
             ty,
+            trait_ty,
             |trait_impl_node: &CheckedTraitImplNode| {
                 trait_impl_node
                     .body
@@ -468,7 +630,13 @@ impl<F: Clone + From<u32> + ContextFelt, C> Implementer<F, C> for TypeChecker<F,
         if let Some(constraints) = ctx.symbols[ty].as_type_variable().map(|x| x.constraints.clone()) {
             let mut constrained_matches = Vec::new();
             for trait_type_id in constraints.into_iter() {
-                if let Some(method_type_id) = get_trait_member(trait_type_id, ctx) {
+                if trait_ty.is_some() {
+                    let trait_constraint = Constraint::new(ctx.symbols[trait_type_id].generic_parameters());
+                    if !self.trait_impl_matches_requested(trait_ty, trait_type_id, &trait_constraint, ctx) {
+                        continue;
+                    }
+                }
+                if let Some(method_type_id) = self.get_trait_member(trait_type_id, member, ctx) {
                     if candidate_matches!(method_type_id) {
                         if !constrained_matches.iter().any(|(matched, _)| *matched == method_type_id) {
                             constrained_matches.push((method_type_id, trait_type_id));
@@ -541,37 +709,40 @@ impl<F: Clone + From<u32> + ContextFelt, C> Implementer<F, C> for TypeChecker<F,
         let generic_parameters = ctx.symbols[ty].generic_parameters();
         let member = member.into();
 
-        for (constraint, impl_id, name) in self.get_impl_ids(
-            ty,
-            |impl_node: &CheckedImplNode| {
-                impl_node
-                    .associated_types
-                    .iter()
-                    .find(|(name, ty)| name.id == member)
-                    .map(|(name, _)| name.clone())
-            },
-            ctx,
-        ) {
-            if generic_parameters == constraint.constraints {
-                return Ok(self.program[impl_id]
-                    .as_impl()
-                    .and_then(|x| x.associated_types.get(&name))
-                    .unwrap()
-                    .type_id);
-            }
+        if trait_ty.is_none() {
+            for (constraint, impl_id, name) in self.get_impl_ids(
+                ty,
+                |impl_node: &CheckedImplNode| {
+                    impl_node
+                        .associated_types
+                        .iter()
+                        .find(|(name, ty)| name.id == member)
+                        .map(|(name, _)| name.clone())
+                },
+                ctx,
+            ) {
+                if generic_parameters == constraint.constraints {
+                    return Ok(self.program[impl_id]
+                        .as_impl()
+                        .and_then(|x| x.associated_types.get(&name))
+                        .unwrap()
+                        .type_id);
+                }
 
-            if self.satisfies_constraints(generic_parameters.clone(), &constraint, ctx) {
-                let instance = self.instantiate_impl(impl_id, generic_parameters.clone(), ctx)?;
-                return Ok(self.program[instance]
-                    .as_impl()
-                    .and_then(|x| x.associated_types.get(&name))
-                    .unwrap()
-                    .type_id);
+                if self.satisfies_constraints(generic_parameters.clone(), &constraint, ctx) {
+                    let instance = self.instantiate_impl(impl_id, generic_parameters.clone(), ctx)?;
+                    return Ok(self.program[instance]
+                        .as_impl()
+                        .and_then(|x| x.associated_types.get(&name))
+                        .unwrap()
+                        .type_id);
+                }
             }
         }
 
-        if let Some(results) = self.get_trait_impl_ids(
+        if let Some(results) = self.get_trait_impl_ids_for_trait(
             ty,
+            trait_ty,
             |impl_node: &CheckedTraitImplNode| {
                 impl_node
                     .associated_types
@@ -734,6 +905,10 @@ impl<F: Clone + From<u32> + ContextFelt, C> Implementer<F, C> for TypeChecker<F,
         let lhs_ty = self.substitute_all(lhs_ty, ctx).unwrap();
         let rhs_ty = self.substitute_all(rhs_ty, ctx).unwrap();
 
+        if lhs_ty == rhs_ty {
+            return true;
+        }
+
         let is_lhs_var = ctx.symbols[lhs_ty].is_type_variable();
         let is_rhs_var = ctx.symbols[rhs_ty].is_type_variable();
 
@@ -742,33 +917,76 @@ impl<F: Clone + From<u32> + ContextFelt, C> Implementer<F, C> for TypeChecker<F,
             (false, false) => self.unify(rhs_ty, lhs_ty, ctx),
 
             (true, false) => {
-                let rhs_traits = ctx.symbols[rhs_ty].as_type_variable().unwrap().constraints.clone();
-                rhs_traits.is_empty()
-                    || rhs_traits.iter().all(|&type_id| {
-                        if ctx.symbols[type_id].is_trait() {
-                            return self.implements_trait(lhs_ty, type_id, ctx);
-                        }
-                        self.unify(lhs_ty, type_id, ctx)
-                    })
+                // Reject cyclic occurrences (e.g. `T = StorageRef<T>`) before binding so
+                // constraint checking cannot construct infinitely nested types.
+                if self.type_contains(lhs_ty, rhs_ty, ctx) {
+                    false
+                } else {
+                    // Assume `rhs_ty = lhs_ty` in this scratch scope so F-bounded
+                    // constraints like `T: Add<T>` do not recurse infinitely.
+                    self.infcx.equate(rhs_ty, lhs_ty);
+                    let rhs_traits = ctx.symbols[rhs_ty].as_type_variable().unwrap().constraints.clone();
+                    rhs_traits.is_empty()
+                        || rhs_traits.iter().all(|&type_id| {
+                            if ctx.symbols[type_id].is_trait() {
+                                return self.implements_trait(lhs_ty, type_id, ctx);
+                            }
+                            self.unify(lhs_ty, type_id, ctx)
+                        })
+                }
             }
 
             (false, true) => {
-                let lhs_traits = ctx.symbols[lhs_ty].as_type_variable().unwrap().constraints.clone();
-                lhs_traits.is_empty()
-                    || lhs_traits.iter().all(|&type_id| {
-                        if ctx.symbols[type_id].is_trait() {
-                            return self.implements_trait(rhs_ty, type_id, ctx);
-                        }
-                        self.unify(rhs_ty, type_id, ctx)
-                    })
+                if self.type_contains(rhs_ty, lhs_ty, ctx) {
+                    false
+                } else {
+                    self.infcx.equate(lhs_ty, rhs_ty);
+                    let lhs_traits = ctx.symbols[lhs_ty].as_type_variable().unwrap().constraints.clone();
+                    lhs_traits.is_empty()
+                        || lhs_traits.iter().all(|&type_id| {
+                            if ctx.symbols[type_id].is_trait() {
+                                return self.implements_trait(rhs_ty, type_id, ctx);
+                            }
+                            self.unify(rhs_ty, type_id, ctx)
+                        })
+                }
             }
 
             (true, true) => {
+                self.infcx.equate(rhs_ty, lhs_ty);
+                let rhs_scope_id = ctx.symbols[rhs_ty].scope_id();
                 let rhs_traits = ctx.symbols[rhs_ty].as_type_variable().unwrap().constraints.clone();
                 let lhs_traits = ctx.symbols[lhs_ty].as_type_variable().unwrap().constraints.clone();
-                rhs_traits
-                    .iter()
-                    .all(|r_trait| lhs_traits.iter().any(|l_trait| self.unify(*l_trait, *r_trait, ctx)))
+                rhs_traits.iter().all(|&r_trait| {
+                    let r_poly = self.poly_of(r_trait, ctx);
+                    let r_args: Vec<TypeId> = ctx.symbols[r_trait]
+                        .generic_parameters()
+                        .into_iter()
+                        .map(|g| self.substitute_all(g, ctx).unwrap_or(g))
+                        .collect();
+                    lhs_traits.iter().any(|&l_trait| {
+                        if self.poly_of(l_trait, ctx) != r_poly {
+                            return false;
+                        }
+                        let l_args: Vec<TypeId> = ctx.symbols[l_trait]
+                            .generic_parameters()
+                            .into_iter()
+                            .map(|g| self.substitute_all(g, ctx).unwrap_or(g))
+                            .collect();
+                        if l_args.len() != r_args.len() {
+                            return false;
+                        }
+                        r_args.iter().zip(l_args.iter()).all(|(&ra, &la)| {
+                            if ra == la {
+                                true
+                            } else if ctx.symbols[ra].is_type_variable() && ctx.symbols[ra].scope_id() == rhs_scope_id {
+                                self.unify(ra, la, ctx)
+                            } else {
+                                self.unify(la, ra, ctx)
+                            }
+                        })
+                    })
+                })
             }
         };
         self.infcx.exit_scope();
@@ -825,16 +1043,16 @@ impl<F: Clone + From<u32> + ContextFelt, C> Implementer<F, C> for TypeChecker<F,
         let poly_ty = self.poly_of(ty, ctx).unwrap();
         let generic_parameters = ctx.symbols[ty].generic_parameters();
         let Some(impl_map) = self.implementer.impl_ids.get(&poly_ty) else { return Vec::new() };
-        let constraint = Constraint::new(generic_parameters.clone());
+        let requested = Constraint::new(generic_parameters.clone());
         let mut candidates = Vec::new();
         for (constraint, impl_set) in impl_map
-            .get(&constraint)
-            .map(|impl_set| (constraint.clone(), impl_set))
+            .get(&requested)
+            .map(|impl_set| (requested.clone(), impl_set))
             .into_iter()
             .chain(
                 impl_map
                     .iter()
-                    .filter(|(c, _)| c != &&constraint)
+                    .filter(|(c, _)| *c != &requested)
                     // Only fall back to polymorphic impls. Reusing an already
                     // instantiated concrete impl as a template can leak the
                     // previous concrete generic arguments into a new call site.
@@ -842,15 +1060,28 @@ impl<F: Clone + From<u32> + ContextFelt, C> Implementer<F, C> for TypeChecker<F,
                     .map(|(c, impl_set)| (c.clone(), impl_set)),
             )
         {
+            let exact = constraint == requested;
             for &impl_id in impl_set {
                 if let Some(impl_node) = self.program[impl_id].as_impl() {
                     if let Some(result) = f(impl_node) {
-                        candidates.push((constraint.clone(), impl_id, result));
+                        candidates.push((constraint.clone(), impl_id, result, exact));
                     }
                 }
             }
         }
-        candidates
+        // `impl_map` keeps registration order, which puts
+        // `impl<K: ToHash, V: ToHash, C> MapRef<K, V, C>` ahead of
+        // `impl<K: ToHash, C> MapRef<K, u64, C>`. Both match a u64 map
+        // because u64 implements ToHash. Instantiating the generic impl for
+        // `get` also registers it under the exact `[Hash, u64, C]`
+        // constraint, which would otherwise outrank the specialized template.
+        // Rank by the template's declared specificity first, then by an exact
+        // constraint match. `sort_by` is stable, so ties keep registration order.
+        let specificity = |impl_id: &DefId| self.implementer.impl_template_specificity.get(impl_id).copied().unwrap_or(0);
+        candidates.sort_by(|(_, left_impl, _, left_exact), (_, right_impl, _, right_exact)| {
+            specificity(right_impl).cmp(&specificity(left_impl)).then(right_exact.cmp(left_exact))
+        });
+        candidates.into_iter().map(|(constraint, impl_id, result, _)| (constraint, impl_id, result)).collect()
     }
 
     fn get_trait_impl_ids<R: Copy>(
@@ -859,72 +1090,6 @@ impl<F: Clone + From<u32> + ContextFelt, C> Implementer<F, C> for TypeChecker<F,
         f: impl Fn(&CheckedTraitImplNode) -> Option<R>,
         ctx: &mut TypeCheckerVisitorContext<F, C>,
     ) -> Option<Vec<(Constraint, Vec<(Constraint, DefId, R)>)>> {
-        let poly_ty = self.poly_of(ty, ctx).unwrap();
-        let generic_parameters = ctx.symbols[ty].generic_parameters();
-
-        let mut get_result = |impl_set: &IndexSet<DefId>| {
-            let mut result = Vec::new();
-            for &impl_id in impl_set {
-                if let Some(impl_node) = self.program[impl_id].as_trait_impl() {
-                    if let Some(function_idx) = f(impl_node) {
-                        let trait_poly_ty = self.poly_of(impl_node.trait_ty, ctx).unwrap();
-                        if ctx
-                            .symbols
-                            .find(None, vec![ScopeKind::Module], |scope| {
-                                scope.types.values().find(|type_id| type_id == &&trait_poly_ty).cloned()
-                            })
-                            .is_none()
-                        {
-                            continue;
-                        }
-                        if let Some(trait_map) = self.implementer.trait_impls.get(&trait_poly_ty) {
-                            // Only the constraint(s) this specific impl was
-                            // declared with answer for it: pushing every
-                            // constraint whose implementor set contains the
-                            // type made `Conv<u32> for W` also answer
-                            // `<W as Conv<Felt>>` requests.
-                            let declared = self.implementer.trait_impl_constraints.get(&impl_id);
-                            for (trait_constraint, trait_impl_set) in trait_map.iter() {
-                                if Some(trait_constraint) == declared && trait_impl_set.contains(&poly_ty) {
-                                    result.push((trait_constraint.clone(), impl_id, function_idx));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            result
-        };
-
-        let mut results = Vec::new();
-        let impl_map = self.implementer.impl_ids.get(&poly_ty)?;
-        let constraint = Constraint::new(generic_parameters.clone());
-
-        for (constraint, impl_set) in impl_map
-            .get(&constraint)
-            .map(|impl_set| (constraint.clone(), impl_set))
-            .into_iter()
-            .chain(
-                impl_map
-                    .iter()
-                    .filter(|(c, _)| c != &&constraint)
-                    // Only fall back to polymorphic trait impls. Concrete impl
-                    // instances must not be re-instantiated for a different
-                    // generic argument set.
-                    .filter(|(c, _)| c.constraints.iter().any(|ty| ctx.symbols[*ty].is_type_variable()))
-                    .map(|(c, impl_set)| (c.clone(), impl_set)),
-            )
-        {
-            let result = get_result(impl_set);
-            if !result.is_empty() {
-                results.push((constraint.clone(), result));
-            }
-        }
-
-        if !results.is_empty() {
-            return Some(results);
-        }
-
-        None
+        self.get_trait_impl_ids_for_trait(ty, None, f, ctx)
     }
 }

@@ -1,12 +1,15 @@
+use std::collections::HashMap;
+
+use indexmap::IndexMap;
 use itertools::Itertools;
-use psy_ast::{DefId, ExprId, IdentId, NodeInfo, StmtId};
+use psy_ast::{BinaryOperator, DefId, ExprId, IdentId, NodeInfo, StmtId};
 use psy_vm::dpn::ops::context_trait::ContextFelt;
 use tracing::instrument;
 
 use crate::{
-    CheckedDefinitionNode, CheckedExprNode, CheckedIntrinsicExprNode, CheckedIntrinsicStmtNode, CheckedStmtNode, CheckedValueNode, Error,
-    ExpectedFunctionSignature, ExpectedReturnType, Implementer, Result, ScopeKind, Type, TypeChecker, TypeCheckerVisitorContext, TypeId,
-    FELT_TYPE, U32_TYPE,
+    ActiveTraitImplContext, CheckedBinaryNode, CheckedDefinitionNode, CheckedExprNode, CheckedIntrinsicExprNode, CheckedIntrinsicStmtNode,
+    CheckedPathNode, CheckedReturnNode, CheckedStmtNode, CheckedValueNode, Error, ExpectedFunctionSignature, ExpectedReturnType, Implementer, Result,
+    ScopeKind, Type, TypeChecker, TypeCheckerVisitorContext, TypeId, FELT_TYPE, U32_TYPE,
 };
 
 pub trait Rewriter<F: Clone + From<u32> + ContextFelt, C> {
@@ -29,6 +32,71 @@ pub trait Rewriter<F: Clone + From<u32> + ContextFelt, C> {
     fn instantiate_function_body(&mut self, function_id: DefId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> Result<DefId>;
     fn rewrite_stmt(&mut self, stmt_id: StmtId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> Result<StmtId>;
     fn rewrite_expr(&mut self, expr_id: ExprId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> Result<ExprId>;
+}
+
+impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
+    fn resolve_rewritten_type_path(
+        &mut self,
+        type_path: &mut CheckedPathNode,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> Result<TypeId> {
+        let path = type_path.origin_path.clone();
+        let path_target = path.target.as_basic().ok_or(Error::InvalidPathSegment {
+            location: path.target.location(),
+            segment: format!("{:?}", path.target),
+        })?;
+        let mut root_type_id = self.substitute_all(
+            type_path.root.ok_or(Error::InvalidPathSegment {
+                location: type_path.location,
+                segment: format!("{:?}", path),
+            })?,
+            ctx,
+        )?;
+        type_path.root = Some(root_type_id);
+
+        let subst_trait_ty = type_path.trait_ty.map(|t| self.substitute_all(t, ctx)).transpose()?;
+        type_path.trait_ty = subst_trait_ty;
+
+        if path.segments.is_empty() {
+            if let Some(trait_ty) = subst_trait_ty {
+                for idx in (0..self.active_trait_impl_tys.len()).rev() {
+                    let active_impl_ty = self.active_trait_impl_tys[idx].impl_ty;
+                    let active_trait_ty = self.active_trait_impl_tys[idx].trait_ty;
+                    let active_assoc = self.active_trait_impl_tys[idx].associated_types.get(&path_target.id).copied();
+                    if active_impl_ty == root_type_id && self.trait_generics_equal(active_trait_ty, trait_ty, ctx) {
+                        if let Some(assoc_ty) = active_assoc {
+                            type_path.type_id = assoc_ty;
+                            return Ok(assoc_ty);
+                        }
+                    }
+                }
+            }
+        }
+
+        for segment in path.segments.iter() {
+            let segment = segment.basic_target().ok_or(Error::InvalidPathSegment {
+                location: segment.location(),
+                segment: format!("{:?}", segment),
+            })?;
+            root_type_id = self.find_member(root_type_id, None, Some(segment.location), segment, None, ctx)?;
+        }
+
+        let resolved = if path.segments.is_empty() && subst_trait_ty.is_some() {
+            self.find_member_with_flags(
+                root_type_id,
+                subst_trait_ty,
+                Some(type_path.location),
+                path_target.id,
+                None,
+                false,
+                ctx,
+            )?
+        } else {
+            self.resolve_member_type(&path, root_type_id, path_target.id, ctx)?
+        };
+        type_path.type_id = resolved;
+        Ok(resolved)
+    }
 }
 
 impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C> {
@@ -69,8 +137,10 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
             *method = self.instantiate_function_signature(*method, vec![], ctx)?;
         }
 
+        let template_id = impl_id;
         let impl_id = self.program.defs.alloc_item(CheckedDefinitionNode::Impl(checked_impl.clone()));
         self.register_impl(impl_id, ctx)?;
+        self.implementer.inherit_specificity(template_id, impl_id);
 
         for method in &checked_impl.body {
             self.instantiate_function_body(*method, ctx)?;
@@ -153,17 +223,32 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
         }
 
         checked_impl.trait_ty = self.substitute_all(checked_impl.trait_ty, ctx)?;
+        let active_assoc_types: IndexMap<IdentId, TypeId> = checked_impl
+            .associated_types
+            .iter()
+            .map(|(ident, val)| (ident.id, val.type_id))
+            .collect();
+        self.active_trait_impl_tys.push(ActiveTraitImplContext {
+            trait_ty: checked_impl.trait_ty,
+            impl_ty: checked_impl.ty,
+            associated_types: active_assoc_types,
+        });
 
-        for method in &mut checked_impl.body {
-            *method = self.instantiate_function_signature(*method, vec![], ctx)?;
-        }
+        let trait_impl_res: Result<DefId> = (|| {
+            for method in &mut checked_impl.body {
+                *method = self.instantiate_function_signature(*method, vec![], ctx)?;
+            }
 
-        let impl_id = self.program.defs.alloc_item(CheckedDefinitionNode::TraitImpl(checked_impl.clone()));
-        self.register_trait_impl(impl_id, ctx)?;
+            let impl_id = self.program.defs.alloc_item(CheckedDefinitionNode::TraitImpl(checked_impl.clone()));
+            self.register_trait_impl(impl_id, ctx)?;
 
-        for method in &checked_impl.body {
-            self.instantiate_function_body(*method, ctx)?;
-        }
+            for method in &checked_impl.body {
+                self.instantiate_function_body(*method, ctx)?;
+            }
+            Ok(impl_id)
+        })();
+        self.active_trait_impl_tys.pop();
+        let impl_id = trait_impl_res?;
 
         self.infcx.exit_context();
         ctx.symbols.end_scope();
@@ -198,10 +283,6 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
             associated_type.type_id = self.substitute_all(associated_type.type_id, ctx)?;
         }
 
-        for method in &mut checked_trait.body {
-            *method = self.instantiate_function_signature(*method, vec![], ctx)?;
-        }
-
         checked_trait.type_id = ctx.symbols.next_type_id(0);
 
         let ty = Type::Trait(checked_trait.clone());
@@ -209,6 +290,19 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
 
         let trait_id = self.program.defs.alloc_item(CheckedDefinitionNode::Trait(checked_trait.clone()));
         self.register_instance(type_id, poly_ty, ctx)?;
+
+        for method in &mut checked_trait.body {
+            *method = self.instantiate_function_signature(*method, vec![], ctx)?;
+        }
+
+        self.program.modify_definition(trait_id, |def: &mut CheckedDefinitionNode| {
+            def.as_trait_mut().unwrap().body = checked_trait.body.clone();
+            Ok(())
+        })?;
+        ctx.symbols.modify_type(type_id, |ty: &mut Type| {
+            ty.as_trait_mut().unwrap().body = checked_trait.body.clone();
+            Ok(())
+        })?;
 
         for method in &checked_trait.body {
             self.instantiate_function_body(*method, ctx)?;
@@ -248,39 +342,13 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
         }
         for parameter in &mut checked_function.parameters {
             if let Some(type_path) = &mut parameter.path {
-                let path = type_path.origin_path.clone();
-                let path_target = path.target.as_basic().ok_or(Error::InvalidPathSegment { location: path.target.location(), segment: format!("{:?}", path.target) })?;
-                let mut root_type_id = self.substitute_all(type_path.root.ok_or(Error::InvalidPathSegment { location: type_path.location, segment: format!("{:?}", path) })?, ctx)?;
-
-                type_path.root = Some(root_type_id);
-                for segment in path.segments.iter() {
-                    let segment = segment.basic_target().ok_or(Error::InvalidPathSegment {
-                        location: segment.location(),
-                        segment: format!("{:?}", segment),
-                    })?;
-                    root_type_id = self.find_member(root_type_id, None, Some(segment.location), segment, None, ctx)?;
-                }
-                type_path.type_id = self.resolve_member_type(&path, root_type_id, path_target.id, ctx)?;
-                parameter.ty = type_path.type_id;
+                parameter.ty = self.resolve_rewritten_type_path(type_path, ctx)?;
             } else {
                 parameter.ty = self.substitute_all(parameter.ty, ctx)?;
             }
         }
         if let Some(type_path) = &mut checked_function.return_type_path {
-            let path = type_path.origin_path.clone();
-            let path_target = path.target.as_basic().ok_or(Error::InvalidPathSegment { location: path.target.location(), segment: format!("{:?}", path.target) })?;
-            let mut root_type_id = self.substitute_all(type_path.root.ok_or(Error::InvalidPathSegment { location: type_path.location, segment: format!("{:?}", path) })?, ctx)?;
-
-            type_path.root = Some(root_type_id);
-            for segment in path.segments.iter() {
-                let segment = segment.basic_target().ok_or(Error::InvalidPathSegment {
-                    location: segment.location(),
-                    segment: format!("{:?}", segment),
-                })?;
-                root_type_id = self.find_member(root_type_id, None, Some(segment.location), segment, None, ctx)?;
-            }
-            type_path.type_id = self.resolve_member_type(&path, root_type_id, path_target.id, ctx)?;
-            checked_function.return_type = type_path.type_id;
+            checked_function.return_type = self.resolve_rewritten_type_path(type_path, ctx)?;
         } else {
             checked_function.return_type = self.substitute_all(checked_function.return_type, ctx)?;
         }
@@ -329,39 +397,13 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
         }
         for parameter in &mut checked_function.parameters {
             if let Some(type_path) = &mut parameter.path {
-                let path = type_path.origin_path.clone();
-                let path_target = path.target.as_basic().ok_or(Error::InvalidPathSegment { location: path.target.location(), segment: format!("{:?}", path.target) })?;
-                let mut root_type_id = self.substitute_all(type_path.root.ok_or(Error::InvalidPathSegment { location: type_path.location, segment: format!("{:?}", path) })?, ctx)?;
-
-                type_path.root = Some(root_type_id);
-                for segment in path.segments.iter() {
-                    let segment = segment.basic_target().ok_or(Error::InvalidPathSegment {
-                        location: segment.location(),
-                        segment: format!("{:?}", segment),
-                    })?;
-                    root_type_id = self.find_member(root_type_id, None, Some(segment.location), segment, None, ctx)?;
-                }
-                type_path.type_id = self.resolve_member_type(&path, root_type_id, path_target.id, ctx)?;
-                parameter.ty = type_path.type_id;
+                parameter.ty = self.resolve_rewritten_type_path(type_path, ctx)?;
             } else {
                 parameter.ty = self.substitute_all(parameter.ty, ctx)?;
             }
         }
         if let Some(type_path) = &mut checked_function.return_type_path {
-            let path = type_path.origin_path.clone();
-            let path_target = path.target.as_basic().ok_or(Error::InvalidPathSegment { location: path.target.location(), segment: format!("{:?}", path.target) })?;
-            let mut root_type_id = self.substitute_all(type_path.root.ok_or(Error::InvalidPathSegment { location: type_path.location, segment: format!("{:?}", path) })?, ctx)?;
-
-            type_path.root = Some(root_type_id);
-            for segment in path.segments.iter() {
-                let segment = segment.basic_target().ok_or(Error::InvalidPathSegment {
-                    location: segment.location(),
-                    segment: format!("{:?}", segment),
-                })?;
-                root_type_id = self.find_member(root_type_id, None, Some(segment.location), segment, None, ctx)?;
-            }
-            type_path.type_id = self.resolve_member_type(&path, root_type_id, path_target.id, ctx)?;
-            checked_function.return_type = type_path.type_id;
+            checked_function.return_type = self.resolve_rewritten_type_path(type_path, ctx)?;
         } else {
             checked_function.return_type = self.substitute_all(checked_function.return_type, ctx)?;
         }
@@ -382,21 +424,27 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
     fn instantiate_function_body(&mut self, function_id: DefId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> Result<DefId> {
         let mut checked_function = self.program[function_id].as_function().cloned().unwrap();
         self.infcx.enter_scope();
+        self.rewritten_var_tys.push(HashMap::new());
 
-        if let Some(ref mut body) = checked_function.body {
-            *body = self.rewrite_expr(*body, ctx)?;
-        }
+        let body_res: Result<()> = (|| {
+            if let Some(ref mut body) = checked_function.body {
+                *body = self.rewrite_expr(*body, ctx)?;
+            }
 
-        self.program.modify_definition(function_id, |def: &mut CheckedDefinitionNode| {
-            def.as_function_mut().unwrap().body = checked_function.body;
+            self.program.modify_definition(function_id, |def: &mut CheckedDefinitionNode| {
+                def.as_function_mut().unwrap().body = checked_function.body;
+                Ok(())
+            })?;
+            ctx.symbols.modify_type(checked_function.type_id, |ty: &mut Type| {
+                ty.as_function_mut().unwrap().body = checked_function.body;
+                Ok(())
+            })?;
             Ok(())
-        })?;
-        ctx.symbols.modify_type(checked_function.type_id, |ty: &mut Type| {
-            ty.as_function_mut().unwrap().body = checked_function.body;
-            Ok(())
-        })?;
+        })();
 
+        self.rewritten_var_tys.pop();
         self.infcx.exit_scope();
+        body_res?;
         Ok(function_id)
     }
 
@@ -460,6 +508,15 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
             CheckedStmtNode::Variable(checked_variable_node) => {
                 checked_variable_node.ty = self.substitute_all(checked_variable_node.ty, ctx)?;
                 checked_variable_node.value = self.rewrite_expr(checked_variable_node.value, ctx)?;
+                if ctx.symbols[checked_variable_node.ty].is_type_variable() {
+                    let value_ty = self.program[checked_variable_node.value].ty();
+                    checked_variable_node.ty = value_ty;
+                    if let Some(var_id) = ctx.symbols.get_variable(Some(checked_variable_node.scope_id), checked_variable_node.name) {
+                        if let Some(map) = self.rewritten_var_tys.last_mut() {
+                            map.insert(var_id, value_ty);
+                        }
+                    }
+                }
             }
             CheckedStmtNode::Definition(_def_id) => {}
             CheckedStmtNode::Expression(expr_id) => {
@@ -528,6 +585,13 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                     )?;
                 } else {
                     checked_path_node.type_id = self.substitute_all(checked_path_node.type_id, ctx)?;
+                    if let Some(var_id) = checked_path_node.variable {
+                        if ctx.symbols[checked_path_node.type_id].is_type_variable() {
+                            if let Some(&resolved) = self.rewritten_var_tys.last().and_then(|m| m.get(&var_id)) {
+                                checked_path_node.type_id = resolved;
+                            }
+                        }
+                    }
                 }
             }
             CheckedExprNode::Value(checked_value_node) => match checked_value_node {
@@ -562,9 +626,31 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                 }
             },
             CheckedExprNode::Binary(checked_binary_node) => {
+                let op = checked_binary_node.operator;
+                let loc = checked_binary_node.location;
                 checked_binary_node.type_id = self.substitute_all(checked_binary_node.type_id, ctx)?;
                 checked_binary_node.lhs = self.rewrite_expr(checked_binary_node.lhs, ctx)?;
                 checked_binary_node.rhs = self.rewrite_expr(checked_binary_node.rhs, ctx)?;
+                if matches!(
+                    op,
+                    BinaryOperator::Add | BinaryOperator::Sub | BinaryOperator::Mul | BinaryOperator::Div
+                ) {
+                    let lhs_expr = self.program[checked_binary_node.lhs].clone();
+                    let rhs_expr = self.program[checked_binary_node.rhs].clone();
+                    let lhs_ty = self.unwrap_const_type(lhs_expr.ty(), ctx);
+                    let rhs_ty = self.unwrap_const_type(rhs_expr.ty(), ctx);
+                    let still_generic_var = ctx.symbols[lhs_ty].is_type_variable() || ctx.symbols[rhs_ty].is_type_variable();
+                    checked_expr = self.lower_checked_arithmetic(
+                        lhs_expr,
+                        rhs_expr,
+                        None,
+                        None,
+                        op,
+                        loc,
+                        still_generic_var,
+                        ctx,
+                    )?;
+                }
             }
             CheckedExprNode::Unary(checked_unary_node) => {
                 checked_unary_node.type_id = self.substitute_all(checked_unary_node.type_id, ctx)?;
@@ -591,6 +677,12 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                 ctx.push_expected_signature(expected_signature);
                 checked_call_node.callee = self.rewrite_expr(checked_call_node.callee, ctx)?;
                 ctx.pop_expected_signature();
+                if let Some(sig) = ctx.symbols[self.program[checked_call_node.callee].ty()].try_signature() {
+                    let ret_ty = self.substitute_all(sig.return_type, ctx)?;
+                    if !ctx.symbols[ret_ty].is_type_variable() || ctx.symbols[checked_call_node.type_id].is_type_variable() {
+                        checked_call_node.type_id = ret_ty;
+                    }
+                }
                 for generic_parameter in &mut checked_call_node.generic_parameters {
                     *generic_parameter = self.substitute_all(*generic_parameter, ctx)?;
                 }
@@ -601,22 +693,70 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                 for arg in &mut checked_member_call_node.args {
                     *arg = self.rewrite_expr(*arg, ctx)?;
                 }
-                let receiver_ty = self.program[checked_member_call_node.receiver].ty();
-                let mut parameters = Vec::with_capacity(checked_member_call_node.args.len() + 1);
-                parameters.push(receiver_ty);
-                for arg in &checked_member_call_node.args {
-                    parameters.push(self.program[*arg].ty());
-                }
-                let expected_signature = ExpectedFunctionSignature {
-                    parameters,
-                    return_type: ExpectedReturnType::Known(checked_member_call_node.type_id),
-                    receiver: Some(receiver_ty),
+                let raw_receiver_ty = self.program[checked_member_call_node.receiver].ty();
+                let std_ops_info = if checked_member_call_node.args.len() == 1 {
+                    if let CheckedExprNode::MemberAccess(member_access) = &self.program[checked_member_call_node.callee] {
+                        member_access
+                            .trait_ty
+                            .and_then(|trait_ty| self.std_ops_binary_operator(trait_ty, member_access.field.id, ctx))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 };
-                ctx.push_expected_signature(expected_signature);
-                checked_member_call_node.callee = self.rewrite_expr(checked_member_call_node.callee, ctx)?;
-                ctx.pop_expected_signature();
-                for generic_parameter in &mut checked_member_call_node.generic_parameters {
-                    *generic_parameter = self.substitute_all(*generic_parameter, ctx)?;
+
+                if let Some(op) = std_ops_info {
+                    let rhs_ty = self.program[checked_member_call_node.args[0]].ty();
+                    if let (Some(native_lhs), Some(native_rhs)) = (
+                        self.effective_native_numeric_type(raw_receiver_ty, ctx),
+                        self.effective_native_numeric_type(rhs_ty, ctx),
+                    ) {
+                        if native_lhs == native_rhs {
+                            checked_expr = CheckedExprNode::Binary(CheckedBinaryNode {
+                                lhs: checked_member_call_node.receiver,
+                                operator: op,
+                                rhs: checked_member_call_node.args[0],
+                                type_id: native_lhs,
+                                location: checked_member_call_node.location,
+                            });
+                        }
+                    }
+                }
+
+                if let CheckedExprNode::MemberCall(checked_member_call_node) = &mut checked_expr {
+                    let has_trait_ty = matches!(
+                        &self.program[checked_member_call_node.callee],
+                        CheckedExprNode::MemberAccess(ma) if ma.trait_ty.is_some()
+                    );
+                    let receiver_ty = if has_trait_ty {
+                        self.unwrap_const_type(raw_receiver_ty, ctx)
+                    } else {
+                        raw_receiver_ty
+                    };
+                    let mut parameters = Vec::with_capacity(checked_member_call_node.args.len() + 1);
+                    parameters.push(receiver_ty);
+                    for arg in &checked_member_call_node.args {
+                        let arg_ty = self.program[*arg].ty();
+                        parameters.push(if has_trait_ty { self.unwrap_const_type(arg_ty, ctx) } else { arg_ty });
+                    }
+                    let expected_signature = ExpectedFunctionSignature {
+                        parameters,
+                        return_type: ExpectedReturnType::Known(checked_member_call_node.type_id),
+                        receiver: Some(receiver_ty),
+                    };
+                    ctx.push_expected_signature(expected_signature);
+                    checked_member_call_node.callee = self.rewrite_expr(checked_member_call_node.callee, ctx)?;
+                    ctx.pop_expected_signature();
+                    if let Some(sig) = ctx.symbols[self.program[checked_member_call_node.callee].ty()].try_signature() {
+                        let ret_ty = self.substitute_all(sig.return_type, ctx)?;
+                        if !ctx.symbols[ret_ty].is_type_variable() || ctx.symbols[checked_member_call_node.type_id].is_type_variable() {
+                            checked_member_call_node.type_id = ret_ty;
+                        }
+                    }
+                    for generic_parameter in &mut checked_member_call_node.generic_parameters {
+                        *generic_parameter = self.substitute_all(*generic_parameter, ctx)?;
+                    }
                 }
             }
             CheckedExprNode::IndexAccess(checked_index_access_node) => {
@@ -629,14 +769,22 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                 checked_tuple_access_node.target = self.rewrite_expr(checked_tuple_access_node.target, ctx)?;
             }
             CheckedExprNode::MemberAccess(checked_member_access_node) => {
+                if let Some(ref mut trait_ty) = checked_member_access_node.trait_ty {
+                    *trait_ty = self.substitute_all(*trait_ty, ctx)?;
+                }
                 checked_member_access_node.target = self.rewrite_expr(checked_member_access_node.target, ctx)?;
-                let type_id = self.program[checked_member_access_node.target].ty();
+                let raw_target_ty = self.program[checked_member_access_node.target].ty();
+                let type_id = if checked_member_access_node.trait_ty.is_some() {
+                    self.unwrap_const_type(raw_target_ty, ctx)
+                } else {
+                    raw_target_ty
+                };
 
                 if ctx.symbols[checked_member_access_node.type_id].is_function() {
                     let expected = ctx.expected_signature();
                     checked_member_access_node.type_id = self.find_member_by_signature(
                         type_id,
-                        None,
+                        checked_member_access_node.trait_ty,
                         Some(checked_member_access_node.location),
                         checked_member_access_node.field,
                         expected.as_ref().map(|sig| sig.parameters.as_slice()),
@@ -1061,7 +1209,19 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                     *stmt = self.rewrite_stmt(*stmt, ctx)?;
                 }
                 if let Some(expr) = checked_block_expr_node.expr {
-                    checked_block_expr_node.expr = Some(self.rewrite_expr(expr, ctx)?);
+                    let rewritten_expr = self.rewrite_expr(expr, ctx)?;
+                    checked_block_expr_node.expr = Some(rewritten_expr);
+                    if ctx.symbols[checked_block_expr_node.type_id].is_type_variable() {
+                        checked_block_expr_node.type_id = self.program[rewritten_expr].ty();
+                    }
+                } else if ctx.symbols[checked_block_expr_node.type_id].is_type_variable() {
+                    if let Some(CheckedReturnNode { ret: Some(ret), .. }) = checked_block_expr_node
+                        .stmts
+                        .last()
+                        .and_then(|stmt_id| self.program[*stmt_id].as_return())
+                    {
+                        checked_block_expr_node.type_id = self.program[*ret].ty();
+                    }
                 }
             }
             CheckedExprNode::IfExpr(checked_if_expr_node) => {

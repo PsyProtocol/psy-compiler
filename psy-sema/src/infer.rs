@@ -53,6 +53,13 @@ impl<F: Clone + From<u32> + ContextFelt, C> InferCtxt<F, C> {
     pub fn equate(&mut self, lhs_ty: TypeId, rhs_ty: TypeId) {
         self.contexts.last_mut().unwrap().last_mut().unwrap().insert(lhs_ty, rhs_ty);
     }
+
+    pub fn top_scope_has_key(&self, pred: impl Fn(TypeId) -> bool) -> bool {
+        self.contexts
+            .last()
+            .and_then(|scopes| scopes.last())
+            .is_some_and(|scope| scope.keys().copied().any(pred))
+    }
 }
 
 impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {

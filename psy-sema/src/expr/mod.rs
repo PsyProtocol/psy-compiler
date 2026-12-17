@@ -603,6 +603,7 @@ mod accessor_tests {
                     target: e,
                     field: Identifier { id: IdentId(0), location: loc(1) },
                     type_id: TypeId(37),
+                    trait_ty: None,
                     location: loc(37),
                 }),
                 TypeId(37),

@@ -2,6 +2,7 @@
 // instantiate mem's generic transmute/size_of functions, which attach bodies
 // in module order — reversing this yields "undefined function" at interpret.
 mod primitive;
+mod ops;
 mod mem;
 mod storage;
 mod context;
@@ -9,6 +10,7 @@ mod default;
 mod event;
 
 pub use primitive::*;
+pub use ops::*;
 pub use mem::*;
 pub use storage::*;
 pub use context::*;

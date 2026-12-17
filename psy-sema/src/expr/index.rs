@@ -21,6 +21,7 @@ pub struct CheckedMemberAccessNode {
     pub target: ExprId,
     pub field: Identifier,
     pub type_id: TypeId,
+    pub trait_ty: Option<TypeId>,
     pub location: Location,
 }
 

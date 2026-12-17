@@ -1,6 +1,7 @@
 #![feature(if_let_guard)]
 #![feature(let_chains)]
 
+mod arithmetic;
 mod constraint;
 mod context;
 mod definition;
@@ -58,6 +59,13 @@ pub use visualizer::*;
 
 use crate::rewriter::Rewriter;
 
+#[derive(Clone, Debug)]
+pub struct ActiveTraitImplContext {
+    pub trait_ty: TypeId,
+    pub impl_ty: TypeId,
+    pub associated_types: IndexMap<IdentId, TypeId>,
+}
+
 pub struct TypeChecker<F: Clone + From<u32> + ContextFelt, C> {
     pub program: CheckedProgram<F>,
     evaluator: Box<dyn Evaluator<F, C>>,
@@ -71,6 +79,9 @@ pub struct TypeChecker<F: Clone + From<u32> + ContextFelt, C> {
     /// than a cache hit. Tracking identities avoids imposing an arbitrary
     /// depth limit on finite generic call chains (H1).
     pub active_function_instantiations: HashSet<TypeId>,
+    pub active_trait_impl_tys: Vec<ActiveTraitImplContext>,
+    pub prelude_imported_keys: HashSet<(ScopeId, TypeKey)>,
+    pub rewritten_var_tys: Vec<HashMap<VarId, TypeId>>,
 
     _marker: std::marker::PhantomData<C>,
 }
@@ -175,6 +186,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
             target: self.program.exprs.alloc_item(checked_expr.clone()),
             field: index_ident,
             type_id: callee_ty,
+            trait_ty: None,
             location: index_access_node.location,
         });
 
@@ -222,6 +234,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
                     target: self.program.exprs.alloc_item(checked_expr),
                     field: member_access_node.field,
                     type_id,
+                    trait_ty: None,
                     location: member_access_node.location,
                 }));
             }
@@ -253,6 +266,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
             target: self.program.exprs.alloc_item(checked_expr),
             field: member_access_node.field.clone(),
             type_id: self.substitute_all(field_type.clone(), ctx)?,
+            trait_ty: None,
             location: member_access_node.location,
         }));
     }
@@ -1383,6 +1397,12 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
     fn visit_binary(&mut self, node: ExprId, ctx: &mut Self::Context) -> StdResult<Self::ExprResult, Self::Error> {
         // TODO: remove clone
         let binary_node = ctx.expression(node).as_binary().cloned().unwrap();
+        if matches!(
+            binary_node.operator,
+            BinaryOperator::Add | BinaryOperator::Sub | BinaryOperator::Mul | BinaryOperator::Div
+        ) {
+            return self.visit_arithmetic_binary(&binary_node, ctx);
+        }
         let lhs_felt_literal = matches!(ctx.expression(binary_node.lhs), ExprNode::Value(ValueNode::Felt(..) | ValueNode::IntLiteral(..)));
         let rhs_felt_literal = matches!(ctx.expression(binary_node.rhs), ExprNode::Value(ValueNode::Felt(..) | ValueNode::IntLiteral(..)));
         let (checked_lhs, checked_rhs) = if lhs_felt_literal && !rhs_felt_literal {
@@ -1398,21 +1418,11 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
             };
             let lhs_is_uint = shift_lhs_ty.uint_width().is_some();
             let expected = if lhs_is_uint && matches!(binary_node.operator, BinaryOperator::BitShl | BinaryOperator::BitShr) { U32_TYPE } else { lhs.ty() };
-            let rhs = if lhs_is_uint && expected == U32_TYPE {
-                match ctx.expression(binary_node.rhs).clone() {
-                    ExprNode::Value(ValueNode::IntLiteral(value, location)) if value <= u32::MAX as u64 => CheckedExprNode::Value(CheckedValueNode::Uint(
-                        std::array::from_fn(|i| if i == 0 { value as u32 } else { 0 }),
-                        UintWidth::U32,
-                        location,
-                    )),
-                    ExprNode::Value(ValueNode::Felt(value, location)) if ContextFelt::get_u64(&value) <= u32::MAX as u64 => CheckedExprNode::Value(CheckedValueNode::Uint(
-                        std::array::from_fn(|i| if i == 0 { ContextFelt::get_u64(&value) as u32 } else { 0 }),
-                        UintWidth::U32,
-                        location,
-                    )),
-                    _ => self.visit_expected(binary_node.rhs, expected, ctx)?,
-                }
-            } else { self.visit_expected(binary_node.rhs, expected, ctx)? };
+            let rhs = if lhs_is_uint {
+                self.visit_u32_rhs_expected(binary_node.rhs, expected, ctx)?
+            } else {
+                self.visit_expected(binary_node.rhs, expected, ctx)?
+            };
             (lhs, rhs)
         };
 
@@ -1499,6 +1509,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
                 target: self.program.exprs.alloc_item(checked_lhs.clone()),
                 field: eq_ident,
                 type_id: method_ty,
+                trait_ty: None,
                 location: binary_node.location,
             });
             let eq_call = CheckedExprNode::MemberCall(CheckedMemberCallNode {
@@ -1738,14 +1749,15 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
                             None
                         };
 
+                        let mut step_trait_ty = explicit_trait_ty;
                         for segment in path_node.segments.iter() {
                             let segment = segment.basic_target().ok_or(Error::InvalidPathSegment {
                                 location: segment.location(),
                                 segment: format!("{:?}", segment),
                             })?;
-                            root_type_id = self.find_member(root_type_id, None, Some(segment.location), segment, None, ctx)?;
+                            root_type_id = self.find_member(root_type_id, step_trait_ty.take(), Some(segment.location), segment, None, ctx)?;
                         }
-                        let trait_ty = explicit_trait_ty.or_else(|| {
+                        let trait_ty = step_trait_ty.or_else(|| {
                             self.visit_expr(call_node.callee, ctx)
                                 .ok()
                                 .and_then(|expr| expr.as_path().and_then(|path| path.trait_ty))
@@ -1892,14 +1904,19 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
         }
 
         let callee_expr_id = self.program.exprs.alloc_item(callee);
+        let rewritten_callee = self.rewrite_expr(callee_expr_id, ctx)?;
+        let resolved_return_ty = ctx.symbols[self.program[rewritten_callee].ty()]
+            .try_signature()
+            .map(|sig| sig.return_type)
+            .unwrap_or(signature.return_type);
         let checked_expr = CheckedExprNode::Call(CheckedCallNode {
-            callee: self.rewrite_expr(callee_expr_id, ctx)?,
+            callee: rewritten_callee,
             generic_parameters: generic_parameters
                 .into_iter()
                 .map(|generic_param| self.substitute_all(generic_param, ctx))
                 .collect::<Result<Vec<TypeId>>>()?,
             args: self.program.exprs.alloc_items(args),
-            type_id: self.substitute_all(signature.return_type, ctx)?,
+            type_id: self.substitute_all(resolved_return_ty, ctx)?,
             location: call_node.location,
         });
 
@@ -2003,6 +2020,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
             target: receiver,
             field: ctx.expression(call_node.callee).as_member_access().unwrap().field,
             type_id: callee_ty,
+            trait_ty: None,
             location: call_node.location,
         }));
         let generic_parameters = generic_parameters
@@ -2423,6 +2441,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
                         target: self.program.exprs.alloc_item(checked_lhs.clone()),
                         field: eq_ident,
                         type_id: method_ty,
+                        trait_ty: None,
                         location,
                     });
                     CheckedExprNode::MemberCall(CheckedMemberCallNode {
@@ -2461,12 +2480,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
         ctx.symbols.start_scope(ScopeKind::Impl);
         self.infcx.enter_context();
 
-        let mut checked_generic_parameters = Vec::new();
-        for generic_parameter in &impl_node.generic_parameters {
-            let checked_generic_parameter = self.typecheck_generic_parameter(generic_parameter, ctx)?;
-            let type_id = ctx.symbols.add_type_variable(ScopeKind::Impl, checked_generic_parameter)?;
-            checked_generic_parameters.push(type_id);
-        }
+        let checked_generic_parameters = self.typecheck_generic_parameters(&impl_node.generic_parameters, ScopeKind::Impl, ctx)?;
 
         let implementor_type_id = self.typecheck(&impl_node.ty, ctx)?;
         let implementor_poly_type_id = self.poly_of(implementor_type_id, ctx).unwrap();
@@ -2566,12 +2580,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
         ctx.symbols.enter_scope(ctx.symbols.type_scope_id(type_id));
         self.infcx.enter_context();
 
-        let mut checked_generic_parameters = Vec::with_capacity(trait_node.generic_parameters.len());
-        for generic_parameter in &trait_node.generic_parameters {
-            let checked_generic_parameter = self.typecheck_generic_parameter(generic_parameter, ctx)?;
-            let generic_type_id = ctx.symbols.add_type_variable(ScopeKind::Trait, checked_generic_parameter)?;
-            checked_generic_parameters.push(generic_type_id);
-        }
+        let checked_generic_parameters = self.typecheck_generic_parameters(&trait_node.generic_parameters, ScopeKind::Trait, ctx)?;
 
         let mut associated_types = IndexMap::new();
         for (name, associated_ty) in &trait_node.associated_types {
@@ -2644,12 +2653,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
         ctx.symbols.enter_scope(ctx.symbols.type_scope_id(type_id));
         self.infcx.enter_context();
 
-        let mut checked_generic_parameters = Vec::with_capacity(struct_node.generic_parameters.len());
-        for generic_parameter in struct_node.generic_parameters {
-            let checked_generic_parameter = self.typecheck_generic_parameter(&generic_parameter, ctx)?;
-            let generic_type_id = ctx.symbols.add_type_variable(ScopeKind::Struct, checked_generic_parameter)?;
-            checked_generic_parameters.push(generic_type_id);
-        }
+        let checked_generic_parameters = self.typecheck_generic_parameters(&struct_node.generic_parameters, ScopeKind::Struct, ctx)?;
 
         let mut fields = IndexMap::new();
         for (
@@ -2699,13 +2703,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
         let enum_node = ctx.definition(node).as_enum().cloned().unwrap();
         let current_scope_id = ctx.symbols.current_scope_id().unwrap();
 
-        let mut generic_parameters = Vec::new();
-
-        for generic_parameter in enum_node.generic_parameters {
-            let checked_generic_parameter = self.typecheck_generic_parameter(&generic_parameter, ctx)?;
-            let type_id = ctx.symbols.add_type_variable(ScopeKind::Enum, checked_generic_parameter)?;
-            generic_parameters.push(type_id);
-        }
+        let generic_parameters = self.typecheck_generic_parameters(&enum_node.generic_parameters, ScopeKind::Enum, ctx)?;
 
         let checked_enum = CheckedEnumNode {
             generic_parameters,
@@ -3227,12 +3225,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
         ctx.symbols.start_scope(ScopeKind::Impl);
         self.infcx.enter_context();
 
-        let mut checked_generic_parameters = Vec::new();
-        for generic_parameter in &trait_impl_node.generic_parameters {
-            let checked_generic_parameter = self.typecheck_generic_parameter(generic_parameter, ctx)?;
-            let type_id = ctx.symbols.add_type_variable(ScopeKind::Impl, checked_generic_parameter)?;
-            checked_generic_parameters.push(type_id);
-        }
+        let checked_generic_parameters = self.typecheck_generic_parameters(&trait_impl_node.generic_parameters, ScopeKind::Impl, ctx)?;
 
         let trait_type_id = self.typecheck(&trait_impl_node.trait_ty, ctx)?;
         let trait_poly_type_id = self.poly_of(trait_type_id, ctx).unwrap();
@@ -3361,6 +3354,10 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
             checked_methods.push(method_id);
         }
 
+        let active_assoc_types: IndexMap<IdentId, TypeId> = associated_types
+            .iter()
+            .map(|(ident, val)| (ident.id, val.type_id))
+            .collect();
         let checked_impl = CheckedTraitImplNode {
             associated_types,
             generic_parameters: checked_generic_parameters,
@@ -3380,30 +3377,41 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
 
         self.unchecked_checked.insert(node.into(), trait_impl_id.into());
 
-        for &function_id in trait_impl_node.body.iter().chain(generated_default_methods.iter()) {
-            ctx.push_node_id(NodeId::from(function_id));
-            self.infcx.enter_scope();
+        self.active_trait_impl_tys.push(ActiveTraitImplContext {
+            trait_ty: trait_type_id,
+            impl_ty: implementor_type_id,
+            associated_types: active_assoc_types,
+        });
+        let sig_res: Result<()> = (|| {
+            for &function_id in trait_impl_node.body.iter().chain(generated_default_methods.iter()) {
+                ctx.push_node_id(NodeId::from(function_id));
+                self.infcx.enter_scope();
 
-            self.typecheck_function_signature(function_id, ScopeKind::TraitMethod, ScopeKind::Trait, ctx)?;
+                let res = self.typecheck_function_signature(function_id, ScopeKind::TraitMethod, ScopeKind::Trait, ctx);
 
-            self.infcx.exit_scope();
-            ctx.pop_node_id();
-        }
+                self.infcx.exit_scope();
+                ctx.pop_node_id();
+                res?;
+            }
+            Ok(())
+        })();
+        self.active_trait_impl_tys.pop();
+        sig_res?;
 
         Ok(trait_impl_id)
     }
 }
 
 impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
-    /// `rhs.get()` when `get` takes only the receiver. Keyed `get` (maps) is not a value copy.
-    fn storage_ref_value_arg(
+    /// Returns `(get_method_ty, return_val_ty)` when `get` takes only `self` (rejects keyed map getters).
+    pub(crate) fn storage_ref_get_method(
         &mut self,
         rhs_ty: TypeId,
-        checked_rhs: &CheckedExprNode<F>,
+        location: Location,
         ctx: &mut TypeCheckerVisitorContext<F, C>,
-    ) -> Result<Option<(TypeId, CheckedExprNode<F>)>> {
-        let get_ident = Identifier::new(ctx.intern("get"), checked_rhs.location());
-        let get_method_ty = match self.find_member(rhs_ty, None, Some(checked_rhs.location()), get_ident, Some(&[rhs_ty]), ctx) {
+    ) -> Result<Option<(TypeId, TypeId)>> {
+        let get_ident = Identifier::new(ctx.intern("get"), location);
+        let get_method_ty = match self.find_member(rhs_ty, None, Some(location), get_ident, Some(&[rhs_ty]), ctx) {
             Ok(method_ty) => method_ty,
             Err(Error::UnresolvedMember { .. }) => return Ok(None),
             Err(err) => return Err(err),
@@ -3413,6 +3421,20 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
             return Ok(None);
         }
         let rhs_val_ty = self.substitute_all(get_signature.return_type, ctx)?;
+        Ok(Some((get_method_ty, rhs_val_ty)))
+    }
+
+    /// `rhs.get()` when `get` takes only the receiver. Keyed `get` (maps) is not a value copy.
+    pub(crate) fn storage_ref_value_arg(
+        &mut self,
+        rhs_ty: TypeId,
+        checked_rhs: &CheckedExprNode<F>,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> Result<Option<(TypeId, CheckedExprNode<F>)>> {
+        let Some((get_method_ty, rhs_val_ty)) = self.storage_ref_get_method(rhs_ty, checked_rhs.location(), ctx)? else {
+            return Ok(None);
+        };
+        let get_ident = Identifier::new(ctx.intern("get"), checked_rhs.location());
         let generic_parameters = ctx.symbols[get_method_ty]
             .generic_parameters()
             .into_iter()
@@ -3423,6 +3445,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
             target: rhs_expr,
             field: get_ident,
             type_id: get_method_ty,
+            trait_ty: None,
             location: checked_rhs.location(),
         }));
         let get_call = CheckedExprNode::MemberCall(CheckedMemberCallNode {
@@ -3462,6 +3485,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
             target: lhs_expr,
             field: method_ident,
             type_id: method_ty,
+            trait_ty: None,
             location,
         }));
         Ok(CheckedExprNode::MemberCall(CheckedMemberCallNode {
@@ -3517,7 +3541,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
         Ok(CheckedStmtNode::Expression(self.program.exprs.alloc_item(call)))
     }
 
-    fn is_storage_ref_type(&mut self, ty: TypeId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> Result<bool> {
+    pub(crate) fn is_storage_ref_type(&mut self, ty: TypeId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> Result<bool> {
         self.is_storage_ref_type_inner(ty, &mut HashSet::new(), ctx)
     }
 
@@ -3641,6 +3665,9 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
             implementer: ImplementerCtxt::new(),
             unchecked_checked: HashMap::new(),
             active_function_instantiations: HashSet::new(),
+            active_trait_impl_tys: Vec::new(),
+            prelude_imported_keys: HashSet::new(),
+            rewritten_var_tys: Vec::new(),
             _marker: std::marker::PhantomData,
         }
     }
@@ -3950,79 +3977,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
                     checked_generic_args.push(self.typecheck(generic_parameter, ctx)?);
                 }
 
-                match ctx.symbols[underlying_type_id].clone() {
-                    Type::Struct(checked_struct) => {
-                        if checked_struct.generic_parameters.len() != checked_generic_args.len() {
-                            return Err(Error::InvalidGenericArguments {
-                                location: checked_struct.location,
-                                expected: format!("{} generic parameters", checked_struct.generic_parameters.len()),
-                                found: format!("{}", checked_generic_args.len()),
-                            });
-                        }
-
-                        for (generic_param, generic_arg) in checked_struct.generic_parameters.iter().zip(checked_generic_args.iter()) {
-                            if !self.unify(*generic_param, *generic_arg, ctx) {
-                                return Err(Error::TypeMismatch {
-                                    location: location.clone(),
-                                    expected: vec![*generic_param],
-                                    found: *generic_arg,
-                                });
-                            }
-                        }
-
-                        self.substitute_all(underlying_type_id, ctx)?
-                    }
-
-                    Type::Array(checked_array) => {
-                        if checked_generic_args.len() != 2 {
-                            return Err(Error::InvalidGenericArguments {
-                                location: location.clone(),
-                                expected: format!("2 generic parameters",),
-                                found: format!("{}", checked_generic_args.len()),
-                            });
-                        }
-                        if !self.unify(checked_array.inner_ty, checked_generic_args[0], ctx) {
-                            return Err(Error::TypeMismatch {
-                                location: location.clone(),
-                                expected: vec![checked_array.inner_ty],
-                                found: checked_generic_args[0],
-                            });
-                        }
-                        if !self.unify(checked_array.size_ty, checked_generic_args[1], ctx) {
-                            return Err(Error::TypeMismatch {
-                                location: location.clone(),
-                                expected: vec![checked_array.size_ty],
-                                found: checked_generic_args[1],
-                            });
-                        }
-                        self.substitute_all(underlying_type_id, ctx)?
-                    }
-
-                    Type::Trait(checked_trait) => {
-                        for (generic_param, generic_arg) in checked_trait.generic_parameters.iter().zip(checked_generic_args.iter()) {
-                            if !self.unify(*generic_param, *generic_arg, ctx) {
-                                return Err(Error::TypeMismatch {
-                                    location: location.clone(),
-                                    expected: vec![*generic_param],
-                                    found: *generic_arg,
-                                });
-                            }
-                        }
-
-                        self.substitute_all(underlying_type_id, ctx)?
-                    }
-
-                    // e.g. a monomorphized function reference `id::<Felt>` used
-                    // as a value: parseable, but generic arguments only apply
-                    // to structs, arrays, and traits.
-                    _ => {
-                        return Err(Error::InvalidGenericArguments {
-                            location: location.clone(),
-                            expected: "generic arguments on a struct, array, or trait".to_string(),
-                            found: format!("a {:?}", ctx.symbols[underlying_type_id].kind()),
-                        });
-                    }
-                }
+                self.instantiate_generic_named_type(underlying_type_id, checked_generic_args, *location, ctx)?
             }
             UncheckedType::Array(inner_ty, size, location) => {
                 let underlying_type_id = ctx.symbols.get_type_id(Some(ctx.symbols.primitive_scope_id()), IdentId::TYPE_ARRAY).unwrap();
@@ -4093,6 +4048,178 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
         Ok(type_id)
     }
 
+    pub(crate) fn instantiate_generic_named_type(
+        &mut self,
+        underlying_type_id: TypeId,
+        checked_generic_args: Vec<TypeId>,
+        location: Location,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> Result<TypeId> {
+        self.infcx.enter_scope();
+        let res = match ctx.symbols[underlying_type_id].clone() {
+            Type::Struct(checked_struct) => {
+                if checked_struct.generic_parameters.len() != checked_generic_args.len() {
+                    Err(Error::InvalidGenericArguments {
+                        location: checked_struct.location,
+                        expected: format!("{} generic parameters", checked_struct.generic_parameters.len()),
+                        found: format!("{}", checked_generic_args.len()),
+                    })
+                } else {
+                    let mut mismatch = None;
+                    for (generic_param, generic_arg) in checked_struct.generic_parameters.iter().zip(checked_generic_args.iter()) {
+                        if !self.unify(*generic_param, *generic_arg, ctx) {
+                            mismatch = Some(Error::TypeMismatch {
+                                location,
+                                expected: vec![*generic_param],
+                                found: *generic_arg,
+                            });
+                            break;
+                        }
+                    }
+                    match mismatch {
+                        Some(err) => Err(err),
+                        None => self.substitute_all(underlying_type_id, ctx),
+                    }
+                }
+            }
+            Type::Array(checked_array) => {
+                if checked_generic_args.len() != 2 {
+                    Err(Error::InvalidGenericArguments {
+                        location,
+                        expected: "2 generic parameters".to_string(),
+                        found: format!("{}", checked_generic_args.len()),
+                    })
+                } else if !self.unify(checked_array.inner_ty, checked_generic_args[0], ctx) {
+                    Err(Error::TypeMismatch {
+                        location,
+                        expected: vec![checked_array.inner_ty],
+                        found: checked_generic_args[0],
+                    })
+                } else if !self.unify(checked_array.size_ty, checked_generic_args[1], ctx) {
+                    Err(Error::TypeMismatch {
+                        location,
+                        expected: vec![checked_array.size_ty],
+                        found: checked_generic_args[1],
+                    })
+                } else {
+                    self.substitute_all(underlying_type_id, ctx)
+                }
+            }
+            Type::Trait(checked_trait) => {
+                let mut mismatch = None;
+                for (generic_param, generic_arg) in checked_trait.generic_parameters.iter().zip(checked_generic_args.iter()) {
+                    if !self.unify(*generic_param, *generic_arg, ctx) {
+                        mismatch = Some(Error::TypeMismatch {
+                            location,
+                            expected: vec![*generic_param],
+                            found: *generic_arg,
+                        });
+                        break;
+                    }
+                }
+                match mismatch {
+                    Some(err) => Err(err),
+                    None => self.substitute_all(underlying_type_id, ctx),
+                }
+            }
+            _ => Err(Error::InvalidGenericArguments {
+                location,
+                expected: "generic arguments on a struct, array, or trait".to_string(),
+                found: format!("a {:?}", ctx.symbols[underlying_type_id].kind()),
+            }),
+        };
+        self.infcx.exit_scope();
+        res
+    }
+
+    fn validate_generic_constraints(&self, constraints: &[TypeId], location: Location, ctx: &TypeCheckerVisitorContext<F, C>) -> Result<()> {
+        if !(constraints.iter().all(|&c| ctx.symbols[c].is_trait())
+            || (constraints.len() == 1 && matches!(constraints[0], FELT_TYPE | BOOL_TYPE | U32_TYPE)))
+        {
+            return Err(Error::InvalidGenericConstraint { location });
+        }
+        Ok(())
+    }
+
+    /// Pre-declare every generic type variable before evaluating bounds so F-bounded
+    /// constraints like `T: Add<T>` can reference `T`, while resolving bound heads in the outer
+    /// scope so `trait T; fn f<T: T>` is never shadowed by the new `T`.
+    pub(crate) fn typecheck_generic_parameters<'a>(
+        &mut self,
+        generic_parameters: &'a [GenericParameter],
+        generic_scope_kind: ScopeKind,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> Result<Vec<TypeId>> {
+        enum BoundPlan<'a> {
+            Resolved(TypeId),
+            Generic {
+                head: TypeId,
+                args: &'a [UncheckedType],
+                location: Location,
+            },
+            Deferred(&'a UncheckedType),
+        }
+
+        let scope_id = ctx.symbols.current_scope_id().unwrap();
+        let mut bound_plans: Vec<Vec<BoundPlan<'a>>> = Vec::with_capacity(generic_parameters.len());
+
+        for generic_parameter in generic_parameters {
+            let mut plans = Vec::with_capacity(generic_parameter.constraints.len());
+            for constraint in &generic_parameter.constraints {
+                let plan = match constraint {
+                    UncheckedType::Generic(name, args, location) => {
+                        let head = ctx.symbols.get_type_id(None, name).ok_or(Error::UnresolvedType {
+                            location: *location,
+                            resolved_type: name.id,
+                        })?;
+                        BoundPlan::Generic {
+                            head,
+                            args: args.as_slice(),
+                            location: *location,
+                        }
+                    }
+                    UncheckedType::Basic(_) | UncheckedType::Const(..) | UncheckedType::Unknown => {
+                        BoundPlan::Resolved(self.typecheck(constraint, ctx)?)
+                    }
+                    other => BoundPlan::Deferred(other),
+                };
+                plans.push(plan);
+            }
+            bound_plans.push(plans);
+        }
+
+        let mut type_ids = Vec::with_capacity(generic_parameters.len());
+        for generic_parameter in generic_parameters {
+            let empty = CheckedGenericParameter::new(generic_parameter.name, vec![], scope_id, generic_parameter.location);
+            let type_id = ctx.symbols.add_type_variable(generic_scope_kind, empty)?;
+            type_ids.push(type_id);
+        }
+
+        for ((generic_parameter, plans), &type_id) in generic_parameters.iter().zip(bound_plans.into_iter()).zip(type_ids.iter()) {
+            let mut constraints = Vec::with_capacity(plans.len());
+            for plan in plans {
+                let constraint_ty = match plan {
+                    BoundPlan::Resolved(ty) => ty,
+                    BoundPlan::Generic { head, args, location } => {
+                        let checked_args = args.iter().map(|arg| self.typecheck(arg, ctx)).collect::<Result<Vec<TypeId>>>()?;
+                        self.instantiate_generic_named_type(head, checked_args, location, ctx)?
+                    }
+                    BoundPlan::Deferred(ty) => self.typecheck(ty, ctx)?,
+                };
+                constraints.push(constraint_ty);
+            }
+
+            self.validate_generic_constraints(&constraints, generic_parameter.location, ctx)?;
+
+            ctx.symbols.modify_type(type_id, |ty| {
+                ty.as_type_variable_mut().unwrap().constraints = constraints;
+                Ok(())
+            })?;
+        }
+
+        Ok(type_ids)
+    }
+
     fn typecheck_generic_parameter(&mut self, ty: &GenericParameter, ctx: &mut TypeCheckerVisitorContext<F, C>) -> Result<CheckedGenericParameter> {
         let mut constraints = Vec::with_capacity(ty.constraints.len());
         for constraint in &ty.constraints {
@@ -4100,11 +4227,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
             constraints.push(constraint);
         }
 
-        if !(constraints.iter().all(|&c| ctx.symbols[c].is_trait())
-            || (constraints.len() == 1 && matches!(constraints[0], FELT_TYPE | BOOL_TYPE | U32_TYPE)))
-        {
-            return Err(Error::InvalidGenericConstraint { location: ty.location });
-        }
+        self.validate_generic_constraints(&constraints, ty.location, ctx)?;
 
         Ok(CheckedGenericParameter {
             name: ty.name,
@@ -4117,9 +4240,23 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
     pub fn add_use(&mut self, use_path: &UseNode, ctx: &mut TypeCheckerVisitorContext<F, C>) -> StdResult<(), Error> {
         let type_ids = self.resolve_use(&use_path, ctx)?;
         let type_ids = type_ids.into_iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
+        let current_scope_id = ctx.symbols.current_scope_id().unwrap();
+        let is_std_prelude = use_path.kind.id == ctx.intern("std")
+            && use_path.segments.len() == 1
+            && use_path.segments[0].id == ctx.intern("prelude")
+            && use_path.target.is_none();
         for (mut key, type_id) in type_ids {
             key.visibility = use_path.visibility;
-            let _ = ctx.symbols.add_type_id(None, key.clone(), type_id);
+            if is_std_prelude {
+                if ctx.symbols.add_type_id(None, key.clone(), type_id).is_ok() {
+                    self.prelude_imported_keys.insert((current_scope_id, key));
+                }
+            } else if ctx.symbols.add_type_id(None, key.clone(), type_id).is_err()
+                && self.prelude_imported_keys.remove(&(current_scope_id, key.clone()))
+            {
+                // Explicit user imports always take precedence over injected `std::prelude::*` items.
+                ctx.symbols[current_scope_id].types.insert(key, type_id);
+            }
         }
         Ok(())
     }

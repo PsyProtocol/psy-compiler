@@ -24,6 +24,7 @@ const WASM_STD_FILES: &[(&str, &str)] = &[
     ("mem.psy", include_str!("../../psy-std/mem.psy")),
     ("storage.psy", include_str!("../../psy-std/storage.psy")),
     ("primitive.psy", include_str!("../../psy-std/primitive.psy")),
+    ("ops.psy", include_str!("../../psy-std/ops.psy")),
 ];
 
 #[derive(Debug)]
@@ -174,11 +175,13 @@ impl<'a, 'b, F: ContextFelt + From<u32>, C: DPNContext<F>> Parser<'a, 'b, F, C> 
                     location: Location::new(file_id, 0, 0),
                 }));
                 let definitions = &mut program.modules[module_id].data_mut().definitions;
-                definitions.insert(0, def_id);
+                // Push synthetic prelude after explicit user `use` imports so
+                // user imports take precedence over prelude symbols (e.g. `Add`).
+                definitions.push(def_id);
                 definitions.sort_by(|&a, &b| {
                     let a = &program.defs[a];
                     let b = &program.defs[b];
-                    b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Less)
+                    b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)
                 });
             }
         }

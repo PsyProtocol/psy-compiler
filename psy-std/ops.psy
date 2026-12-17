@@ -1,0 +1,159 @@
+pub trait Add<Rhs> {
+    pub type Output;
+    pub fn add(self: Self, rhs: Rhs) -> Self::Output;
+}
+
+pub trait Sub<Rhs> {
+    pub type Output;
+    pub fn sub(self: Self, rhs: Rhs) -> Self::Output;
+}
+
+pub trait Mul<Rhs> {
+    pub type Output;
+    pub fn mul(self: Self, rhs: Rhs) -> Self::Output;
+}
+
+pub trait Div<Rhs> {
+    pub type Output;
+    pub fn div(self: Self, rhs: Rhs) -> Self::Output;
+}
+
+impl Add<Felt> for Felt {
+    pub type Output = Felt;
+    pub fn add(self: Self, rhs: Felt) -> Self::Output {
+        return self + rhs;
+    }
+}
+
+impl Sub<Felt> for Felt {
+    pub type Output = Felt;
+    pub fn sub(self: Self, rhs: Felt) -> Self::Output {
+        return self - rhs;
+    }
+}
+
+impl Mul<Felt> for Felt {
+    pub type Output = Felt;
+    pub fn mul(self: Self, rhs: Felt) -> Self::Output {
+        return self * rhs;
+    }
+}
+
+impl Div<Felt> for Felt {
+    pub type Output = Felt;
+    pub fn div(self: Self, rhs: Felt) -> Self::Output {
+        return self / rhs;
+    }
+}
+
+impl Add<u32> for u32 {
+    pub type Output = u32;
+    pub fn add(self: Self, rhs: u32) -> Self::Output {
+        return self + rhs;
+    }
+}
+
+impl Sub<u32> for u32 {
+    pub type Output = u32;
+    pub fn sub(self: Self, rhs: u32) -> Self::Output {
+        return self - rhs;
+    }
+}
+
+impl Mul<u32> for u32 {
+    pub type Output = u32;
+    pub fn mul(self: Self, rhs: u32) -> Self::Output {
+        return self * rhs;
+    }
+}
+
+impl Div<u32> for u32 {
+    pub type Output = u32;
+    pub fn div(self: Self, rhs: u32) -> Self::Output {
+        return self / rhs;
+    }
+}
+
+impl Add<u64> for u64 {
+    pub type Output = u64;
+    pub fn add(self: Self, rhs: u64) -> Self::Output {
+        return self + rhs;
+    }
+}
+
+impl Sub<u64> for u64 {
+    pub type Output = u64;
+    pub fn sub(self: Self, rhs: u64) -> Self::Output {
+        return self - rhs;
+    }
+}
+
+impl Mul<u64> for u64 {
+    pub type Output = u64;
+    pub fn mul(self: Self, rhs: u64) -> Self::Output {
+        return self * rhs;
+    }
+}
+
+impl Div<u64> for u64 {
+    pub type Output = u64;
+    pub fn div(self: Self, rhs: u64) -> Self::Output {
+        return self / rhs;
+    }
+}
+
+impl Add<u128> for u128 {
+    pub type Output = u128;
+    pub fn add(self: Self, rhs: u128) -> Self::Output {
+        return self + rhs;
+    }
+}
+
+impl Sub<u128> for u128 {
+    pub type Output = u128;
+    pub fn sub(self: Self, rhs: u128) -> Self::Output {
+        return self - rhs;
+    }
+}
+
+impl Mul<u128> for u128 {
+    pub type Output = u128;
+    pub fn mul(self: Self, rhs: u128) -> Self::Output {
+        return self * rhs;
+    }
+}
+
+impl Div<u128> for u128 {
+    pub type Output = u128;
+    pub fn div(self: Self, rhs: u128) -> Self::Output {
+        return self / rhs;
+    }
+}
+
+impl Add<u256> for u256 {
+    pub type Output = u256;
+    pub fn add(self: Self, rhs: u256) -> Self::Output {
+        return self + rhs;
+    }
+}
+
+impl Sub<u256> for u256 {
+    pub type Output = u256;
+    pub fn sub(self: Self, rhs: u256) -> Self::Output {
+        return self - rhs;
+    }
+}
+
+impl Mul<u256> for u256 {
+    pub type Output = u256;
+    pub fn mul(self: Self, rhs: u256) -> Self::Output {
+        return self * rhs;
+    }
+}
+
+impl Div<u256> for u256 {
+    pub type Output = u256;
+    pub fn div(self: Self, rhs: u256) -> Self::Output {
+        return self / rhs;
+    }
+}

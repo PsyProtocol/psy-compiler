@@ -118,6 +118,46 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
 
                     let mut root_type_id = self.typecheck(ty, ctx)?;
                     let root_type_id_clone = root_type_id;
+                    let mut resolved_trait_ty = None;
+                    if path.segments.is_empty() {
+                        if let Some(active) = self.active_trait_impl_tys.last() {
+                            if root_type_id == active.impl_ty {
+                                if let Some(&assoc_ty) = active.associated_types.get(&path_target.id) {
+                                    let active_trait_ty = active.trait_ty;
+                                    if path.is_ty || ctx.symbols[assoc_ty].visibility().is_public() {
+                                        return Ok(CheckedPathNode::new(
+                                            None,
+                                            Some(root_type_id_clone),
+                                            Some(path_target.id),
+                                            path.clone(),
+                                            self.substitute_all(assoc_ty, ctx)?,
+                                            Some(self.substitute_all(active_trait_ty, ctx)?),
+                                            path.location,
+                                        ));
+                                    }
+                                    return Err(Error::MemberNotPublic {
+                                        location: path.location,
+                                        ty: root_type_id,
+                                        field: path_target.id,
+                                    });
+                                }
+                            }
+                        }
+
+                        if let Some(constraints) = ctx.symbols[root_type_id].as_type_variable().map(|tv| tv.constraints.clone()) {
+                            let matching_traits: Vec<TypeId> = constraints
+                                .into_iter()
+                                .filter(|&trait_type_id| {
+                                    let trait_scope_id = ctx.symbols[trait_type_id].scope_id();
+                                    ctx.symbols[trait_scope_id].types.get::<TypeKey>(&path_target.id.into()).is_some()
+                                })
+                                .collect();
+                            if matching_traits.len() == 1 {
+                                resolved_trait_ty = Some(self.substitute_all(matching_traits[0], ctx)?);
+                            }
+                        }
+                    }
+
                     for segment in path.segments.iter() {
                         let segment = segment.basic_target().ok_or(Error::InvalidPathSegment {
                             location: segment.location(),
@@ -125,14 +165,27 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
                         })?;
                         root_type_id = self.find_member(root_type_id, None, Some(segment.location), segment, None, ctx)?;
                     }
-                    let type_id = self.resolve_member_type(path, root_type_id, path_target.id, ctx)?;
+                    let type_id = if let Some(trait_ty) = resolved_trait_ty {
+                        let method_type_id =
+                            self.find_member(root_type_id, Some(trait_ty), Some(path.location), path_target.id, None, ctx)?;
+                        if !path.is_ty && !ctx.symbols[method_type_id].visibility().is_public() {
+                            return Err(Error::MemberNotPublic {
+                                location: path.location,
+                                ty: root_type_id,
+                                field: path_target.id,
+                            });
+                        }
+                        method_type_id
+                    } else {
+                        self.resolve_member_type(path, root_type_id, path_target.id, ctx)?
+                    };
                     return Ok(CheckedPathNode::new(
                         None,
                         Some(root_type_id_clone),
                         Some(path_target.id),
                         path.clone(),
                         self.substitute_all(type_id, ctx)?,
-                        None,
+                        resolved_trait_ty,
                         path.location,
                     ));
                 }
@@ -464,15 +517,40 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
         ctx: &mut TypeCheckerVisitorContext<F, C>,
     ) -> Result<TypeId> {
         let scope_id = ctx.symbols[module].scope_id;
+        if let UncheckedType::Generic(name, generic_parameters, location) = ty {
+            // Generic arguments live in the caller's lexical scope, not inside the target module.
+            let checked_generic_args = generic_parameters
+                .iter()
+                .map(|param| self.typecheck(param, ctx))
+                .collect::<Result<Vec<TypeId>>>()?;
+
+            ctx.symbols.enter_scope(scope_id);
+            let underlying = ctx.symbols.get_type_id(Some(scope_id), name);
+            ctx.symbols.exit_scope();
+
+            let underlying_type_id = underlying.ok_or(Error::UnresolvedType {
+                location: *location,
+                resolved_type: name.id,
+            })?;
+            if !ctx.symbols[underlying_type_id].visibility().is_public() {
+                return Err(Error::TypeNotPublic {
+                    location: path.location,
+                    ty: underlying_type_id,
+                });
+            }
+            return self.instantiate_generic_named_type(underlying_type_id, checked_generic_args, *location, ctx);
+        }
+
         ctx.symbols.enter_scope(scope_id);
-        let type_id = self.typecheck(ty, ctx)?;
+        let type_id = self.typecheck(ty, ctx);
+        ctx.symbols.exit_scope();
+        let type_id = type_id?;
         if !ctx.symbols[type_id].visibility().is_public() {
             return Err(Error::TypeNotPublic {
                 location: path.location,
                 ty: type_id,
             });
         }
-        ctx.symbols.exit_scope();
-        return Ok(type_id);
+        Ok(type_id)
     }
 }
