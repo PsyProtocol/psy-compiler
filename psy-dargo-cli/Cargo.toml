@@ -43,3 +43,5 @@ is_sync = [
 num-traits = { workspace = true }
 insta = { workspace = true }
 serial_test = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
