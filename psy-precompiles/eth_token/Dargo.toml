@@ -6,3 +6,4 @@ authors = [""]
 [dependencies]
 deposit_tree = { path = "../deposit_tree" }
 protocol_config = { path = "../protocol_config" }
+privacy_fingerprints = { path = "../privacy_fingerprints" }
