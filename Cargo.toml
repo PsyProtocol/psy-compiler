@@ -38,7 +38,7 @@ psy_prover = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "96ee9
 psy_common_circuit = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "96ee9270939c812533951e3c17dec9de1ba870c1", default-features = false }
 psy_dpn_circuit = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "96ee9270939c812533951e3c17dec9de1ba870c1", default-features = false }
 psy_ups_circuit = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "96ee9270939c812533951e3c17dec9de1ba870c1" }
-psy_network_circuit = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "96ee9270939c81253951e3c17dec9de1ba870c1" }
+psy_network_circuit = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "96ee9270939c812533951e3c17dec9de1ba870c1" }
 kvq = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "96ee9270939c812533951e3c17dec9de1ba870c1" }
 
 # Local compiler packages
