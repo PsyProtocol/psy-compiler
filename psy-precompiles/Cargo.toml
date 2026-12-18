@@ -7,23 +7,18 @@ homepage.workspace = true
 repository.workspace = true
 
 [dependencies]
-serde_json = { workspace = true }
-psy_vm = { workspace = true }
-tiny-keccak = { workspace = true }
 anyhow = { workspace = true }
+serde_json = { workspace = true }
+tiny-keccak = { workspace = true }
 zstd = { workspace = true }
 
-[build-dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
-anyhow = { workspace = true }
+[dev-dependencies]
 dargo = { workspace = true }
-psy-package = { workspace = true }
-psy-interpreter = { workspace = true }
-psy_data = { workspace = true }
-psy_config = { workspace = true }
 psy-abi = { workspace = true }
-minijinja = { workspace = true }
+psy-interpreter = { workspace = true }
+psy_config = { workspace = true }
+psy_vm = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

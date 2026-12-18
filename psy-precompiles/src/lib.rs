@@ -1,12 +1,17 @@
-// Include the generated precompile API - optimized for contract ID lookups
-include!(concat!(env!("OUT_DIR"), "/precompile_api.rs"));
+pub const TOKEN_CONTRACT_ID: u32 = 0;
+pub const PROTOCOL_CONFIG_CONTRACT_ID: u32 = 1;
+pub const DEPOSIT_TREE_CONTRACT_ID: u32 = 2;
+pub const WITHDRAWAL_TREE_CONTRACT_ID: u32 = 3;
+pub const USDT_TOKEN_CONTRACT_ID: u32 = 4;
+pub const FAUCET_CONTRACT_ID: u32 = 5;
+pub const ETH_TOKEN_CONTRACT_ID: u32 = 6;
 
-// Include the generated precompiled contract constants
-include!(concat!(env!("OUT_DIR"), "/precompiled_contracts.rs"));
+#[cfg(test)]
+mod test_precompile_loader;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{*, test_precompile_loader::*};
 
     use psy_vm::dpn::eval::executor::{ExecutionContext, InMemoryStateBackend, StateBackend, VmExecutor};
 
@@ -297,8 +302,7 @@ mod tests {
 
     #[test]
     fn protocol_config_artifact_and_abi_agree() {
-        let artifact: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/protocol_config.json"))).unwrap();
-        let abi: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/protocol_config.abi.json"))).unwrap();
+        let (artifact, abi) = compile_contract_artifact_and_abi("protocol_config");
         assert_eq!(artifact["state_tree_height"], 11);
         assert_eq!(abi["contract"]["state_tree_height"], 11);
         assert_eq!(artifact["abi"], abi);
@@ -1023,6 +1027,9 @@ mod tests {
     fn test_api_performance() {
         use std::time::Instant;
 
+        // Warm up one-time lazy compilation before benchmarking cached OnceLock lookups.
+        assert!(get_precompiled_contract_functions(0).is_some());
+
         let start = Instant::now();
 
         // These operations should be very fast since they use pre-computed lookups
@@ -1038,5 +1045,53 @@ mod tests {
         // These should be very fast - contract IDs use match statements,
         // function lookups use OnceLock for lazy loading
         assert!(elapsed.as_secs() < 1, "API calls should be very fast");
+    }
+
+    #[test]
+    fn token_usdt_and_eth_embed_synced_privacy_fingerprints() {
+        fn parse_limbs(src: &str, fn_name: &str) -> [u64; 4] {
+            let marker = format!("pub fn {fn_name}() -> Hash");
+            let rest = src.split_once(&marker).unwrap_or_else(|| panic!("missing {fn_name}")).1;
+            let body = rest.split('[').nth(1).unwrap().split(']').next().unwrap();
+            let limbs: Vec<u64> = body
+                .split(',')
+                .map(|part| part.trim().parse::<u64>().expect("valid u64 limb"))
+                .collect();
+            limbs.try_into().expect("expected 4 fingerprint limbs")
+        }
+
+        fn constant_values(def: &psy_vm::dpn::vm::def::DPNFunctionCircuitDefinition) -> std::collections::HashSet<u64> {
+            def.definitions
+                .iter()
+                .filter(|d| d.op_type == psy_vm::dpn::ops::op_types::DPNOpType::Constant)
+                .filter_map(|d| d.inputs.first().copied())
+                .collect()
+        }
+
+        let lib_psy = include_str!("../privacy_fingerprints/src/lib.psy");
+        let private_note_inclusion = parse_limbs(lib_psy, "private_note_inclusion_fingerprint");
+        let shield_deposit_claim = parse_limbs(lib_psy, "shield_deposit_claim_fingerprint");
+
+        for contract in ["token", "usdt_token", "eth_token"] {
+            let claim_deposit = get_precompiled_contract_function_by_name(contract, "claim_deposit")
+                .unwrap_or_else(|| panic!("missing {contract}::claim_deposit"));
+            let claim_constants = constant_values(claim_deposit);
+            for limb in shield_deposit_claim {
+                assert!(
+                    claim_constants.contains(&limb),
+                    "{contract}::claim_deposit missing shield_deposit_claim limb {limb}"
+                );
+            }
+
+            let private_claim = get_precompiled_contract_function_by_name(contract, "private_claim")
+                .unwrap_or_else(|| panic!("missing {contract}::private_claim"));
+            let private_constants = constant_values(private_claim);
+            for limb in private_note_inclusion {
+                assert!(
+                    private_constants.contains(&limb),
+                    "{contract}::private_claim missing private_note_inclusion limb {limb}"
+                );
+            }
+        }
     }
 }
