@@ -43,7 +43,6 @@ pub trait AstVisitor<F: Clone + From<u32>, C> {
         let res = match ctx.definition(def_id).node_type() {
             NodeType::FunctionDef => self.visit_function(def_id, ctx)?,
             NodeType::StructDef => self.visit_struct(def_id, ctx)?,
-            NodeType::EnumDef => self.visit_enum(def_id, ctx)?,
             NodeType::ImplDef => self.visit_impl(def_id, ctx)?,
             NodeType::TraitImplDef => self.visit_trait_impl(def_id, ctx)?,
             NodeType::TraitDef => self.visit_trait(def_id, ctx)?,
@@ -146,7 +145,6 @@ pub trait AstVisitor<F: Clone + From<u32>, C> {
     fn visit_trait(&mut self, node: DefId, ctx: &mut Self::Context) -> Result<Self::DefinitionResult, Self::Error>;
     fn visit_function(&mut self, node: DefId, ctx: &mut Self::Context) -> Result<Self::DefinitionResult, Self::Error>;
     fn visit_struct(&mut self, node: DefId, ctx: &mut Self::Context) -> Result<Self::DefinitionResult, Self::Error>;
-    fn visit_enum(&mut self, node: DefId, ctx: &mut Self::Context) -> Result<Self::DefinitionResult, Self::Error>;
     fn visit_if_expr(&mut self, node: ExprId, ctx: &mut Self::Context) -> std::result::Result<Self::ExprResult, Self::Error>;
     fn visit_type_alias(&mut self, node: DefId, ctx: &mut Self::Context) -> Result<Self::DefinitionResult, Self::Error>;
     fn visit_const(&mut self, node: DefId, ctx: &mut Self::Context) -> Result<Self::DefinitionResult, Self::Error>;

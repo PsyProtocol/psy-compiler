@@ -1,6 +1,5 @@
 mod array;
 mod r#const;
-mod r#enum;
 mod function;
 mod r#impl;
 mod r#struct;
@@ -12,7 +11,6 @@ use enum_as_inner::EnumAsInner;
 pub use function::*;
 use psy_ast::{IdentId, NodeInfo, NodeType, UseNode};
 pub use r#const::*;
-pub use r#enum::*;
 pub use r#impl::*;
 pub use r#struct::*;
 pub use r#trait::*;
@@ -26,7 +24,6 @@ pub type CheckedUseNode = UseNode;
 pub enum CheckedDefinitionNode {
     Function(CheckedFunctionNode),
     Struct(CheckedStructNode),
-    Enum(CheckedEnumNode),
     Impl(CheckedImplNode),
     TraitImpl(CheckedTraitImplNode),
     Trait(CheckedTraitNode),
@@ -40,7 +37,6 @@ impl CheckedDefinitionNode {
         match self {
             Self::Function(node) => node.name.id,
             Self::Struct(node) => node.name.id,
-            Self::Enum(node) => node.name.id,
             Self::Trait(node) => node.name.id,
             Self::TypeAlias(node) => node.name.id,
             Self::Const(node) => node.name.unwrap().id,
@@ -63,7 +59,6 @@ impl NodeInfo for CheckedDefinitionNode {
         match self {
             Self::Function(node) => node.node_type(),
             Self::Struct(node) => node.node_type(),
-            Self::Enum(node) => node.node_type(),
             Self::Impl(node) => node.node_type(),
             Self::TraitImpl(node) => node.node_type(),
             Self::Trait(node) => node.node_type(),
@@ -147,24 +142,6 @@ mod tests {
             comments: vec![comment()],
             location: Location::default(),
             type_id: TypeId(12),
-        }
-    }
-
-    fn enum_node() -> CheckedEnumNode {
-        let mut variant_fields = IndexMap::new();
-        variant_fields.insert(ident(4), field(TypeId(6)));
-        CheckedEnumNode {
-            name: ident(1),
-            generic_parameters: vec![TypeId(7)],
-            variants: vec![
-                CheckedEnumVariant::Basic(ident(2), TypeId(8)),
-                CheckedEnumVariant::Tuple(ident(3), vec![TypeId(9), TypeId(10)]),
-                CheckedEnumVariant::Struct(ident(4), variant_fields),
-            ],
-            scope_id: ScopeId(3),
-            visibility: Visibility::Public,
-            comments: vec![],
-            location: Location::default(),
         }
     }
 
@@ -268,7 +245,6 @@ mod tests {
     fn name_extracts_the_identifier_of_named_variants() {
         assert_eq!(CheckedDefinitionNode::Function(function_node()).name(), IdentId(1));
         assert_eq!(CheckedDefinitionNode::Struct(struct_node()).name(), IdentId(1));
-        assert_eq!(CheckedDefinitionNode::Enum(enum_node()).name(), IdentId(1));
         assert_eq!(CheckedDefinitionNode::Trait(trait_node()).name(), IdentId(1));
         assert_eq!(CheckedDefinitionNode::TypeAlias(type_alias_node()).name(), IdentId(1));
         assert_eq!(CheckedDefinitionNode::Const(const_node()).name(), IdentId(1));
@@ -298,14 +274,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "entered unreachable code")]
     fn type_id_panics_for_variants_without_a_type_id() {
-        let _ = CheckedDefinitionNode::Enum(enum_node()).type_id();
+        let _ = CheckedDefinitionNode::Impl(impl_node()).type_id();
     }
 
     #[test]
     fn node_type_reports_every_definition_kind() {
         assert_eq!(CheckedDefinitionNode::Function(function_node()).node_type(), NodeType::FunctionDef);
         assert_eq!(CheckedDefinitionNode::Struct(struct_node()).node_type(), NodeType::StructDef);
-        assert_eq!(CheckedDefinitionNode::Enum(enum_node()).node_type(), NodeType::EnumDef);
         assert_eq!(CheckedDefinitionNode::Impl(impl_node()).node_type(), NodeType::ImplDef);
         assert_eq!(CheckedDefinitionNode::TraitImpl(trait_impl_node()).node_type(), NodeType::TraitImplDef);
         assert_eq!(CheckedDefinitionNode::Trait(trait_node()).node_type(), NodeType::TraitDef);
@@ -320,8 +295,6 @@ mod tests {
         assert_eq!(function.clone(), function);
         let structure = struct_node();
         assert_eq!(structure.clone(), structure);
-        let enumeration = enum_node();
-        assert_eq!(enumeration.clone(), enumeration);
         let implementation = impl_node();
         assert_eq!(implementation.clone(), implementation);
         let trait_impl = trait_impl_node();

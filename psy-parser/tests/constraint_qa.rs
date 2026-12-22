@@ -1,5 +1,5 @@
 //! Deep QA for trait constraint parsing: single, multiple, struct, impl,
-//! enum, extern, associated types, duplicates, empty constraints, where
+//! extern, associated types, duplicates, empty constraints, where
 //! clauses, supertraits, and invalid constraint kinds.
 //!
 //! Covers the parser-level (parse_module) aspects of all 15 focus areas.
@@ -65,11 +65,6 @@ fn p01_single_constraint_fn() {
 #[test]
 fn p01b_single_constraint_struct() {
     accept("p01b", "trait T { fn m(self: Self) -> Felt; } struct S<T: T> { x: T }");
-}
-
-#[test]
-fn p01c_single_constraint_enum() {
-    accept("p01c", "trait T { fn m(self: Self) -> Felt; } enum E<T: T> { V(T) }");
 }
 
 #[test]

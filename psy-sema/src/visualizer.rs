@@ -1,8 +1,8 @@
 use itertools::Itertools;
-use psy_ast::{Comment, DefId, DefinitionNode, EnumVariant, ExprId, ExprNode, IdentId, StmtId, StmtNode, Visibility, VisitorContext};
+use psy_ast::{Comment, DefId, DefinitionNode, ExprId, ExprNode, IdentId, StmtId, StmtNode, Visibility, VisitorContext};
 use psy_vm::dpn::ops::context_trait::ContextFelt;
 
-use crate::{CheckedEnumNode, CheckedFunctionNode, CheckedStructNode, CheckedTraitNode, ScopeId, Type, TypeCheckerVisitorContext, TypeId, VarId, uint_ident};
+use crate::{CheckedFunctionNode, CheckedStructNode, CheckedTraitNode, ScopeId, Type, TypeCheckerVisitorContext, TypeId, VarId, uint_ident};
 
 macro_rules! writeln {
     ($fmt:expr, $($arg:tt)*) => {
@@ -136,10 +136,6 @@ impl<'a, F: Clone + From<u32> + ContextFelt, C> TypeCheckerVisitorVisualizerInne
             Type::Struct(CheckedStructNode { name, .. }) => {
                 let type_name = &self.context.ident(name);
                 write!(fmt, "struct {} ", type_name);
-            }
-            Type::Enum(CheckedEnumNode { name, .. }) => {
-                let type_name = &self.context.ident(name);
-                write!(fmt, "enum {} ", type_name);
             }
             Type::Trait(CheckedTraitNode { name, .. }) => {
                 let type_name = &self.context.ident(name);
@@ -503,36 +499,6 @@ impl<'a, F: Clone + From<u32> + ContextFelt, C> TypeCheckerVisitorVisualizerInne
                 self.write_comments(&node.comments, fmt);
                 fmt.dedent();
             }
-            DefinitionNode::Enum(node) => {
-                writeln!(fmt, "Enum");
-                fmt.indent();
-                writeln!(fmt, "Name: {:?}", node.name);
-                writeln!(fmt, "Visibility: {:?}", node.visibility);
-                writeln!(fmt, "Variants");
-                fmt.indent();
-                for variant in node.variants.iter() {
-                    match variant {
-                        EnumVariant::Basic(ident) => {
-                            writeln!(fmt, "Basic: {:?}", ident);
-                        }
-                        EnumVariant::Tuple(ident, types) => {
-                            writeln!(fmt, "Tuple: {:?} {:?}", ident, types);
-                        }
-                        EnumVariant::Struct(ident, fields) => {
-                            writeln!(fmt, "Struct: {:?}", ident);
-                            fmt.indent();
-                            for (field_name, field_value) in fields.iter() {
-                                writeln!(fmt, "{:?}: {:?}", field_name, field_value);
-                            }
-                            fmt.dedent();
-                        }
-                    }
-                }
-                fmt.dedent();
-                self.write_comments(&node.comments, fmt);
-                fmt.dedent();
-            }
-
             DefinitionNode::Impl(node) => {
                 writeln!(fmt, "Impl");
                 fmt.indent();
@@ -654,7 +620,6 @@ impl<'a, F: Clone + From<u32> + ContextFelt, C> TypeCheckerVisitorVisualizerInne
         let ty_indent_id = match &ty {
             Type::Unknown => IdentId::TYPE_UNKNOWN,
             Type::Struct(CheckedStructNode { name, .. }) => name.id,
-            Type::Enum(CheckedEnumNode { name, .. }) => name.id,
             Type::Function(CheckedFunctionNode { name, .. }) => name.id,
             Type::Trait(CheckedTraitNode { name, .. }) => name.id,
             Type::Const(node) => match node.name {

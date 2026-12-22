@@ -19,8 +19,6 @@ pub enum Token<'input> {
     KeywordFn,
     #[token("struct")]
     KeywordStruct,
-    #[token("enum")]
-    KeywordEnum,
     #[token("impl")]
     KeywordImpl,
     #[token("trait")]

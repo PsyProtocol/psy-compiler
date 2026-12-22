@@ -74,7 +74,7 @@ impl ExpectedToken {
     pub fn from_token<'src>(t: &psy_lexer::Token<'src>) -> Self {
         use psy_lexer::Token::*;
         match t {
-            KeywordConst | KeywordLet | KeywordMut | KeywordFn | KeywordStruct | KeywordEnum | KeywordImpl | KeywordTrait | KeywordReturn
+            KeywordConst | KeywordLet | KeywordMut | KeywordFn | KeywordStruct | KeywordImpl | KeywordTrait | KeywordReturn
             | KeywordMatch | KeywordIf | KeywordElse | KeywordWhile | KeywordFor | KeywordIn | KeywordWhere | KeywordAs | KeywordType
             | KeywordExtern | KeywordMod | KeywordUse | KeywordSelf | KeywordCrate | KeywordSuper | KeywordPub => {
                 Self::Keyword("keyword")

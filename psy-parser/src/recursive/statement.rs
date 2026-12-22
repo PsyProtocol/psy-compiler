@@ -220,7 +220,6 @@ where
             Some(Token::KeywordConst)
                 | Some(Token::KeywordFn)
                 | Some(Token::KeywordStruct)
-                | Some(Token::KeywordEnum)
                 | Some(Token::KeywordImpl)
                 | Some(Token::KeywordTrait)
                 | Some(Token::KeywordType)

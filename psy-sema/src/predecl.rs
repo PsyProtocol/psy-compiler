@@ -163,7 +163,6 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
             NodeType::StructDef => {
                 self.typecheck_struct_predecl(def_id, ctx)?;
             }
-            NodeType::EnumDef => {}
             NodeType::ImplDef => {}
             NodeType::TraitImplDef => {}
             NodeType::TraitDef => {
@@ -192,7 +191,6 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
             NodeType::StructDef => {
                 self.visit_struct(def_id, ctx)?;
             }
-            NodeType::EnumDef => {}
             NodeType::ImplDef => {
                 self.visit_impl(def_id, ctx)?;
             }
@@ -225,9 +223,6 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
                 self.infcx.exit_context();
             }
             NodeType::StructDef => {}
-            NodeType::EnumDef => {
-                self.visit_enum(def_id, ctx)?;
-            }
             NodeType::ImplDef => {
                 self.typecheck_impl_body(def_id, ctx)?;
             }

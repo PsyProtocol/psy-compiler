@@ -230,8 +230,7 @@ fn debug_definition_renders_every_definition_kind_in_the_program() {
 
 /// A second fixture exercising the grammar shapes SOURCE lacks: type
 /// aliases, associated types, match, tuples, tuple access, unary not, and
-/// else-if chains. (Enums are excluded: `visit_enum` is a stub that always
-/// rejects, so no checked enum nodes can exist.)
+/// else-if chains.
 const RICH_SOURCE: &str = r#"
 use std::prelude::*;
 

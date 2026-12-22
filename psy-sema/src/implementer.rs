@@ -219,7 +219,6 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
                     inner(tc, arr.inner_ty, target, visited, ctx) || inner(tc, arr.size_ty, target, visited, ctx)
                 }
                 crate::Type::Struct(s) => s.generic_parameters.into_iter().any(|p| inner(tc, p, target, visited, ctx)),
-                crate::Type::Enum(e) => e.generic_parameters.into_iter().any(|p| inner(tc, p, target, visited, ctx)),
                 crate::Type::Trait(t) => t.generic_parameters.into_iter().any(|p| inner(tc, p, target, visited, ctx)),
                 crate::Type::Tuple(elems) => elems.into_iter().any(|e| inner(tc, e, target, visited, ctx)),
                 crate::Type::Const(c) => inner(tc, c.ty, target, visited, ctx),

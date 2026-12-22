@@ -4,7 +4,7 @@ use psy_ast::{ExprId, IdentId, Identifier, Location, UintWidth, Visibility};
 use psy_common::define_arena_id;
 
 use crate::{
-    CheckedArrayNode, CheckedConstNode, CheckedEnumNode, CheckedFunctionNode, CheckedFunctionParameter, CheckedFunctionSignature,
+    CheckedArrayNode, CheckedConstNode, CheckedFunctionNode, CheckedFunctionParameter, CheckedFunctionSignature,
     CheckedGenericParameter, CheckedLambdaFunctionNode, CheckedStructNode, CheckedTraitNode, ConstId, ScopeId,
 };
 
@@ -83,7 +83,6 @@ pub enum Type {
     Uint(UintWidth),
     Array(CheckedArrayNode),
     Struct(CheckedStructNode),
-    Enum(CheckedEnumNode),
     Function(CheckedFunctionNode),
     Trait(CheckedTraitNode),
     Const(CheckedConstNode),
@@ -103,7 +102,6 @@ pub enum TypeKind {
     Uint(UintWidth),
     Array,
     Struct,
-    Enum,
     Tuple,
     Function,
     Trait,
@@ -193,9 +191,6 @@ impl Type {
             Type::Struct(CheckedStructNode {
                 name, generic_parameters, ..
             }) => (Some(name.id), None, generic_parameters.clone(), vec![], vec![], None),
-            Type::Enum(CheckedEnumNode {
-                name, generic_parameters, ..
-            }) => (Some(name.id), None, generic_parameters.clone(), vec![], vec![], None),
             Type::Tuple(elements) => (Some(IdentId::TYPE_TUPLE), None, vec![], vec![], elements.clone(), None),
             Type::Function(CheckedFunctionNode {
                 name,
@@ -245,13 +240,12 @@ impl Type {
     }
 
     // Note: return the outer scope id for Felt, Bool, all Uint widths, Const, TypeVariable
-    // but return the inner scope id for Array, Struct, Enum, Function, Trait
+    // but return the inner scope id for Array, Struct, Function, Trait
     pub fn scope_id(&self) -> ScopeId {
         match self {
             Type::Array(CheckedArrayNode { scope_id, .. }) => *scope_id,
             Type::Tuple(_) => ScopeId::primitive(),
             Type::Struct(CheckedStructNode { scope_id, .. }) => *scope_id,
-            Type::Enum(CheckedEnumNode { scope_id, .. }) => *scope_id,
             Type::Function(CheckedFunctionNode { scope_id, .. }) => *scope_id,
             Type::Trait(CheckedTraitNode { scope_id, .. }) => *scope_id,
             Type::Const(CheckedConstNode { scope_id, .. }) => *scope_id,
@@ -267,7 +261,6 @@ impl Type {
     pub fn visibility(&self) -> Visibility {
         match self {
             Type::Struct(CheckedStructNode { visibility, .. }) => *visibility,
-            Type::Enum(CheckedEnumNode { visibility, .. }) => *visibility,
             Type::Function(CheckedFunctionNode { visibility, .. }) => *visibility,
             Type::Trait(CheckedTraitNode { visibility, .. }) => *visibility,
             Type::Const(CheckedConstNode { visibility, .. }) => *visibility,
@@ -283,7 +276,6 @@ impl Type {
             Type::Bool => IdentId::TYPE_BOOL,
             Type::Uint(width) => uint_ident(*width),
             Type::Struct(CheckedStructNode { name, .. }) => name.id,
-            Type::Enum(CheckedEnumNode { name, .. }) => name.id,
             Type::Function(CheckedFunctionNode { name, .. }) => name.id,
             Type::Trait(CheckedTraitNode { name, .. }) => name.id,
             Type::Const(CheckedConstNode { name, .. }) => name.map(|n| n.id).unwrap_or(IdentId::TYPE_UNKNOWN),
@@ -306,7 +298,6 @@ impl Type {
     pub fn generic_parameters(&self) -> Vec<TypeId> {
         match self {
             Type::Struct(CheckedStructNode { generic_parameters, .. }) => generic_parameters.to_vec(),
-            Type::Enum(CheckedEnumNode { generic_parameters, .. }) => generic_parameters.to_vec(),
             Type::Function(CheckedFunctionNode { generic_parameters, .. }) => generic_parameters.to_vec(),
             Type::Trait(CheckedTraitNode { generic_parameters, .. }) => generic_parameters.to_vec(),
             Type::Array(CheckedArrayNode { inner_ty, size_ty: size, .. }) => {
@@ -346,7 +337,6 @@ impl Type {
             Type::Uint(width) => TypeKind::Uint(*width),
             Type::Array(_) => TypeKind::Array,
             Type::Struct(_) => TypeKind::Struct,
-            Type::Enum(_) => TypeKind::Enum,
             Type::Tuple(_) => TypeKind::Tuple,
             Type::Function(_) => TypeKind::Function,
             Type::Trait(_) => TypeKind::Trait,
@@ -366,7 +356,6 @@ impl Type {
             Type::Uint(_) => Location::default(),
             Type::Array(_) => Location::default(),
             Type::Struct(struct_node) => struct_node.location,
-            Type::Enum(enum_node) => enum_node.location,
             Type::Tuple(_) => Location::default(),
             Type::Function(function_node) => function_node.location,
             Type::Trait(trait_node) => trait_node.location,
@@ -397,18 +386,6 @@ mod tests {
 
     fn array() -> CheckedArrayNode {
         CheckedArrayNode { inner_ty: TypeId(5), size_ty: TypeId(6), scope_id: ScopeId(1) }
-    }
-
-    fn enumeration() -> CheckedEnumNode {
-        CheckedEnumNode {
-            name: ident(20),
-            generic_parameters: vec![TypeId(7)],
-            variants: vec![crate::CheckedEnumVariant::Basic(ident(21), TypeId(5))],
-            scope_id: ScopeId(2),
-            visibility: Visibility::Private,
-            comments: vec![],
-            location: located(10),
-        }
     }
 
     fn function() -> CheckedFunctionNode {
@@ -508,10 +485,6 @@ mod tests {
         assert_eq!(key.name, Some(IdentId(29)));
         assert_eq!(key.generic_parameters, vec![TypeId(11)]);
 
-        let key = Type::Enum(enumeration()).key();
-        assert_eq!(key.name, Some(IdentId(20)));
-        assert_eq!(key.generic_parameters, vec![TypeId(7)]);
-
         let key = Type::Tuple(vec![TypeId(5), TypeId(6)]).key();
         assert_eq!(key.name, Some(IdentId::TYPE_TUPLE));
         assert_eq!(key.parameters, vec![TypeId(5), TypeId(6)]);
@@ -576,7 +549,6 @@ mod tests {
         assert_eq!(Type::Array(array()).scope_id(), ScopeId(1));
         assert_eq!(Type::Tuple(vec![]).scope_id(), ScopeId::primitive());
         assert_eq!(Type::Struct(struct_node()).scope_id(), ScopeId(7));
-        assert_eq!(Type::Enum(enumeration()).scope_id(), ScopeId(2));
         assert_eq!(Type::Function(function()).scope_id(), ScopeId(3));
         assert_eq!(Type::Trait(trait_node()).scope_id(), ScopeId(5));
         assert_eq!(Type::Const(konst(true)).scope_id(), ScopeId(6));
@@ -599,7 +571,6 @@ mod tests {
     #[test]
     fn visibility_defaults_to_public_for_primitive_kinds() {
         assert_eq!(Type::Struct(struct_node()).visibility(), Visibility::Private);
-        assert_eq!(Type::Enum(enumeration()).visibility(), Visibility::Private);
         assert_eq!(Type::Function(function()).visibility(), Visibility::Private);
         assert_eq!(Type::Trait(trait_node()).visibility(), Visibility::Private);
         assert_eq!(Type::Const(konst(true)).visibility(), Visibility::Private);
@@ -618,7 +589,6 @@ mod tests {
         assert_eq!(Type::Array(array()).name(), IdentId::TYPE_ARRAY);
         assert_eq!(Type::Tuple(vec![]).name(), IdentId::TYPE_TUPLE);
         assert_eq!(Type::Struct(struct_node()).name(), IdentId(29));
-        assert_eq!(Type::Enum(enumeration()).name(), IdentId(20));
         assert_eq!(Type::Function(function()).name(), IdentId(22));
         assert_eq!(Type::Trait(trait_node()).name(), IdentId(26));
         assert_eq!(Type::Const(konst(true)).name(), IdentId(27));
@@ -639,10 +609,9 @@ mod tests {
     }
 
     #[test]
-    fn generic_parameters_cover_arrays_structs_enums_functions_and_traits() {
+    fn generic_parameters_cover_arrays_structs_functions_and_traits() {
         assert_eq!(Type::Array(array()).generic_parameters(), vec![TypeId(5), TypeId(6)]);
         assert_eq!(Type::Struct(struct_node()).generic_parameters(), vec![TypeId(11)]);
-        assert_eq!(Type::Enum(enumeration()).generic_parameters(), vec![TypeId(7)]);
         assert_eq!(Type::Function(function()).generic_parameters(), vec![TypeId(8)]);
         assert_eq!(Type::Trait(trait_node()).generic_parameters(), vec![TypeId(10)]);
         assert_eq!(Type::Felt.generic_parameters(), vec![]);
@@ -677,7 +646,6 @@ mod tests {
         assert_eq!(Type::Uint(UintWidth::U32).kind(), TypeKind::Uint(UintWidth::U32));
         assert_eq!(Type::Array(array()).kind(), TypeKind::Array);
         assert_eq!(Type::Struct(struct_node()).kind(), TypeKind::Struct);
-        assert_eq!(Type::Enum(enumeration()).kind(), TypeKind::Enum);
         assert_eq!(Type::Tuple(vec![]).kind(), TypeKind::Tuple);
         assert_eq!(Type::Function(function()).kind(), TypeKind::Function);
         assert_eq!(Type::Trait(trait_node()).kind(), TypeKind::Trait);
@@ -702,7 +670,6 @@ mod tests {
         );
 
         assert_eq!(Type::Struct(struct_node()).location(), located(60));
-        assert_eq!(Type::Enum(enumeration()).location(), located(10));
         assert_eq!(Type::Function(function()).location(), located(20));
         assert_eq!(Type::Trait(trait_node()).location(), located(40));
         assert_eq!(Type::LambdaFunction(lambda()).location(), located(30));

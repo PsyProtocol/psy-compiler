@@ -3168,10 +3168,6 @@ impl<'a, F: Clone + From<u32> + ContextFelt + 'static, C> AstVisitor<F, C> for S
         Ok(())
     }
 
-    fn visit_enum(&mut self, _node: DefId, ctx: &mut <StorageProcessor<'a> as AstVisitor<F, C>>::Context) -> Result<Self::StmtResult, Self::Error> {
-        Ok(())
-    }
-
     fn visit_intrinsic_expr(
         &mut self,
         _node: ExprId,
@@ -4242,16 +4238,6 @@ mod tests {
         let grid = ty_array(&mut ctx, "Felt", 2);
         let note = ty_basic(&mut ctx, "Felt");
         let storage = strukt(&mut ctx, "Wallet", vec![("grid", grid), ("note", note)], vec![storage_derive, contract]);
-        let enum_name = idn(&mut ctx, "Kind");
-        let variant = idn(&mut ctx, "A");
-        let enum_def = ctx.alloc_definition(DefinitionNode::Enum(EnumNode {
-            name: enum_name,
-            generic_parameters: vec![],
-            variants: vec![EnumVariant::Basic(variant)],
-            visibility: Visibility::Public,
-            comments: vec![],
-            location: loc(),
-        }));
         let wallet_ty = ty_basic(&mut ctx, "Wallet");
         let impl_def = ctx.alloc_definition(DefinitionNode::Impl(ImplNode {
             generic_parameters: vec![],
@@ -4326,7 +4312,6 @@ mod tests {
 
         for def_id in [
             use_def,
-            enum_def,
             impl_def,
             trait_impl_def,
             trait_def,

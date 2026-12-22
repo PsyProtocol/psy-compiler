@@ -338,21 +338,6 @@ fn main() {}
     );
 }
 
-/// Generic enum is REJECTED — enum typechecking is unimplemented in sema.
-/// `visit_enum` used to `todo!()` (a panic); it now reports `UnresolvedType`
-/// so callers get a proper diagnostic instead of a compiler crash.
-#[test]
-fn sema_generic_enum_panics_todo() {
-    expect_reject(
-        "sema_generic_enum_panics_todo",
-        r#"
-enum E<T> {}
-fn main() {}
-"#,
-        "UnresolvedType",
-    );
-}
-
 /// Generic function with parameter and return.
 #[test]
 fn sema_generic_fn_with_param_and_return() {

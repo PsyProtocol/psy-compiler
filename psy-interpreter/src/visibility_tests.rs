@@ -366,59 +366,6 @@ fn main() {
     );
 }
 
-// ---- (8c) enum visibility: `use` of a private enum is rejected (but see 8d) ----
-// A private enum imported via `use` is rejected with `ModuleNotPublic` ("E not a
-// public module") rather than `TypeNotPublic`, because the enum is not found in
-// the module's type table at resolver.rs:316 and falls through to the module
-// branch (resolver.rs:326-333). The outcome is correct (private stays private)
-// but, per (8d), this is the SAME import bug -- not a genuine visibility check.
-#[test]
-fn use_of_private_enum_rejected() {
-    expect_reject(
-        "use_of_private_enum_rejected",
-        r#"
-mod inner {
-    enum E {
-        A,
-    }
-}
-
-use inner::E;
-
-fn main() {}
-"#,
-        "module not public",
-    );
-}
-
-// ---- (8d) BUG: enums are not importable via `use` regardless of visibility ----
-// A PUBLIC enum imported via `use` is ALSO rejected with `ModuleNotPublic`
-// ("E not a public module"). resolve_use's type-table lookup (resolver.rs:316)
-// never finds enums, so it falls through to the module branch (resolver.rs:326)
-// and reports the enum as a non-public module. This means:
-//   * the private-enum rejection (8c) is NOT a visibility enforcement -- it is
-//     this same import bug surfacing identically for private and public enums;
-//   * enum visibility via `use` is effectively untested/unenforced today.
-// This test pins the current (defective) behavior so the bug is visible.
-#[test]
-fn use_of_public_enum_also_rejected_bug() {
-    expect_reject(
-        "use_of_public_enum_also_rejected_bug",
-        r#"
-mod inner {
-    pub enum E {
-        A,
-    }
-}
-
-use inner::E;
-
-fn main() {}
-"#,
-        "module not public",
-    );
-}
-
 // ---- (9) trait impl visibility: a private type's trait impl cannot be leveraged
 // publicly. The private struct itself cannot be imported via `use` ->
 // `TypeNotPublic` (resolver.rs:317), so the (public) trait method is never

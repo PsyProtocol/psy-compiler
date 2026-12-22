@@ -1789,12 +1789,12 @@ fn void_main_and_block_expressions_execute() {
 }
 
 // ---------------------------------------------------------------------------
-// Formatter grammar coverage: enums, traits, impls, type aliases, consts.
+// Formatter grammar coverage: traits, impls, type aliases, consts.
 //
 // `typecheck_*` pipelines format only the user module, so definition kinds
-// that appear nowhere else in test fixtures (enum struct/tuple variants,
-// trait associated types with constraints, impl blocks) never reach
-// psy-fmt. This suite parses and formats such a program directly.
+// that appear nowhere else in test fixtures (trait associated types with
+// constraints, impl blocks) never reach psy-fmt. This suite parses and formats
+// such a program directly.
 // ---------------------------------------------------------------------------
 
 /// Parses `source` (virtual single-file workspace) and returns the formatter
@@ -1843,15 +1843,11 @@ fn formatter_preserves_singleton_tuple_in_contract_method() {
 }
 
 #[test]
-fn formatter_renders_enums_traits_impls_and_aliases() {
+fn formatter_renders_traits_impls_and_aliases() {
     let output = format_source(
         r#"
-        pub enum Shape {
-            Point,
-            Rect(Felt, u32),
-            Circle {
-                pub radius: Felt,
-            },
+        pub struct Shape {
+            pub radius: Felt,
         }
 
         pub trait Describable<T> {
@@ -1885,12 +1881,8 @@ fn formatter_renders_enums_traits_impls_and_aliases() {
         "#,
     );
 
-    // Enum with all three variant kinds.
-    assert!(output.contains("enum Shape"), "missing enum:\n{output}");
-    assert!(output.contains("Point,"), "missing basic variant:\n{output}");
-    assert!(output.contains("Rect(Felt, u32)"), "missing tuple variant:\n{output}");
-    assert!(output.contains("Circle {"), "missing struct variant:\n{output}");
-    assert!(output.contains("radius: Felt"), "missing struct variant field:\n{output}");
+    assert!(output.contains("struct Shape"), "missing struct:\n{output}");
+    assert!(output.contains("radius: Felt"), "missing struct field:\n{output}");
 
     // Trait with associated types (constrained and plain) and a signature.
     assert!(output.contains("trait Describable<T>"), "missing trait:\n{output}");

@@ -3,7 +3,7 @@
 
 use indexmap::IndexMap;
 use psy_ast::{
-    AssociatedType, AssociatedTypeValue, AttrNode, Comment, ConstNode, DefinitionNode, EnumNode, EnumVariant, FunctionNode, FunctionParameter,
+    AssociatedType, AssociatedTypeValue, AttrNode, Comment, ConstNode, DefinitionNode, FunctionNode, FunctionParameter,
     IdentId, Identifier, ImplNode, ModuleNode, Qualifier, StructField, StructNode, TraitImplNode, TraitNode, TypeAliasNode, TypeQualifier,
     UncheckedType, UseNode, Visibility,
 };
@@ -47,7 +47,6 @@ where
             function
         }
         Some(Token::KeywordStruct) => parse_struct_definition(parser, comments, attrs, visibility, start)?,
-        Some(Token::KeywordEnum) if attrs.is_empty() => parse_enum_definition(parser, comments, visibility, start)?,
         Some(Token::KeywordImpl) => {
             if visibility == Visibility::Public {
                 return Err(unexpected_item(parser));
@@ -490,81 +489,6 @@ where
             location: parser.location(start, end),
         },
     ))
-}
-
-fn parse_enum_definition<'src, 'p, F, C>(
-    parser: &mut super::ModuleParser<'src, 'p, F, C>,
-    comments: Vec<Comment>,
-    visibility: Visibility,
-    start: usize,
-) -> Result<DefinitionNode>
-where
-    F: ContextFelt + From<u32>,
-    C: DPNContext<F>,
-{
-    parser.cursor.expect(&Token::KeywordEnum)?;
-    let name = parser.parse_identifier()?;
-    let generic_parameters = parser.parse_generic_parameters()?;
-    parser.cursor.expect(&Token::LBrace)?;
-    let variants = parse_enum_variants(parser)?;
-    let (_, end) = parser.cursor.expect(&Token::RBrace)?;
-
-    Ok(DefinitionNode::Enum(EnumNode {
-        name,
-        generic_parameters,
-        variants,
-        visibility,
-        comments,
-        location: parser.location(start, end),
-    }))
-}
-
-fn parse_enum_variants<'src, 'p, F, C>(parser: &mut super::ModuleParser<'src, 'p, F, C>) -> Result<Vec<EnumVariant>>
-where
-    F: ContextFelt + From<u32>,
-    C: DPNContext<F>,
-{
-    let mut variants = Vec::new();
-    if parser.cursor.at(&Token::RBrace) {
-        return Ok(variants);
-    }
-
-    loop {
-        variants.push(parse_enum_variant(parser)?);
-        if parser.cursor.eat(&Token::Comma).is_none() || parser.cursor.at(&Token::RBrace) {
-            break;
-        }
-    }
-    Ok(variants)
-}
-
-fn parse_enum_variant<'src, 'p, F, C>(parser: &mut super::ModuleParser<'src, 'p, F, C>) -> Result<EnumVariant>
-where
-    F: ContextFelt + From<u32>,
-    C: DPNContext<F>,
-{
-    let name = parser.parse_identifier()?;
-    if parser.cursor.eat(&Token::LParen).is_some() {
-        let mut members = Vec::new();
-        if !parser.cursor.at(&Token::RParen) {
-            loop {
-                members.push(parser.parse_path_ty()?);
-                if parser.cursor.eat(&Token::Comma).is_none() || parser.cursor.at(&Token::RParen) {
-                    break;
-                }
-            }
-        }
-        parser.cursor.expect(&Token::RParen)?;
-        return Ok(EnumVariant::Tuple(name, members));
-    }
-
-    if parser.cursor.eat(&Token::LBrace).is_some() {
-        let fields = parse_struct_fields(parser)?;
-        parser.cursor.expect(&Token::RBrace)?;
-        return Ok(EnumVariant::Struct(name, fields));
-    }
-
-    Ok(EnumVariant::Basic(name))
 }
 
 fn parse_impl_definition<'src, 'p, F, C>(

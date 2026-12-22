@@ -3020,38 +3020,6 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
     }
 
     #[instrument(level = "debug", skip_all)]
-    fn visit_enum(&mut self, node: DefId, ctx: &mut Self::Context) -> StdResult<Self::DefinitionResult, Self::Error> {
-        ctx.symbols.start_scope(ScopeKind::Enum);
-        self.infcx.enter_context();
-        // TODO: remove clone
-        let enum_node = ctx.definition(node).as_enum().cloned().unwrap();
-        let current_scope_id = ctx.symbols.current_scope_id().unwrap();
-
-        let generic_parameters = self.typecheck_generic_parameters(&enum_node.generic_parameters, ScopeKind::Enum, ctx)?;
-
-        let checked_enum = CheckedEnumNode {
-            generic_parameters,
-            name: enum_node.name,
-            variants: Vec::new(),
-            scope_id: current_scope_id,
-            visibility: enum_node.visibility,
-            comments: enum_node.comments,
-            location: enum_node.location,
-        };
-        let ty = Type::Enum(checked_enum.clone());
-        let type_id = ctx.symbols.add_type(ctx.symbols.parent_scope_id(), checked_enum.name, ty)?;
-
-        ctx.add_type_reference(type_id, enum_node.location, false);
-
-        self.infcx.exit_context();
-        ctx.symbols.end_scope();
-        Err(Error::UnresolvedType {
-            location: enum_node.location,
-            resolved_type: enum_node.name.id,
-        })
-    }
-
-    #[instrument(level = "debug", skip_all)]
     fn visit_expr(&mut self, expr_id: ExprId, ctx: &mut Self::Context) -> StdResult<Self::ExprResult, Self::Error> {
         ctx.push_node_id(NodeId::from(expr_id));
         self.infcx.enter_scope();
@@ -3086,7 +3054,6 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
         let res = match ctx.definition(def_id).node_type() {
             NodeType::FunctionDef => self.visit_function(def_id, ctx)?,
             NodeType::StructDef => self.visit_struct(def_id, ctx)?,
-            NodeType::EnumDef => self.visit_enum(def_id, ctx)?,
             NodeType::ImplDef => self.visit_impl(def_id, ctx)?,
             NodeType::TraitImplDef => {
                 let id = self.visit_trait_impl(def_id, ctx)?;

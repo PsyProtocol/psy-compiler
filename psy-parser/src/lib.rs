@@ -610,8 +610,9 @@ mod parse_edge_tests {
     #[test]
     fn attributes_and_enums_are_guarded_in_item_position() {
         fails("attribute before a module", "#[contract]\nmod m { }");
-        fails("attribute before an enum", "#[contract]\nenum E { A }");
-        ok("enum with basic tuple and struct variants", "pub enum E { A, B(u32), C { x: Felt } }");
+        err("enum declaration is rejected", "enum Foo { A, B }", "expected");
+        err("pub enum declaration is rejected", "pub enum E { A, B(u32), C { x: Felt } }", "expected");
+        fails("enum declaration in function body is rejected", "fn main() { enum Foo { A, B } }");
     }
 
     #[test]

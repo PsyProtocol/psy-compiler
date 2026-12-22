@@ -182,7 +182,6 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
                     s.generic_parameters.iter().any(|&param| self.occurs_in(needle, param, ctx, visiting))
                         || s.fields.values().any(|field| self.occurs_in(needle, field.ty, ctx, visiting))
                 }
-                Type::Enum(e) => e.generic_parameters.iter().any(|&param| self.occurs_in(needle, param, ctx, visiting)),
                 Type::Trait(t) => t.generic_parameters.iter().any(|&param| self.occurs_in(needle, param, ctx, visiting)),
                 Type::Const(c) => self.occurs_in(needle, c.ty, ctx, visiting),
                 Type::Function(f) => {

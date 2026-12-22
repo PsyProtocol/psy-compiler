@@ -74,7 +74,6 @@ pub enum ScopeKind {
     LambdaFunction,
     Struct,
     Array,
-    Enum,
     Impl,
     ImplMethod,
     Trait,

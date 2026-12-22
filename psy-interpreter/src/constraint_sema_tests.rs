@@ -936,20 +936,6 @@ fn main() { let foo = Foo { v: 42 }; let r = f::<Foo>(foo); }
     );
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// (J) Constraint on enum generic parameter
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// Enum declarations are currently rejected with a regular sema error.
-#[test]
-fn cj_enum_constraint_decl_rejected() {
-    expect_reject("cj_enum_constraint_decl_rejected", r#"
-trait T { fn m(self: Self) -> Felt; }
-enum E<T: T> { V(T) }
-fn main() {}
-"#, "unresolved type");
-}
-
 /// `T::Item` access on a constrained type variable where the trait has an
 /// associated type. Defends: find_associated_type on type variable with
 /// constraints (implementer.rs:328-340 fallthrough to associated type lookup).

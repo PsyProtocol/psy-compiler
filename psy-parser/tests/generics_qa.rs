@@ -3,7 +3,7 @@
 //! Covers all 12 focus areas from the QA assignment:
 //!  1. Turbofish call monomorphization in all positions
 //!  2. Generic struct literals (bare, turbofish, qualified)
-//!  3. Generic type declarations (fn, struct, enum)
+//!  3. Generic type declarations (fn, struct)
 //!  4. Generic path types (qualified, trait-cast)
 //!  5. Nested generics (deep, mixed turbofish + bare)
 //!  6. Generic constraints (single, multiple `+`)
@@ -167,7 +167,7 @@ fn t14_generic_struct_literal_multi_arg() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// (3) Generic type declarations — fn, struct, enum
+// (3) Generic type declarations — fn, struct
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
@@ -193,16 +193,6 @@ fn t21_generic_struct_declaration() {
 #[test]
 fn t21b_generic_struct_declaration_multi_param() {
     accept("t21b", "struct S<T, U> { x: T, y: U }");
-}
-
-#[test]
-fn t22_generic_enum_declaration() {
-    accept("t22", "enum E<T> { Variant(T) }");
-}
-
-#[test]
-fn t22b_generic_enum_declaration_multi_param() {
-    accept("t22b", "enum E<T, U> { A(T), B(U) }");
 }
 
 #[test]
@@ -335,11 +325,6 @@ fn t51b_mixed_constrained_unconstrained() {
 #[test]
 fn t52_generic_struct_with_constraint() {
     accept("t52", "struct S<T: Trait> { x: T }");
-}
-
-#[test]
-fn t53_generic_enum_with_constraint() {
-    accept("t53", "enum E<T: Trait> { V(T) }");
 }
 
 #[test]
@@ -536,11 +521,6 @@ fn t97_comparison_not_empty_generic() {
         !msg.contains("empty generic argument list"),
         "comparison a <> b must not report empty-generic: {msg}"
     );
-}
-
-#[test]
-fn t98_empty_generic_enum() {
-    reject_msg("t98", "enum E<> { V }", "empty generic parameter list");
 }
 
 #[test]

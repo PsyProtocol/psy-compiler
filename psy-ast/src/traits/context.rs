@@ -73,7 +73,6 @@ pub enum NodeType {
     ForStmt,
     FunctionDef,
     StructDef,
-    EnumDef,
     ImplDef,
     TraitImplDef,
     TraitDef,
