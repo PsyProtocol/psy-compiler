@@ -124,12 +124,12 @@ impl<'a, 'b, F: ContextFelt + From<u32>, C: DPNContext<F>> Parser<'a, 'b, F, C> 
             };
 
             for (dep_module, visibility, _location) in module.modules.iter().rev() {
-                let dep_path = resolve_module_path(program, dep_module.id, &current_path).unwrap();
+                let dep_path = resolve_module_path(program, dep_module.id, &current_path).ok_or(Error::InvalidModuleName)?;
                 module_stack.push((false, dep_path, Some(module_id), *visibility, dep_module.location));
             }
 
             for inline_module in module.inline_modules.iter().rev() {
-                let dep_path = resolve_module_path(program, inline_module.name, &current_path).unwrap();
+                let dep_path = resolve_module_path(program, inline_module.name, &current_path).ok_or(Error::InvalidModuleName)?;
                 module_stack.push((
                     true,
                     dep_path.clone(),

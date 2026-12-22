@@ -35,6 +35,8 @@ pub enum Error {
     },
     #[error("unsupported syntax: {feature}")]
     UnsupportedSyntax { feature: String, location: Location },
+    #[error("duplicate field `{name}`")]
+    DuplicateField { name: String, location: Location },
     #[error("lexical error")]
     LexicalError { location: Location },
 }

@@ -449,6 +449,12 @@ where
             break;
         }
         let (name, field) = parse_struct_field(parser, comments)?;
+        if fields.contains_key(&name) {
+            return Err(Error::DuplicateField {
+                name: parser.program[name.id].0.to_string(),
+                location: name.location,
+            });
+        }
         fields.insert(name, field);
         if parser.cursor.eat(&Token::Comma).is_none() || parser.cursor.at(&Token::RBrace) {
             break;

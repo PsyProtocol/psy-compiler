@@ -258,6 +258,7 @@ where
         let scrutinee = self.alloc_expr(scrutinee);
         self.cursor.expect(&Token::LBrace)?;
         let mut arms = Vec::new();
+        let mut seen_wildcard = false;
 
         while !self.cursor.at(&Token::RBrace) {
             self.cursor.take_leading_comments();
@@ -265,7 +266,14 @@ where
                 break;
             }
             let arm_start = self.cursor.peek_start();
+            if seen_wildcard {
+                return Err(Error::UnsupportedSyntax {
+                    feature: "match arm after wildcard `_` (wildcard must be last)".to_string(),
+                    location: self.location(arm_start, arm_start.saturating_add(1)),
+                });
+            }
             let pattern = if let Some((pattern_start, pattern_end)) = self.cursor.eat(&Token::Placeholder) {
+                seen_wildcard = true;
                 MatchPattern::PlaceHolder(self.location(pattern_start, pattern_end))
             } else {
                 let pattern_start = self.cursor.peek_start();
@@ -704,6 +712,12 @@ where
             } else {
                 self.alloc_expr(ExprNode::Path(PathNode::from_target(UncheckedType::Basic(field))))
             };
+            if fields.contains_key(&field) {
+                return Err(Error::DuplicateField {
+                    name: self.program[field.id].0.to_string(),
+                    location: field.location,
+                });
+            }
             fields.insert(field, value);
             if self.cursor.eat(&Token::Comma).is_none() {
                 break;
