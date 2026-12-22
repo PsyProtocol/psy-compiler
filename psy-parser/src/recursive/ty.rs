@@ -494,3 +494,87 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use psy_ast::{ConstValue, IdentId, Identifier, Location, Program, UncheckedType, Visibility};
+    use psy_common::FileId;
+    use psy_vm::dpn::ops::{exec_context::QExecContext, sym_felt::SymFeltRef};
+
+    use super::super::{ModuleParser, ParseModuleInput};
+    use crate::error::Error;
+
+    fn with_parser<T>(
+        src: &str,
+        f: impl for<'a, 'b> FnOnce(&mut ModuleParser<'a, 'b, SymFeltRef, QExecContext>) -> T,
+    ) -> T {
+        let mut program = Program::new();
+        let mut ctx = QExecContext::new();
+        let mut parser = ModuleParser::new(
+            ParseModuleInput {
+                source: src,
+                file_id: FileId(0),
+                module_name: Identifier::new(IdentId::STD, Location::default()),
+                visibility: Visibility::Public,
+            },
+            &mut program,
+            &mut ctx,
+        )
+        .unwrap();
+        f(&mut parser)
+    }
+
+    #[test]
+    fn type_parsers_cover_basics_arrays_tuples_fns_const_args_and_trait_casts() {
+        for (src, expected) in [
+            ("Felt", IdentId::TYPE_FELT),
+            ("bool", IdentId::TYPE_BOOL),
+            ("u32", IdentId::TYPE_U32),
+            ("u64", IdentId::TYPE_U64),
+            ("u128", IdentId::TYPE_U128),
+            ("u256", IdentId::TYPE_U256),
+            ("Self", IdentId::TYPE_SELF),
+        ] {
+            let parsed = with_parser(src, |p| p.parse_path_ty().unwrap());
+            assert!(matches!(parsed, UncheckedType::Basic(id) if id.id == expected), "{src}: {parsed:?}");
+            let cparsed = with_parser(src, |p| p.parse_const_type().unwrap());
+            assert!(matches!(cparsed, UncheckedType::Basic(id) if id.id == expected), "const {src}: {cparsed:?}");
+        }
+
+        assert!(matches!(with_parser("MyTy", |p| p.parse_const_type().unwrap()), UncheckedType::Basic(_)));
+        assert!(matches!(with_parser("[Felt; 4]", |p| p.parse_const_type().unwrap()), UncheckedType::Array(_, ConstValue::Felt(4), _)));
+        assert!(matches!(with_parser("[Felt; N]", |p| p.parse_path_ty().unwrap()), UncheckedType::Generic(id, _, _) if id.id == IdentId::TYPE_ARRAY));
+        assert!(matches!(with_parser("fn()", |p| p.parse_path_ty().unwrap()), UncheckedType::FunctionSignature(sig, _) if sig.parameters.is_empty() && sig.return_type.is_none()));
+        assert!(matches!(with_parser("fn(Felt, bool) -> u32", |p| p.parse_path_ty().unwrap()), UncheckedType::FunctionSignature(sig, _) if sig.parameters.len() == 2 && sig.return_type.is_some()));
+        assert!(matches!(with_parser("m::<T>::Out", |p| p.parse_path_ty().unwrap()), UncheckedType::Path(_)));
+        assert!(matches!(with_parser("m::<1, 2u32, true>", |p| p.parse_path_ty().unwrap()), UncheckedType::Generic(_, args, _) if args.len() == 3));
+        assert!(matches!(with_parser("<T as Trait>::Item", |p| p.parse_path_ty().unwrap()), UncheckedType::Path(p) if matches!(p.root, Some(UncheckedType::TraitCast(_, _, _)))));
+        assert!(matches!(with_parser("<T>", |p| p.parse_basic_ident_or_generic_ty().unwrap()), UncheckedType::Basic(_)));
+        assert!(matches!(with_parser("self", |p| p.parse_identifier_or_self().unwrap()), id if id.id == IdentId::SELF));
+        assert!(with_parser("foo", |p| p.parse_identifier_or_self()).is_ok());
+        assert!(with_parser("123", |p| p.parse_identifier()).is_err());
+        assert!(with_parser("< /* c */ Felt /* c */ , /* c */ >", |p| { p.cursor.advance(); p.parse_generic_args() }).is_ok());
+        assert!(with_parser("<T: A + B>", |p| p.parse_generic_parameters()).is_ok_and(|v| v.len() == 1 && v[0].constraints.len() == 2));
+    }
+
+    #[test]
+    fn type_parsers_reject_malformed_inputs_and_non_ident_generic_segments() {
+        assert!(with_parser("123", |p| p.parse_path_ty()).is_err());
+        assert!(with_parser("[Felt; true]", |p| p.parse_path_ty()).is_err());
+        assert!(matches!(
+            with_parser("<>", |p| { p.cursor.advance(); p.parse_generic_args() }),
+            Err(Error::UnsupportedSyntax { .. })
+        ));
+        assert!(with_parser("<Felt", |p| { p.cursor.advance(); p.parse_generic_args() }).is_err());
+        assert!(matches!(
+            with_parser("<>", |p| p.parse_generic_parameters()),
+            Err(Error::UnsupportedSyntax { .. })
+        ));
+        assert!(with_parser("<T", |p| p.parse_generic_parameters()).is_err());
+        let non_ident = UncheckedType::Tuple(vec![], Location::default());
+        assert!(matches!(
+            with_parser("", |p| p.apply_generic_args(&non_ident, vec![])),
+            Err(Error::UnsupportedSyntax { .. })
+        ));
+    }
+}

@@ -409,17 +409,13 @@ mod tests {
         let get_asset = get_precompiled_contract_function_by_name("protocol_config", "get_asset").unwrap();
         let faucet = get_precompiled_contract_function_by_name("faucet", "faucet");
 
-        if let Some(mint_func) = mint {
-            println!("Found mint function with method_id: {}", mint_func.method_id);
-            assert_eq!(mint_func.name, "mint");
-        }
+        let mint_func = mint.expect("missing token::mint");
+        assert_eq!(mint_func.name, "mint");
 
         assert_eq!(get_asset.name, "get_asset");
 
-        if let Some(faucet_func) = faucet {
-            println!("Found faucet function with method_id: {}", faucet_func.method_id);
-            assert_eq!(faucet_func.name, "faucet");
-        }
+        let faucet_func = faucet.expect("missing faucet::faucet");
+        assert_eq!(faucet_func.name, "faucet");
 
         // Test non-existent function
         let nonexistent = get_precompiled_contract_function_by_name("token", "nonexistent_method");
@@ -447,18 +443,15 @@ mod tests {
 
         assert!(config_methods.contains(&"schedule".to_string()));
 
-        if !usdt_methods.is_empty() {
-            assert!(!usdt_methods.contains(&"mint".to_string()));
-        }
+        assert!(!usdt_methods.is_empty(), "usdt_token methods must be compiled");
+        assert!(!usdt_methods.contains(&"mint".to_string()));
 
-        if !token_methods.is_empty() {
-            assert!(token_methods.contains(&"mint".to_string()));
-            assert!(!token_methods.contains(&"claim_pow_rewards".to_string()));
-        }
+        assert!(!token_methods.is_empty(), "token methods must be compiled");
+        assert!(token_methods.contains(&"mint".to_string()));
+        assert!(!token_methods.contains(&"claim_pow_rewards".to_string()));
 
-        if !faucet_methods.is_empty() {
-            assert!(faucet_methods.contains(&"faucet".to_string()));
-        }
+        assert!(!faucet_methods.is_empty(), "faucet methods must be compiled");
+        assert!(faucet_methods.contains(&"faucet".to_string()));
 
         let withdrawal_methods = list_contract_methods("withdrawal_tree");
         assert!(!withdrawal_methods.contains(&"set_chain_root".to_string()));
@@ -671,6 +664,7 @@ mod tests {
         const DEPOSIT_CID: u64 = 2;
         const TOKEN_CID: u64 = 0;
         const USDT_CID: u64 = 4;
+        const ETH_CID: u64 = 6;
 
         let make_ctx = |user_id: u64, contract_id: u64| ExecutionContext {
             user_id,
@@ -864,7 +858,7 @@ mod tests {
             res.failure.unwrap().message
         };
 
-        for (name, cid) in [("token", TOKEN_CID), ("usdt_token", USDT_CID)] {
+        for (name, cid) in [("token", TOKEN_CID), ("usdt_token", USDT_CID), ("eth_token", ETH_CID)] {
             assert_eq!(claim_error(name, cid, [0; 8]), "deposit root cannot be zero");
             assert_eq!(claim_error(name, cid, root_for(1)), "deposit root is not known");
             let known_msg = claim_error(name, cid, root_for(9));
@@ -1478,5 +1472,828 @@ mod tests {
         let ok = vm.execute(mint, &make_ctx(custom_deployer, custom_cid), &[50]).unwrap();
         assert!(ok.success, "custom token deployer must still be able to mint: {:?}", ok.failure);
         assert_eq!(vm.apply_writes_to_state().get_contract_slot(custom_deployer, custom_cid, 0).unwrap(), 50);
+    }
+
+    fn make_exec_ctx(user_id: u64, contract_id: u64, checkpoint_id: u64, session_proof_tree_root: [u64; 4]) -> ExecutionContext {
+        ExecutionContext {
+            user_id,
+            contract_id,
+            caller_contract_id: contract_id,
+            checkpoint_id,
+            nonce: 0,
+            start_session_user_balance: 0,
+            user_public_key_hash: [0; 4],
+            session_proof_tree_root,
+            transaction_log: Vec::new(),
+            transaction_stack_hash: [0; 4],
+        }
+    }
+
+    fn poseidon_pair(left: [u64; 4], right: [u64; 4]) -> [u64; 4] {
+        use psy_vm::dpn::{
+            eval::{cache::SimpleEvalCache, simple::DummyContextEvalInput, traits::ContextEval},
+            ops::{op_types::DPNOpType, sym_felt::{SymFeltRef, SymFeltRefValue}, sym_felt_store::SymFeltStore},
+        };
+        let mut store = SymFeltStore::new();
+        let mut inputs = Vec::with_capacity(8);
+        inputs.extend(left.iter().copied().map(SymFeltRef::new_constant));
+        inputs.extend(right.iter().copied().map(SymFeltRef::new_constant));
+        let node = store.insert(SymFeltRefValue {
+            op_type: DPNOpType::HashTwoToOne,
+            const_param: 0,
+            inputs,
+        });
+        let out = store.resolve_array_ref_cached(node, &DummyContextEvalInput::new(vec![]), &mut SimpleEvalCache::new());
+        out.as_slice().try_into().unwrap()
+    }
+
+    fn merkle_root_16(leaf: [u64; 4], siblings: &[[u64; 4]; 16], index: u64) -> [u64; 4] {
+        let mut current = leaf;
+        for (level, sibling) in siblings.iter().enumerate() {
+            if (index >> level) & 1 == 0 {
+                current = poseidon_pair(current, *sibling);
+            } else {
+                current = poseidon_pair(*sibling, current);
+            }
+        }
+        current
+    }
+
+    fn parse_fingerprint_limbs(fn_name: &str) -> [u64; 4] {
+        let src = include_str!("../privacy_fingerprints/src/lib.psy");
+        let marker = format!("pub fn {fn_name}() -> Hash");
+        let rest = src.split_once(&marker).unwrap_or_else(|| panic!("missing {fn_name}")).1;
+        let body = rest.split('[').nth(1).unwrap().split(']').next().unwrap();
+        let limbs: Vec<u64> = body
+            .split(',')
+            .map(|part| part.trim().parse::<u64>().expect("valid u64 limb"))
+            .collect();
+        limbs.try_into().expect("expected 4 fingerprint limbs")
+    }
+
+    fn exec_precompile(
+        state: &InMemoryStateBackend,
+        contract: &str,
+        method: &str,
+        ctx: &ExecutionContext,
+        inputs: &[u64],
+    ) -> (psy_vm::dpn::eval::executor::ExecutionResult, InMemoryStateBackend) {
+        let def = get_precompiled_contract_function_by_name(contract, method)
+            .unwrap_or_else(|| panic!("missing {contract}::{method}"));
+        let mut vm = VmExecutor::new(state.clone());
+        let res = vm.execute(def, ctx, inputs).unwrap();
+        let next = if res.success {
+            vm.apply_writes_to_state()
+        } else {
+            state.clone()
+        };
+        (res, next)
+    }
+
+    fn resolve_def_const(def: &psy_vm::dpn::vm::def::DPNFunctionCircuitDefinition, encoded_id: u64) -> Option<u64> {
+        use psy_vm::dpn::ops::op_types::{decode_indexed_op_id, DPNOpType};
+        let (dt, idx) = decode_indexed_op_id(encoded_id);
+        let var = def.definitions.iter().find(|d| d.data_type == dt && d.index == idx)?;
+        if var.op_type == DPNOpType::Constant {
+            var.inputs.first().copied()
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn faucet_deferred_call_matches_token_transfer_and_enforces_window_and_amount_bounds() {
+        use psy_vm::dpn::ops::state_cmd::data::DPNStateCmd;
+
+        let faucet_def = get_precompiled_contract_function_by_name("faucet", "faucet").unwrap();
+        let token_transfer = get_precompiled_contract_function_by_name("token", "transfer").unwrap();
+        assert_eq!(token_transfer.method_id, 2_789_897_329);
+
+        let deferred: Vec<_> = faucet_def
+            .state_commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DPNStateCmd::InvokeExternalContractFunctionDeferred(call) => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(resolve_def_const(faucet_def, deferred[0].contract_id), Some(TOKEN_CONTRACT_ID as u64));
+        assert_eq!(resolve_def_const(faucet_def, deferred[0].method_id), Some(token_transfer.method_id as u64));
+
+        const MAX_AMOUNT: u64 = 1_000_000_000_000;
+        const WINDOW_SIZE: u64 = 120;
+        const FAUCET_CID: u64 = FAUCET_CONTRACT_ID as u64;
+        let caller = 7u64;
+        let recipient = 42u64;
+        let state = InMemoryStateBackend::new();
+
+        let (zero_res, after_zero) = exec_precompile(
+            &state,
+            "faucet",
+            "faucet",
+            &make_exec_ctx(caller, FAUCET_CID, 10, [0; 4]),
+            &[recipient, 0],
+        );
+        assert!(zero_res.success, "zero faucet claim failed: {:?}", zero_res.failure);
+        assert_eq!(zero_res.op_counts.external_call_ops, 1);
+        assert_eq!(after_zero.get_contract_slot(caller, FAUCET_CID, 2 * recipient).unwrap(), 10);
+        assert_eq!(after_zero.get_contract_slot(caller, FAUCET_CID, 2 * recipient + 1).unwrap(), 0);
+
+        let (over_res, _) = exec_precompile(
+            &state,
+            "faucet",
+            "faucet",
+            &make_exec_ctx(caller, FAUCET_CID, 10, [0; 4]),
+            &[recipient, MAX_AMOUNT + 1],
+        );
+        assert!(!over_res.success);
+        assert_eq!(over_res.failure.unwrap().message, "amount exceeds faucet limit");
+
+        let (max_res, after_max) = exec_precompile(
+            &state,
+            "faucet",
+            "faucet",
+            &make_exec_ctx(caller, FAUCET_CID, 100, [0; 4]),
+            &[recipient, MAX_AMOUNT],
+        );
+        assert!(max_res.success, "max faucet claim failed: {:?}", max_res.failure);
+        assert_eq!(after_max.get_contract_slot(caller, FAUCET_CID, 2 * recipient).unwrap(), 100);
+        assert_eq!(after_max.get_contract_slot(caller, FAUCET_CID, 2 * recipient + 1).unwrap(), MAX_AMOUNT);
+
+        let (edge_reject, _) = exec_precompile(
+            &after_max,
+            "faucet",
+            "faucet",
+            &make_exec_ctx(caller, FAUCET_CID, 100 + WINDOW_SIZE - 1, [0; 4]),
+            &[recipient, 1],
+        );
+        assert!(!edge_reject.success);
+        assert_eq!(edge_reject.failure.unwrap().message, "faucet already claimed for window");
+
+        let (edge_allow, after_reset) = exec_precompile(
+            &after_max,
+            "faucet",
+            "faucet",
+            &make_exec_ctx(caller, FAUCET_CID, 100 + WINDOW_SIZE, [0; 4]),
+            &[recipient, 600],
+        );
+        assert!(edge_allow.success, "claim at +120 boundary failed: {:?}", edge_allow.failure);
+        assert_eq!(after_reset.get_contract_slot(caller, FAUCET_CID, 2 * recipient).unwrap(), 220);
+        assert_eq!(after_reset.get_contract_slot(caller, FAUCET_CID, 2 * recipient + 1).unwrap(), 600);
+
+        let (limit_exceeded, _) = exec_precompile(
+            &after_reset,
+            "faucet",
+            "faucet",
+            &make_exec_ctx(caller, FAUCET_CID, 220 + WINDOW_SIZE - 1, [0; 4]),
+            &[recipient, MAX_AMOUNT - 599],
+        );
+        assert!(!limit_exceeded.success);
+        assert_eq!(limit_exceeded.failure.unwrap().message, "faucet limit exceeded");
+
+        let (cp0_first, after_cp0) = exec_precompile(
+            &state,
+            "faucet",
+            "faucet",
+            &make_exec_ctx(caller, FAUCET_CID, 0, [0; 4]),
+            &[recipient, MAX_AMOUNT],
+        );
+        assert!(cp0_first.success, "cp=0 first claim failed: {:?}", cp0_first.failure);
+        assert_eq!(after_cp0.get_contract_slot(caller, FAUCET_CID, 2 * recipient).unwrap(), 0);
+        assert_eq!(after_cp0.get_contract_slot(caller, FAUCET_CID, 2 * recipient + 1).unwrap(), MAX_AMOUNT);
+
+        let (cp0_replay, _) = exec_precompile(
+            &after_cp0,
+            "faucet",
+            "faucet",
+            &make_exec_ctx(caller, FAUCET_CID, 0, [0; 4]),
+            &[recipient, 1],
+        );
+        assert!(!cp0_replay.success);
+        assert_eq!(cp0_replay.failure.unwrap().message, "faucet already claimed for window");
+
+        let (cp119_replay, _) = exec_precompile(
+            &after_cp0,
+            "faucet",
+            "faucet",
+            &make_exec_ctx(caller, FAUCET_CID, WINDOW_SIZE - 1, [0; 4]),
+            &[recipient, 1],
+        );
+        assert!(!cp119_replay.success);
+        assert_eq!(cp119_replay.failure.unwrap().message, "faucet already claimed for window");
+
+        let (cp120_ok, after_cp120) = exec_precompile(
+            &after_cp0,
+            "faucet",
+            "faucet",
+            &make_exec_ctx(caller, FAUCET_CID, WINDOW_SIZE, [0; 4]),
+            &[recipient, 1],
+        );
+        assert!(cp120_ok.success, "cp=120 claim after cp=0 must succeed: {:?}", cp120_ok.failure);
+        assert_eq!(after_cp120.get_contract_slot(caller, FAUCET_CID, 2 * recipient).unwrap(), WINDOW_SIZE);
+        assert_eq!(after_cp120.get_contract_slot(caller, FAUCET_CID, 2 * recipient + 1).unwrap(), 1);
+    }
+
+    #[test]
+    fn token_usdt_and_eth_transfer_burn_claim_and_batch_transfer_contracts() {
+        const MODULUS: u64 = 0xffff_ffff_0000_0001;
+        const SENDER: u64 = 10;
+        const RECIPIENT_A: u64 = 20;
+        const RECIPIENT_B: u64 = 21;
+        const RECIPIENT_C: u64 = 22;
+
+        for (contract, cid) in [
+            ("token", TOKEN_CONTRACT_ID as u64),
+            ("usdt_token", USDT_TOKEN_CONTRACT_ID as u64),
+            ("eth_token", ETH_TOKEN_CONTRACT_ID as u64),
+        ] {
+            let mut state = InMemoryStateBackend::new();
+            state.set_slot(SENDER, cid, 0, 100);
+            let sender_ctx = make_exec_ctx(SENDER, cid, 5, [0; 4]);
+            let recip_a_ctx = make_exec_ctx(RECIPIENT_A, cid, 5, [0; 4]);
+
+            let (tx_ok, after_tx) = exec_precompile(&state, contract, "transfer", &sender_ctx, &[RECIPIENT_A, 35]);
+            assert!(tx_ok.success, "{contract}::transfer failed: {:?}", tx_ok.failure);
+            assert_eq!(tx_ok.events.len(), 3);
+            assert_eq!(after_tx.get_contract_slot(SENDER, cid, 0).unwrap(), 65);
+            assert_eq!(after_tx.get_contract_slot(SENDER, cid, 3 + 2 * RECIPIENT_A).unwrap(), 35);
+
+            let (tx_insuff, _) = exec_precompile(&after_tx, contract, "transfer", &sender_ctx, &[RECIPIENT_A, 66]);
+            assert!(!tx_insuff.success);
+            assert_eq!(tx_insuff.failure.unwrap().message, "insufficient balance");
+
+            let (tx_zero, _) = exec_precompile(&after_tx, contract, "transfer", &sender_ctx, &[RECIPIENT_A, 0]);
+            assert!(!tx_zero.success);
+            assert_eq!(tx_zero.failure.unwrap().message, "amount sent overflow");
+
+            let mut near_overflow = after_tx.clone();
+            near_overflow.set_slot(SENDER, cid, 3 + 2 * RECIPIENT_B, MODULUS - 1);
+            let (tx_ovf, _) = exec_precompile(&near_overflow, contract, "transfer", &sender_ctx, &[RECIPIENT_B, 2]);
+            assert!(!tx_ovf.success);
+            assert_eq!(tx_ovf.failure.unwrap().message, "amount sent overflow");
+
+            let (self_tx, after_self_tx) = exec_precompile(&after_tx, contract, "transfer", &sender_ctx, &[SENDER, 15]);
+            assert!(self_tx.success, "{contract} self-transfer failed: {:?}", self_tx.failure);
+            assert_eq!(after_self_tx.get_contract_slot(SENDER, cid, 0).unwrap(), 50);
+            assert_eq!(after_self_tx.get_contract_slot(SENDER, cid, 3 + 2 * SENDER).unwrap(), 15);
+
+            let (self_claim, after_self_claim) = exec_precompile(&after_self_tx, contract, "claim", &sender_ctx, &[SENDER]);
+            assert!(self_claim.success, "{contract} self-claim failed: {:?}", self_claim.failure);
+            assert_eq!(after_self_claim.get_contract_slot(SENDER, cid, 0).unwrap(), 65);
+
+            let (missing_claim, _) = exec_precompile(&after_tx, contract, "claim", &recip_a_ctx, &[RECIPIENT_B]);
+            assert!(!missing_claim.success);
+            assert_eq!(missing_claim.failure.unwrap().message, "no tokens to claim from this sender");
+
+            let (claim_ok, after_claim) = exec_precompile(&after_tx, contract, "claim", &recip_a_ctx, &[SENDER]);
+            assert!(claim_ok.success, "{contract}::claim failed: {:?}", claim_ok.failure);
+            assert_eq!(after_claim.get_contract_slot(RECIPIENT_A, cid, 0).unwrap(), 35);
+            assert_eq!(after_claim.get_contract_slot(RECIPIENT_A, cid, 3 + 2 * SENDER + 1).unwrap(), 35);
+            assert_eq!(claim_ok.events.len(), 1);
+
+            let (claim_replay, _) = exec_precompile(&after_claim, contract, "claim", &recip_a_ctx, &[SENDER]);
+            assert!(!claim_replay.success);
+            assert_eq!(claim_replay.failure.unwrap().message, "no tokens to claim from this sender");
+
+            let mut claim_ovf_state = after_tx.clone();
+            claim_ovf_state.set_slot(RECIPIENT_A, cid, 0, MODULUS - 1);
+            let (claim_ovf, _) = exec_precompile(&claim_ovf_state, contract, "claim", &recip_a_ctx, &[SENDER]);
+            assert!(!claim_ovf.success);
+            assert_eq!(claim_ovf.failure.unwrap().message, "balance overflow");
+
+            let (burn_over, _) = exec_precompile(&after_tx, contract, "burn", &sender_ctx, &[66]);
+            assert!(!burn_over.success);
+            assert_eq!(burn_over.failure.unwrap().message, "insufficient balance");
+
+            let (burn_ok, after_burn) = exec_precompile(&after_tx, contract, "burn", &sender_ctx, &[65]);
+            assert!(burn_ok.success, "{contract}::burn failed: {:?}", burn_ok.failure);
+            assert_eq!(after_burn.get_contract_slot(SENDER, cid, 0).unwrap(), 0);
+
+            let (b2_ok, after_b2) = exec_precompile(
+                &state,
+                contract,
+                "batch_transfer_2",
+                &sender_ctx,
+                &[RECIPIENT_A, RECIPIENT_A, 12, 8],
+            );
+            assert!(b2_ok.success, "{contract}::batch_transfer_2 duplicate failed: {:?}", b2_ok.failure);
+            assert_eq!(b2_ok.events.len(), 2);
+            assert_eq!(after_b2.get_contract_slot(SENDER, cid, 0).unwrap(), 80);
+            assert_eq!(after_b2.get_contract_slot(SENDER, cid, 3 + 2 * RECIPIENT_A).unwrap(), 20);
+
+            let (b2_skip_zero, _) = exec_precompile(
+                &state,
+                contract,
+                "batch_transfer_2",
+                &sender_ctx,
+                &[RECIPIENT_A, RECIPIENT_B, 10, 0],
+            );
+            assert!(b2_skip_zero.success);
+            assert_eq!(b2_skip_zero.events.len(), 1);
+
+            let (b2_insuff, _) = exec_precompile(
+                &state,
+                contract,
+                "batch_transfer_2",
+                &sender_ctx,
+                &[RECIPIENT_A, RECIPIENT_B, 60, 41],
+            );
+            assert!(!b2_insuff.success);
+            assert_eq!(b2_insuff.failure.unwrap().message, "insufficient balance for batch transfer");
+
+            let (b2_total_ovf, _) = exec_precompile(
+                &state,
+                contract,
+                "batch_transfer_2",
+                &sender_ctx,
+                &[RECIPIENT_A, RECIPIENT_B, MODULUS - 1, 2],
+            );
+            assert!(!b2_total_ovf.success);
+            assert_eq!(b2_total_ovf.failure.unwrap().message, "total amount overflow");
+
+            let mut mid_ovf = state.clone();
+            mid_ovf.set_slot(SENDER, cid, 3 + 2 * RECIPIENT_B, MODULUS - 1);
+            let (b2_mid_fail, b2_after_fail) = exec_precompile(
+                &mid_ovf,
+                contract,
+                "batch_transfer_2",
+                &sender_ctx,
+                &[RECIPIENT_A, RECIPIENT_B, 10, 2],
+            );
+            assert!(!b2_mid_fail.success);
+            assert_eq!(b2_mid_fail.failure.unwrap().message, "amount sent overflow");
+            assert_eq!(b2_after_fail.get_contract_slot(SENDER, cid, 0).unwrap(), 100);
+            assert_eq!(b2_after_fail.get_contract_slot(SENDER, cid, 3 + 2 * RECIPIENT_A).unwrap(), 0);
+
+            let (b5_ok, after_b5) = exec_precompile(
+                &state,
+                contract,
+                "batch_transfer_5",
+                &sender_ctx,
+                &[RECIPIENT_A, RECIPIENT_B, RECIPIENT_A, RECIPIENT_C, RECIPIENT_B, 10, 0, 5, 15, 20],
+            );
+            assert!(b5_ok.success, "{contract}::batch_transfer_5 failed: {:?}", b5_ok.failure);
+            assert_eq!(b5_ok.events.len(), 4);
+            assert_eq!(after_b5.get_contract_slot(SENDER, cid, 0).unwrap(), 50);
+            assert_eq!(after_b5.get_contract_slot(SENDER, cid, 3 + 2 * RECIPIENT_A).unwrap(), 15);
+            assert_eq!(after_b5.get_contract_slot(SENDER, cid, 3 + 2 * RECIPIENT_B).unwrap(), 20);
+            assert_eq!(after_b5.get_contract_slot(SENDER, cid, 3 + 2 * RECIPIENT_C).unwrap(), 15);
+
+            let (b5_mid_fail, b5_after_fail) = exec_precompile(
+                &mid_ovf,
+                contract,
+                "batch_transfer_5",
+                &sender_ctx,
+                &[RECIPIENT_A, RECIPIENT_C, RECIPIENT_A, RECIPIENT_B, RECIPIENT_C, 1, 2, 3, 4, 5],
+            );
+            assert!(!b5_mid_fail.success);
+            assert_eq!(b5_mid_fail.failure.unwrap().message, "amount sent overflow");
+            assert_eq!(b5_after_fail.get_contract_slot(SENDER, cid, 0).unwrap(), 100);
+            assert_eq!(b5_after_fail.get_contract_slot(SENDER, cid, 3 + 2 * RECIPIENT_A).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn token_usdt_and_eth_private_and_deposit_claim_validation() {
+        const MODULUS: u64 = 0xffff_ffff_0000_0001;
+        const USER_ID: u64 = 77;
+        const BRIDGE_UID: u64 = 524_288;
+        const DEPOSIT_CID: u64 = DEPOSIT_TREE_CONTRACT_ID as u64;
+        const CHECKPOINT_ID: u64 = 12;
+        const NOTE_COUNT_SLOT: u64 = 8_589_934_595;
+        const NOTE_ROOT_SLOT_ID: u64 = 2_147_483_649;
+
+        let private_fp = parse_fingerprint_limbs("private_note_inclusion_fingerprint");
+        let shield_fp = parse_fingerprint_limbs("shield_deposit_claim_fingerprint");
+        let receiver = poseidon(&[USER_ID, 1337, 11, 22]);
+        let note_commitment = [5u64, 6, 7, 8];
+        let nullifier = [9u64, 10, 11, 12];
+        let user_tree_root = [101u64, 102, 103, 104];
+        let siblings = [[0u64; 4]; 16];
+        let deposit_root = [0u64, 0, 0, 0, 0, 0, 1, 9];
+        let deposit_root_hash = [0u64, 0, 0, 1 + (9u64 << 32)];
+        let token_addr = [0u64, 0, 0, 0, 0, 0, 0, 1];
+        let amount_be = [0u64, 0, 0, 0, 0, 0, 0, 10];
+
+        let mut base_state = InMemoryStateBackend::new();
+        let mut global_roots = vec![0u64; 24];
+        global_roots[8..12].copy_from_slice(&user_tree_root);
+        base_state.set_checkpoint_global_state_roots(CHECKPOINT_ID, global_roots);
+
+        let mut set_root_inputs = vec![1u64, 1];
+        set_root_inputs.extend_from_slice(&deposit_root);
+        let (set_ok, base_state) = exec_precompile(
+            &base_state,
+            "deposit_tree",
+            "set_chain_root",
+            &make_exec_ctx(BRIDGE_UID, DEPOSIT_CID, CHECKPOINT_ID, [0; 4]),
+            &set_root_inputs,
+        );
+        assert!(set_ok.success, "deposit_tree::set_chain_root failed: {:?}", set_ok.failure);
+
+        for (contract, cid) in [
+            ("token", TOKEN_CONTRACT_ID as u64),
+            ("usdt_token", USDT_TOKEN_CONTRACT_ID as u64),
+            ("eth_token", ETH_TOKEN_CONTRACT_ID as u64),
+        ] {
+            let mut pt_state = base_state.clone();
+            pt_state.set_slot(USER_ID, cid, 0, 50);
+            let ctx = make_exec_ctx(USER_ID, cid, CHECKPOINT_ID, [0; 4]);
+
+            let mut pt_zero = receiver.to_vec();
+            pt_zero.push(0);
+            pt_zero.extend_from_slice(&note_commitment);
+            let (res, _) = exec_precompile(&pt_state, contract, "private_transfer", &ctx, &pt_zero);
+            assert!(!res.success);
+            assert_eq!(res.failure.unwrap().message, "value must be positive");
+
+            let mut pt_over = receiver.to_vec();
+            pt_over.push(51);
+            pt_over.extend_from_slice(&note_commitment);
+            let (res, _) = exec_precompile(&pt_state, contract, "private_transfer", &ctx, &pt_over);
+            assert!(!res.success);
+            assert_eq!(res.failure.unwrap().message, "insufficient balance");
+
+            let mut pt_full_state = pt_state.clone();
+            pt_full_state.set_slot(USER_ID, cid, NOTE_COUNT_SLOT, 1_048_576);
+            let mut pt_ok_in = receiver.to_vec();
+            pt_ok_in.push(20);
+            pt_ok_in.extend_from_slice(&note_commitment);
+            let (res, _) = exec_precompile(&pt_full_state, contract, "private_transfer", &ctx, &pt_ok_in);
+            assert!(!res.success);
+            assert_eq!(res.failure.unwrap().message, "note tree is full");
+
+            let (pt1, after_pt1) = exec_precompile(&pt_state, contract, "private_transfer", &ctx, &pt_ok_in);
+            assert!(pt1.success, "{contract}::private_transfer #1 failed: {:?}", pt1.failure);
+            assert_eq!(after_pt1.get_contract_slot(USER_ID, cid, 0).unwrap(), 30);
+            assert_eq!(after_pt1.get_contract_slot(USER_ID, cid, NOTE_COUNT_SLOT).unwrap(), 1);
+            let expected_commitment = poseidon_pair(poseidon_pair(receiver, [20, 0, 0, 0]), note_commitment);
+            assert_eq!(pt1.events.len(), 1);
+            assert_eq!(pt1.events[0].data[0], 0);
+            assert_eq!(&pt1.events[0].data[1..5], &expected_commitment);
+
+            let (pt2, after_pt2) = exec_precompile(&after_pt1, contract, "private_transfer", &ctx, &pt_ok_in);
+            assert!(pt2.success, "{contract}::private_transfer #2 failed: {:?}", pt2.failure);
+            assert_eq!(after_pt2.get_contract_slot(USER_ID, cid, NOTE_COUNT_SLOT).unwrap(), 2);
+            assert_eq!(pt2.events[0].data[0], 1);
+
+            let mut priv_preimage = Vec::with_capacity(20);
+            priv_preimage.extend_from_slice(&receiver);
+            priv_preimage.push(20);
+            priv_preimage.extend_from_slice(&user_tree_root);
+            priv_preimage.push(CHECKPOINT_ID);
+            priv_preimage.push(NOTE_ROOT_SLOT_ID);
+            priv_preimage.push(cid);
+            priv_preimage.extend_from_slice(&nullifier);
+            priv_preimage.extend_from_slice(&note_commitment);
+            let priv_leaf = poseidon_pair(private_fp, poseidon(&priv_preimage));
+            let priv_proof_root = merkle_root_16(priv_leaf, &siblings, 3);
+
+            let build_priv_inputs = |recv: [u64; 4], ut_root: [u64; 4], slot_id: u64, proof_idx: u64| {
+                let mut v = Vec::with_capacity(83);
+                v.extend_from_slice(&nullifier);
+                v.extend_from_slice(&note_commitment);
+                v.extend_from_slice(&recv);
+                v.push(20);
+                v.extend_from_slice(&ut_root);
+                v.push(CHECKPOINT_ID);
+                v.push(slot_id);
+                v.push(11);
+                v.push(22);
+                v.extend(std::iter::repeat(0u64).take(64));
+                v.push(proof_idx);
+                v
+            };
+            let priv_inputs = build_priv_inputs(receiver, user_tree_root, NOTE_ROOT_SLOT_ID, 3);
+            let priv_ctx = make_exec_ctx(USER_ID, cid, CHECKPOINT_ID, priv_proof_root);
+
+            let (pc_bad_idx, _) = exec_precompile(
+                &base_state,
+                contract,
+                "private_claim",
+                &priv_ctx,
+                &build_priv_inputs(receiver, user_tree_root, NOTE_ROOT_SLOT_ID, 65_536),
+            );
+            assert!(!pc_bad_idx.success);
+            assert_eq!(pc_bad_idx.failure.unwrap().message, "proof index exceeds 16-level tree");
+
+            let wrong_fp_root = merkle_root_16(poseidon_pair([1, 2, 3, 4], poseidon(&priv_preimage)), &siblings, 3);
+            let (pc_bad_fp, _) = exec_precompile(
+                &base_state,
+                contract,
+                "private_claim",
+                &make_exec_ctx(USER_ID, cid, CHECKPOINT_ID, wrong_fp_root),
+                &priv_inputs,
+            );
+            assert!(!pc_bad_fp.success);
+            assert_eq!(pc_bad_fp.failure.unwrap().message, "proof tree root mismatch");
+
+            let bad_ut = [9u64; 4];
+            let mut bad_ut_pre = priv_preimage.clone();
+            bad_ut_pre[5..9].copy_from_slice(&bad_ut);
+            let bad_ut_root = merkle_root_16(poseidon_pair(private_fp, poseidon(&bad_ut_pre)), &siblings, 3);
+            let (pc_bad_ut, _) = exec_precompile(
+                &base_state,
+                contract,
+                "private_claim",
+                &make_exec_ctx(USER_ID, cid, CHECKPOINT_ID, bad_ut_root),
+                &build_priv_inputs(receiver, bad_ut, NOTE_ROOT_SLOT_ID, 3),
+            );
+            assert!(!pc_bad_ut.success);
+            assert_eq!(pc_bad_ut.failure.unwrap().message, "user tree root does not match checkpoint state");
+
+            let mut bad_slot_pre = priv_preimage.clone();
+            bad_slot_pre[10] = NOTE_ROOT_SLOT_ID + 1;
+            let bad_slot_root = merkle_root_16(poseidon_pair(private_fp, poseidon(&bad_slot_pre)), &siblings, 3);
+            let (pc_bad_slot, _) = exec_precompile(
+                &base_state,
+                contract,
+                "private_claim",
+                &make_exec_ctx(USER_ID, cid, CHECKPOINT_ID, bad_slot_root),
+                &build_priv_inputs(receiver, user_tree_root, NOTE_ROOT_SLOT_ID + 1, 3),
+            );
+            assert!(!pc_bad_slot.success);
+            assert_eq!(pc_bad_slot.failure.unwrap().message, "invalid note root slot id");
+
+            let wrong_recv = [99u64; 4];
+            let mut bad_recv_pre = priv_preimage.clone();
+            bad_recv_pre[0..4].copy_from_slice(&wrong_recv);
+            let bad_recv_root = merkle_root_16(poseidon_pair(private_fp, poseidon(&bad_recv_pre)), &siblings, 3);
+            let (pc_bad_recv, _) = exec_precompile(
+                &base_state,
+                contract,
+                "private_claim",
+                &make_exec_ctx(USER_ID, cid, CHECKPOINT_ID, bad_recv_root),
+                &build_priv_inputs(wrong_recv, user_tree_root, NOTE_ROOT_SLOT_ID, 3),
+            );
+            assert!(!pc_bad_recv.success);
+            assert_eq!(pc_bad_recv.failure.unwrap().message, "receiver does not match claiming user");
+
+            let (pc_ok, after_pc) = exec_precompile(&base_state, contract, "private_claim", &priv_ctx, &priv_inputs);
+            assert!(pc_ok.success, "{contract}::private_claim failed: {:?}", pc_ok.failure);
+            assert_eq!(after_pc.get_contract_slot(USER_ID, cid, 0).unwrap(), 20);
+            assert_eq!(pc_ok.events.len(), 1);
+
+            let (pc_replay, _) = exec_precompile(&after_pc, contract, "private_claim", &priv_ctx, &priv_inputs);
+            assert!(!pc_replay.success);
+            assert_eq!(pc_replay.failure.unwrap().message, "nullifier already claimed");
+
+            let mut pc_ovf_state = base_state.clone();
+            pc_ovf_state.set_slot(USER_ID, cid, 0, MODULUS - 1);
+            let (pc_ovf, _) = exec_precompile(&pc_ovf_state, contract, "private_claim", &priv_ctx, &priv_inputs);
+            assert!(!pc_ovf.success);
+            assert_eq!(pc_ovf.failure.unwrap().message, "balance overflow");
+
+            let l2_id_be = [0u64, 0, 0, 0, 0, 0, 0, cid];
+            let mut dep_preimage = Vec::with_capacity(42);
+            dep_preimage.extend_from_slice(&receiver);
+            dep_preimage.extend_from_slice(&amount_be);
+            dep_preimage.extend_from_slice(&token_addr);
+            dep_preimage.extend_from_slice(&l2_id_be);
+            dep_preimage.push(1);
+            dep_preimage.extend_from_slice(&deposit_root_hash);
+            dep_preimage.extend_from_slice(&nullifier);
+            dep_preimage.extend_from_slice(&note_commitment);
+            dep_preimage.push(0);
+            let dep_leaf = poseidon_pair(shield_fp, poseidon(&dep_preimage));
+            let dep_proof_root = merkle_root_16(dep_leaf, &siblings, 0);
+
+            let build_dep_inputs = |shield: [u64; 4], amt: [u64; 8], chain: u64, proof_idx: u64| {
+                let mut v = Vec::with_capacity(105);
+                v.extend_from_slice(&nullifier);
+                v.extend_from_slice(&shield);
+                v.extend_from_slice(&token_addr);
+                v.extend_from_slice(&amt);
+                v.push(chain);
+                v.extend_from_slice(&deposit_root);
+                v.extend_from_slice(&note_commitment);
+                v.push(0);
+                v.push(11);
+                v.push(22);
+                v.extend(std::iter::repeat(0u64).take(64));
+                v.push(proof_idx);
+                v
+            };
+            let dep_inputs = build_dep_inputs(receiver, amount_be, 1, 0);
+            let dep_ctx = make_exec_ctx(USER_ID, cid, CHECKPOINT_ID, dep_proof_root);
+
+            let (cd_zero_amt, _) = exec_precompile(&base_state, contract, "claim_deposit", &dep_ctx, &build_dep_inputs(receiver, [0; 8], 1, 0));
+            assert!(!cd_zero_amt.success);
+            assert_eq!(cd_zero_amt.failure.unwrap().message, "amount must be positive");
+
+            let (cd_bad_shield, _) = exec_precompile(&base_state, contract, "claim_deposit", &dep_ctx, &build_dep_inputs([1; 4], amount_be, 1, 0));
+            assert!(!cd_bad_shield.success);
+            assert_eq!(cd_bad_shield.failure.unwrap().message, "shield address mismatch");
+
+            let (cd_bad_chain, _) = exec_precompile(&base_state, contract, "claim_deposit", &dep_ctx, &build_dep_inputs(receiver, amount_be, 256, 0));
+            assert!(!cd_bad_chain.success);
+            assert_eq!(cd_bad_chain.failure.unwrap().message, "source chain index out of range (0-255)");
+
+            let (cd_bad_idx, _) = exec_precompile(&base_state, contract, "claim_deposit", &dep_ctx, &build_dep_inputs(receiver, amount_be, 1, 65_536));
+            assert!(!cd_bad_idx.success);
+            assert_eq!(cd_bad_idx.failure.unwrap().message, "proof index exceeds 16-level tree");
+
+            let (cd_bad_root, _) = exec_precompile(
+                &base_state,
+                contract,
+                "claim_deposit",
+                &make_exec_ctx(USER_ID, cid, CHECKPOINT_ID, [0; 4]),
+                &dep_inputs,
+            );
+            assert!(!cd_bad_root.success);
+            assert_eq!(cd_bad_root.failure.unwrap().message, "proof tree root mismatch");
+
+            let (cd_ok, after_cd) = exec_precompile(&base_state, contract, "claim_deposit", &dep_ctx, &dep_inputs);
+            assert!(cd_ok.success, "{contract}::claim_deposit failed: {:?}", cd_ok.failure);
+            assert_eq!(after_cd.get_contract_slot(USER_ID, cid, 0).unwrap(), 10);
+            assert_eq!(cd_ok.events.len(), 1);
+
+            let (cd_replay, _) = exec_precompile(&after_cd, contract, "claim_deposit", &dep_ctx, &dep_inputs);
+            assert!(!cd_replay.success);
+            assert_eq!(cd_replay.failure.unwrap().message, "shield claim already used");
+        }
+    }
+
+    #[test]
+    fn withdrawal_tree_batch_append_matches_sequential_and_rejects_invalid_inputs() {
+        const WITHDRAWAL_CID: u64 = WITHDRAWAL_TREE_CONTRACT_ID as u64;
+        const USER_ID: u64 = 42;
+        const TOKEN_ADDR: [u64; 8] = [0, 0, 0, 1, 2, 3, 4, 5];
+        const RECIPIENT: [u64; 8] = [0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+
+        struct WithdrawalRec {
+            sender: u64,
+            token_cid: u64,
+            chain: u64,
+            token_addr: [u64; 8],
+            amount: [u64; 8],
+            recipient: [u64; 8],
+            nonce: [u64; 8],
+        }
+
+        let mut state = InMemoryStateBackend::new();
+        for (slot, cid, addr) in [
+            (0u64, TOKEN_CONTRACT_ID as u64, TOKEN_ADDR),
+            (1u64, USDT_TOKEN_CONTRACT_ID as u64, TOKEN_ADDR),
+            (2u64, ETH_TOKEN_CONTRACT_ID as u64, [0u64; 8]),
+        ] {
+            state.set_slot(USER_ID, cid, 0, 1_000);
+            Change::asset(slot, cid, [0; 4], [1, 1, 500, 0]).apply(&mut state, 1);
+            Change::route(slot * 2, cid, 0, false, [0; 8], true, addr).apply(&mut state, 1);
+            Change::route(slot * 2 + 1, cid, 2, false, [0; 8], true, addr).apply(&mut state, 1);
+        }
+
+        let records = [
+            WithdrawalRec { sender: USER_ID, token_cid: 0, chain: 0, token_addr: TOKEN_ADDR, amount: [0, 0, 0, 0, 0, 0, 0, 11], recipient: RECIPIENT, nonce: [0, 0, 0, 0, 0, 0, 0, 1] },
+            WithdrawalRec { sender: USER_ID, token_cid: 4, chain: 2, token_addr: TOKEN_ADDR, amount: [0, 0, 0, 0, 0, 0, 0, 12], recipient: RECIPIENT, nonce: [0, 0, 0, 0, 0, 0, 0, 2] },
+            WithdrawalRec { sender: USER_ID, token_cid: 6, chain: 0, token_addr: [0; 8], amount: [0, 0, 0, 0, 0, 0, 0, 13], recipient: RECIPIENT, nonce: [0, 0, 0, 0, 0, 0, 0, 3] },
+            WithdrawalRec { sender: USER_ID, token_cid: 0, chain: 2, token_addr: TOKEN_ADDR, amount: [0, 0, 0, 0, 0, 0, 0, 14], recipient: RECIPIENT, nonce: [0, 0, 0, 0, 0, 0, 0, 4] },
+            WithdrawalRec { sender: USER_ID, token_cid: 6, chain: 2, token_addr: [0; 8], amount: [0, 0, 0, 0, 0, 0, 0, 15], recipient: RECIPIENT, nonce: [0, 0, 0, 0, 0, 0, 0, 5] },
+        ];
+
+        for rec in &records {
+            let contract = match rec.token_cid {
+                0 => "token",
+                4 => "usdt_token",
+                6 => "eth_token",
+                _ => unreachable!(),
+            };
+            let mut inputs = vec![rec.chain];
+            inputs.extend_from_slice(&rec.token_addr);
+            inputs.extend_from_slice(&rec.amount);
+            inputs.extend_from_slice(&rec.recipient);
+            inputs.extend_from_slice(&rec.nonce);
+            let (res, next) = exec_precompile(&state, contract, "withdraw", &make_exec_ctx(rec.sender, rec.token_cid, 2, [0; 4]), &inputs);
+            assert!(res.success, "{contract}::withdraw setup failed: {:?}", res.failure);
+            state = next;
+        }
+
+        let pack_batch = |cap: usize, active: &[&WithdrawalRec]| -> Vec<u64> {
+            let mut out = vec![active.len() as u64];
+            for i in 0..cap { out.push(active.get(i).map_or(0, |r| r.sender)); }
+            for i in 0..cap { out.push(active.get(i).map_or(0, |r| r.token_cid)); }
+            for i in 0..cap { out.push(active.get(i).map_or(0, |r| r.chain)); }
+            for i in 0..cap { out.extend_from_slice(&active.get(i).map_or([0; 8], |r| r.token_addr)); }
+            for i in 0..cap { out.extend_from_slice(&active.get(i).map_or([0; 8], |r| r.amount)); }
+            for i in 0..cap { out.extend_from_slice(&active.get(i).map_or([0; 8], |r| r.recipient)); }
+            for i in 0..cap { out.extend_from_slice(&active.get(i).map_or([0; 8], |r| r.nonce)); }
+            out
+        };
+
+        let wt_ctx = make_exec_ctx(999, WITHDRAWAL_CID, 2, [0; 4]);
+        let mut seq_state = state.clone();
+        let mut seq_events = Vec::new();
+        for rec in &records {
+            let mut inputs = vec![rec.sender, rec.token_cid, rec.chain];
+            inputs.extend_from_slice(&rec.token_addr);
+            inputs.extend_from_slice(&rec.amount);
+            inputs.extend_from_slice(&rec.recipient);
+            inputs.extend_from_slice(&rec.nonce);
+            let (res, next) = exec_precompile(&seq_state, "withdrawal_tree", "append_withdrawal", &wt_ctx, &inputs);
+            assert!(res.success, "append_withdrawal failed: {:?}", res.failure);
+            assert_eq!(res.events.len(), 1);
+            seq_events.push(res.events[0].data.clone());
+            seq_state = next;
+        }
+        let read_roots = |s: &InMemoryStateBackend| {
+            let (g, _) = exec_precompile(s, "withdrawal_tree", "get_root", &wt_ctx, &[]);
+            let (c0, _) = exec_precompile(s, "withdrawal_tree", "get_chain_root", &wt_ctx, &[0]);
+            let (c2, _) = exec_precompile(s, "withdrawal_tree", "get_chain_root", &wt_ctx, &[2]);
+            (g.outputs, c0.outputs, c2.outputs)
+        };
+        let seq_roots = read_roots(&seq_state);
+
+        let (b2_empty, _) = exec_precompile(&state, "withdrawal_tree", "batch_append_withdrawals_2", &wt_ctx, &pack_batch(2, &[]));
+        assert!(!b2_empty.success);
+        assert_eq!(b2_empty.failure.unwrap().message, "empty withdrawal batch");
+
+        let mut b2_over = pack_batch(2, &[&records[0], &records[1]]);
+        b2_over[0] = 3;
+        let (b2_over_res, _) = exec_precompile(&state, "withdrawal_tree", "batch_append_withdrawals_2", &wt_ctx, &b2_over);
+        assert!(!b2_over_res.success);
+        assert_eq!(b2_over_res.failure.unwrap().message, "withdrawal batch exceeds max size (2)");
+
+        let mut b2_dirty_dummy = pack_batch(2, &[&records[0]]);
+        b2_dirty_dummy[2] = 7;
+        let (b2_dummy_res, _) = exec_precompile(&state, "withdrawal_tree", "batch_append_withdrawals_2", &wt_ctx, &b2_dirty_dummy);
+        assert!(!b2_dummy_res.success);
+        assert_eq!(b2_dummy_res.failure.unwrap().message, "non-zero dummy sender_user_id");
+
+        let bad_sender = WithdrawalRec { sender: 88, token_cid: 0, chain: 0, token_addr: TOKEN_ADDR, amount: [0, 0, 0, 0, 0, 0, 0, 11], recipient: RECIPIENT, nonce: [0, 0, 0, 0, 0, 0, 0, 1] };
+        let (b2_unauth, _) = exec_precompile(&state, "withdrawal_tree", "batch_append_withdrawals_2", &wt_ctx, &pack_batch(2, &[&bad_sender]));
+        assert!(!b2_unauth.success);
+        assert_eq!(b2_unauth.failure.unwrap().message, "withdrawal leaf does not match sender withdrawal record");
+
+        let bad_token = WithdrawalRec { sender: USER_ID, token_cid: 5, chain: 0, token_addr: TOKEN_ADDR, amount: [0, 0, 0, 0, 0, 0, 0, 11], recipient: RECIPIENT, nonce: [0, 0, 0, 0, 0, 0, 0, 1] };
+        let (b2_bad_token, _) = exec_precompile(&state, "withdrawal_tree", "batch_append_withdrawals_2", &wt_ctx, &pack_batch(2, &[&bad_token]));
+        assert!(!b2_bad_token.success);
+        assert_eq!(b2_bad_token.failure.unwrap().message, "unsupported withdrawal token contract");
+
+        let (b2_one, after_b2_one) = exec_precompile(&state, "withdrawal_tree", "batch_append_withdrawals_2", &wt_ctx, &pack_batch(2, &[&records[0]]));
+        assert!(b2_one.success, "batch_append_withdrawals_2(1) failed: {:?}", b2_one.failure);
+        assert_eq!(b2_one.events.len(), 1);
+        assert_eq!(b2_one.events[0].data, seq_events[0]);
+        assert!(after_b2_one.get_contract_slot(999, WITHDRAWAL_CID, 0).unwrap() != 0);
+
+        let (b2_two, after_b2_two) = exec_precompile(&state, "withdrawal_tree", "batch_append_withdrawals_2", &wt_ctx, &pack_batch(2, &[&records[0], &records[1]]));
+        assert!(b2_two.success, "batch_append_withdrawals_2(2) failed: {:?}", b2_two.failure);
+        assert_eq!(b2_two.events.len(), 2);
+        assert_eq!(b2_two.events[0].data, seq_events[0]);
+        assert_eq!(b2_two.events[1].data, seq_events[1]);
+
+        let (b5_empty, _) = exec_precompile(&state, "withdrawal_tree", "batch_append_withdrawals_5", &wt_ctx, &pack_batch(5, &[]));
+        assert!(!b5_empty.success);
+        assert_eq!(b5_empty.failure.unwrap().message, "empty withdrawal batch");
+
+        let mut b5_over = pack_batch(5, &[&records[0]]);
+        b5_over[0] = 6;
+        let (b5_over_res, _) = exec_precompile(&state, "withdrawal_tree", "batch_append_withdrawals_5", &wt_ctx, &b5_over);
+        assert!(!b5_over_res.success);
+        assert_eq!(b5_over_res.failure.unwrap().message, "withdrawal batch exceeds max size (5)");
+
+        let (b5_mid_bad, after_b5_bad) = exec_precompile(
+            &after_b2_two,
+            "withdrawal_tree",
+            "batch_append_withdrawals_5",
+            &wt_ctx,
+            &pack_batch(5, &[&records[2], &bad_sender]),
+        );
+        assert!(!b5_mid_bad.success);
+        assert_eq!(b5_mid_bad.failure.unwrap().message, "withdrawal leaf does not match sender withdrawal record");
+        assert_eq!(read_roots(&after_b5_bad), read_roots(&after_b2_two));
+
+        let (b5_one, _) = exec_precompile(&state, "withdrawal_tree", "batch_append_withdrawals_5", &wt_ctx, &pack_batch(5, &[&records[0]]));
+        assert!(b5_one.success);
+        assert_eq!(b5_one.events.len(), 1);
+        assert_eq!(b5_one.events[0].data, seq_events[0]);
+
+        let (b5_rest, after_b5_rest) = exec_precompile(
+            &after_b2_two,
+            "withdrawal_tree",
+            "batch_append_withdrawals_5",
+            &wt_ctx,
+            &pack_batch(5, &[&records[2], &records[3], &records[4]]),
+        );
+        assert!(b5_rest.success, "batch_append_withdrawals_5(3) failed: {:?}", b5_rest.failure);
+        assert_eq!(b5_rest.events.len(), 3);
+        for (i, ev) in b5_rest.events.iter().enumerate() {
+            assert_eq!(ev.data, seq_events[2 + i]);
+        }
+        assert_eq!(read_roots(&after_b5_rest), seq_roots);
+
+        let (b5_full, after_b5_full) = exec_precompile(
+            &state,
+            "withdrawal_tree",
+            "batch_append_withdrawals_5",
+            &wt_ctx,
+            &pack_batch(5, &[&records[0], &records[1], &records[2], &records[3], &records[4]]),
+        );
+        assert!(b5_full.success, "batch_append_withdrawals_5(5) failed: {:?}", b5_full.failure);
+        assert_eq!(b5_full.events.len(), 5);
+        for (i, ev) in b5_full.events.iter().enumerate() {
+            assert_eq!(ev.data, seq_events[i]);
+        }
+        assert_eq!(read_roots(&after_b5_full), seq_roots);
     }
 }

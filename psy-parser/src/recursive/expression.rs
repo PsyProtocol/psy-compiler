@@ -616,12 +616,7 @@ where
         )))
     }
 
-    fn parse_precedence(&mut self, min_precedence: u8) -> Result<ExprNode<F>> {
-        // Every parenthesized/nested operand recurses through here, so this
-        // is the depth chokepoint: unbounded recursion previously aborted
-        // with a stack overflow (~150 parens on a 2 MB stack, ~400 on
-        // wasm32) instead of returning an error (M7). The limit is well
-        // above any legitimate expression.
+    fn with_expression_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         const MAX_EXPRESSION_DEPTH: u32 = 128;
         if self.expression_depth >= MAX_EXPRESSION_DEPTH {
             return Err(Error::UnsupportedSyntax {
@@ -630,9 +625,13 @@ where
             });
         }
         self.expression_depth += 1;
-        let result = self.parse_precedence_inner(min_precedence);
+        let result = f(self);
         self.expression_depth -= 1;
         result
+    }
+
+    fn parse_precedence(&mut self, min_precedence: u8) -> Result<ExprNode<F>> {
+        self.with_expression_depth(|this| this.parse_precedence_inner(min_precedence))
     }
 
     fn parse_precedence_inner(&mut self, min_precedence: u8) -> Result<ExprNode<F>> {
@@ -684,7 +683,7 @@ where
 
         if let Some(operator) = operator {
             self.cursor.advance();
-            let rhs = self.parse_prefix()?;
+            let rhs = self.with_expression_depth(Self::parse_prefix)?;
             let end = self.expression_location(&rhs).end;
             return Ok(ExprNode::Unary(UnaryNode {
                 operator,
@@ -905,6 +904,142 @@ where
         Error::UnexpectedEof {
             expected,
             location: self.cursor.eof_location(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use psy_ast::{BinaryOperator, ExprNode, IdentId, Identifier, Location, Program, Visibility};
+    use psy_common::FileId;
+    use psy_vm::dpn::ops::{exec_context::QExecContext, sym_felt::SymFeltRef};
+
+    use super::super::{ModuleParser, ParseModuleInput};
+    use crate::error::Error;
+
+    fn parse_expr(src: &str) -> Result<(Program<SymFeltRef>, ExprNode<SymFeltRef>), Error> {
+        let mut program = Program::new();
+        let mut ctx = QExecContext::new();
+        let mut parser = ModuleParser::new(
+            ParseModuleInput {
+                source: src,
+                file_id: FileId(0),
+                module_name: Identifier::new(IdentId::STD, Location::default()),
+                visibility: Visibility::Public,
+            },
+            &mut program,
+            &mut ctx,
+        )?;
+        let expr = parser.parse_expression()?;
+        Ok((program, expr))
+    }
+
+    #[test]
+    fn operator_precedence_and_associativity_build_expected_ast() {
+        let (prog, add_mul) = parse_expr("1 + 2 * 3").unwrap();
+        let ExprNode::Binary(add) = add_mul else { panic!("expected binary add") };
+        assert_eq!(add.operator, BinaryOperator::Add);
+        assert!(matches!(prog.exprs[add.rhs], ExprNode::Binary(ref b) if b.operator == BinaryOperator::Mul));
+
+        let (prog, sub_left) = parse_expr("1 - 2 - 3").unwrap();
+        let ExprNode::Binary(outer) = sub_left else { panic!("expected binary sub") };
+        assert_eq!(outer.operator, BinaryOperator::Sub);
+        assert!(matches!(prog.exprs[outer.lhs], ExprNode::Binary(ref b) if b.operator == BinaryOperator::Sub));
+
+        let (prog, pow_right) = parse_expr("2 ** 3 ** 4").unwrap();
+        let ExprNode::Binary(outer) = pow_right else { panic!("expected binary pow") };
+        assert_eq!(outer.operator, BinaryOperator::Pow);
+        assert!(matches!(prog.exprs[outer.rhs], ExprNode::Binary(ref b) if b.operator == BinaryOperator::Pow));
+
+        let (prog, ladder) = parse_expr("a || b && c == d < e | f ^ g & h << i + j * k ** l").unwrap();
+        let ExprNode::Binary(or_node) = ladder else { panic!("expected || at root") };
+        assert_eq!(or_node.operator, BinaryOperator::Or);
+        let ExprNode::Binary(ref and_node) = prog.exprs[or_node.rhs] else { panic!("expected &&") };
+        assert_eq!(and_node.operator, BinaryOperator::And);
+        let ExprNode::Binary(ref eq_node) = prog.exprs[and_node.rhs] else { panic!("expected ==") };
+        assert_eq!(eq_node.operator, BinaryOperator::Eq);
+        let ExprNode::Binary(ref lt_node) = prog.exprs[eq_node.rhs] else { panic!("expected <") };
+        assert_eq!(lt_node.operator, BinaryOperator::Lt);
+        let ExprNode::Binary(ref bor_node) = prog.exprs[lt_node.rhs] else { panic!("expected |") };
+        assert_eq!(bor_node.operator, BinaryOperator::BitOr);
+        let ExprNode::Binary(ref bxor_node) = prog.exprs[bor_node.rhs] else { panic!("expected ^") };
+        assert_eq!(bxor_node.operator, BinaryOperator::BitXor);
+        let ExprNode::Binary(ref band_node) = prog.exprs[bxor_node.rhs] else { panic!("expected &") };
+        assert_eq!(band_node.operator, BinaryOperator::BitAnd);
+        let ExprNode::Binary(ref shl_node) = prog.exprs[band_node.rhs] else { panic!("expected <<") };
+        assert_eq!(shl_node.operator, BinaryOperator::BitShl);
+    }
+
+    #[test]
+    fn malformed_expressions_and_unsupported_syntax_fail_cleanly() {
+        assert!(matches!(
+            parse_expr("f#<Felt>(1)"),
+            Err(Error::UnsupportedSyntax { feature, .. }) if feature.contains("#<...>")
+        ));
+        assert!(matches!(
+            parse_expr("Foo<> { x: 1 }"),
+            Err(Error::UnsupportedSyntax { feature, .. }) if feature.contains("empty generic")
+        ));
+        assert!(matches!(
+            parse_expr("match x { _ => 1, 2 => 3 }"),
+            Err(Error::UnsupportedSyntax { feature, .. }) if feature.contains("wildcard")
+        ));
+        assert!(matches!(
+            parse_expr("S { x: 1, x: 2 }"),
+            Err(Error::DuplicateField { name, .. }) if name == "x"
+        ));
+        assert!(parse_expr("1::<Felt>").is_err());
+        assert!(parse_expr("a[0").is_err());
+        assert!(parse_expr("f(1").is_err());
+        assert!(parse_expr("{ let x = 1;").is_err());
+        assert!(parse_expr("{ 1 2 }").is_err());
+        assert!(parse_expr("match x { 1 2 }").is_err());
+        assert!(parse_expr("|x: Felt { x }").is_err());
+        assert!(parse_expr("[0;").is_err());
+        assert!(parse_expr("[0; true]").is_err());
+        assert!(parse_expr("a.").is_err());
+        assert!(parse_expr("").is_err());
+        assert!(parse_expr("+").is_err());
+    }
+
+    #[test]
+    fn path_shorthand_and_turbofish_struct_literals_parse() {
+        assert!(parse_expr("S { x }").is_ok());
+        assert!(parse_expr("Type::<Felt> { x: 1 }").is_ok());
+        assert!(parse_expr("mod_a::<Type>::method").is_ok());
+        assert!(parse_expr("crate::sub::val").is_ok());
+        assert!(parse_expr("super::val").is_ok());
+        assert!(parse_expr("foo::<Felt>").is_ok());
+        assert!(parse_expr("a <> b").is_err());
+        assert!(parse_expr("if a { 1 } else if b { 2 } else { 3 }").is_ok());
+        assert!(parse_expr("a.0").is_ok());
+    }
+
+    #[test]
+    fn deep_parenthesis_nesting_returns_error_instead_of_panicking() {
+        let within = format!("{}1{}", "(".repeat(64), ")".repeat(64));
+        assert!(parse_expr(&within).is_ok());
+
+        for depth in [129usize, 300usize] {
+            let deep = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+            assert!(
+                matches!(
+                    parse_expr(&deep),
+                    Err(Error::UnsupportedSyntax { feature, .. }) if feature.contains("nesting too deep")
+                ),
+                "depth {depth} must fail with nesting error"
+            );
+        }
+
+        for prefix in ["!", "-"] {
+            let deep = format!("{}x", prefix.repeat(200));
+            assert!(
+                matches!(
+                    parse_expr(&deep),
+                    Err(Error::UnsupportedSyntax { feature, .. }) if feature.contains("nesting too deep")
+                ),
+                "unary `{prefix}` depth 200 must fail with nesting error"
+            );
         }
     }
 }

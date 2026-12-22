@@ -289,4 +289,55 @@ mod tests {
         });
         assert!(matches!(stmt, StmtNode::Expression(_)), "got {stmt:?}");
     }
+
+    #[test]
+    fn statement_variants_and_malformed_forms_are_handled() {
+        use psy_ast::AssignmentOperator;
+
+        let check_ok = |src: &str, pred: fn(&StmtNode) -> bool| {
+            let stmt = parse_with(src, |p| p.parse_statement().expect(src));
+            assert!(pred(&stmt), "unexpected stmt for {src}: {stmt:?}");
+        };
+        check_ok("assert(true, \"ok\");", |s| matches!(s, StmtNode::Intrinsic(_)));
+        check_ok("assert_eq(1, 1);", |s| matches!(s, StmtNode::Intrinsic(_)));
+        check_ok("__ctx_clear_entire_tree();", |s| matches!(s, StmtNode::Intrinsic(_)));
+        check_ok("let mut a: Felt = 1;", |s| matches!(s, StmtNode::Variable(v) if v.qualifier.is_mutable));
+        check_ok("return;", |s| matches!(s, StmtNode::Return(r) if r.expr_id.is_none()));
+        check_ok("while flag { x = 1; }", |s| matches!(s, StmtNode::While(_)));
+        check_ok("for i in 0..n { x = i; }", |s| matches!(s, StmtNode::For(_)));
+        check_ok("const K: Felt = 3;", |s| matches!(s, StmtNode::Definition(_)));
+
+        let op_cases = [
+            ("+=", AssignmentOperator::AddAssign),
+            ("-=", AssignmentOperator::SubAssign),
+            ("*=", AssignmentOperator::MulAssign),
+            ("/=", AssignmentOperator::DivAssign),
+            ("%=", AssignmentOperator::ModAssign),
+            ("&=", AssignmentOperator::BitAndAssign),
+            ("|=", AssignmentOperator::BitOrAssign),
+            ("^=", AssignmentOperator::BitXorAssign),
+            ("<<=", AssignmentOperator::BitShlAssign),
+            (">>=", AssignmentOperator::BitShrAssign),
+        ];
+        for (sym, expected) in op_cases {
+            let src = format!("x {sym} 1;");
+            let stmt = parse_with(&src, |p| p.parse_statement().expect(&src));
+            assert!(matches!(stmt, StmtNode::Assignment(ref a) if a.operator == expected), "{sym}: {stmt:?}");
+        }
+
+        let mut program = Program::new();
+        let mut ctx = QExecContext::new();
+        assert!(matches!(parser_for("", &mut program, &mut ctx).parse_statement(), Err(crate::error::Error::UnexpectedEof { .. })));
+        let mut program = Program::new();
+        let mut ctx = QExecContext::new();
+        assert!(parser_for("for i 0..2 {}", &mut program, &mut ctx).parse_statement().is_err());
+        let mut program = Program::new();
+        let mut ctx = QExecContext::new();
+        assert!(parser_for("for i in 0 2 {}", &mut program, &mut ctx).parse_statement().is_err());
+        let mut program = Program::new();
+        let mut ctx = QExecContext::new();
+        let mut p = parser_for("1 + 2;", &mut program, &mut ctx);
+        let lhs = p.parse_expression().unwrap();
+        assert!(matches!(p.parse_assignment_after_lhs(vec![], lhs), Err(crate::error::Error::UnexpectedToken { .. })));
+    }
 }

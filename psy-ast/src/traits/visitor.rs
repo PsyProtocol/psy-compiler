@@ -151,3 +151,173 @@ pub trait AstVisitor<F: Clone + From<u32>, C> {
     fn visit_tuple(&mut self, node: ExprId, ctx: &mut Self::Context) -> Result<Self::ExprResult, Self::Error>;
     fn visit_tuple_access(&mut self, node: ExprId, ctx: &mut Self::Context) -> Result<Self::ExprResult, Self::Error>;
 }
+
+#[cfg(test)]
+mod tests {
+    use indexmap::IndexMap;
+    use psy_common::FileId;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingVisitor {
+        visited: Vec<&'static str>,
+    }
+
+    impl AstVisitor<u32, ()> for RecordingVisitor {
+        type Expr = ExprNode<u32>;
+        type Stmt = StmtNode;
+        type Definition = DefinitionNode;
+        type ExprResult = ();
+        type StmtResult = ();
+        type DefinitionResult = ();
+        type Context = DefaultVisitorContext<'static, u32, ()>;
+        type Error = psy_common::Error;
+
+        fn visit_use(&mut self, _: DefId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("use"); Ok(()) }
+        fn visit_path(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("path"); Ok(()) }
+        fn visit_index_access(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("index"); Ok(()) }
+        fn visit_member_access(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("member"); Ok(()) }
+        fn visit_intrinsic_expr(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("intrinsic_expr"); Ok(()) }
+        fn visit_value(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("value"); Ok(()) }
+        fn visit_binary(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("binary"); Ok(()) }
+        fn visit_unary(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("unary"); Ok(()) }
+        fn visit_call(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("call"); Ok(()) }
+        fn visit_member_call(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("member_call"); Ok(()) }
+        fn visit_cast(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("cast"); Ok(()) }
+        fn visit_lambda_function(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("lambda"); Ok(()) }
+        fn visit_block_expr(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("block"); Ok(()) }
+        fn visit_while(&mut self, _: StmtId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("while"); Ok(()) }
+        fn visit_for(&mut self, _: StmtId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("for"); Ok(()) }
+        fn visit_assignment(&mut self, _: StmtId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("assign"); Ok(()) }
+        fn visit_variable(&mut self, _: StmtId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("var"); Ok(()) }
+        fn visit_return(&mut self, _: StmtId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("return"); Ok(()) }
+        fn visit_intrinsic_stmt(&mut self, _: StmtId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("intrinsic_stmt"); Ok(()) }
+        fn visit_match(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("match"); Ok(()) }
+        fn visit_parentheses(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("parens"); Ok(()) }
+        fn visit_impl(&mut self, _: DefId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("impl"); Ok(()) }
+        fn visit_trait_impl(&mut self, _: DefId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("trait_impl"); Ok(()) }
+        fn visit_trait(&mut self, _: DefId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("trait"); Ok(()) }
+        fn visit_function(&mut self, _: DefId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("fn"); Ok(()) }
+        fn visit_struct(&mut self, _: DefId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("struct"); Ok(()) }
+        fn visit_if_expr(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("if"); Ok(()) }
+        fn visit_type_alias(&mut self, _: DefId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("type_alias"); Ok(()) }
+        fn visit_const(&mut self, _: DefId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("const"); Ok(()) }
+        fn visit_tuple(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("tuple"); Ok(()) }
+        fn visit_tuple_access(&mut self, _: ExprId, _: &mut Self::Context) -> Result<(), Self::Error> { self.visited.push("tuple_access"); Ok(()) }
+    }
+
+    #[test]
+    fn visitor_dispatches_every_program_definition_stmt_and_expr_variant() {
+        let loc = Location::default();
+        let ident = Identifier::new(IdentId(1), loc);
+        let program = Box::leak(Box::new(Program::<u32>::new()));
+
+        let e0 = program.exprs.alloc_item(ExprNode::Value(ValueNode::Felt(1, loc)));
+        let expr_ids = vec![
+            program.exprs.alloc_item(ExprNode::Path(PathNode::from_target(UncheckedType::Unknown))),
+            e0,
+            program.exprs.alloc_item(ExprNode::Binary(BinaryNode::new(e0, BinaryOperator::Add, e0, loc))),
+            program.exprs.alloc_item(ExprNode::Unary(UnaryNode { operator: UnaryOperator::Not, rhs: e0, location: loc })),
+            program.exprs.alloc_item(ExprNode::Call(CallNode { callee: e0, generic_parameters: vec![], args: vec![], location: loc })),
+            program.exprs.alloc_item(ExprNode::MemberCall(MemberCallNode { receiver: e0, callee: e0, generic_parameters: vec![], args: vec![], location: loc })),
+            program.exprs.alloc_item(ExprNode::Cast(CastNode::new(e0, UncheckedType::Unknown, loc))),
+            program.exprs.alloc_item(ExprNode::IndexAccess(IndexAccessNode { target: e0, index: e0, location: loc })),
+            program.exprs.alloc_item(ExprNode::MemberAccess(MemberAccessNode { target: e0, field: ident, generic_parameters: vec![], location: loc })),
+            program.exprs.alloc_item(ExprNode::Intrinsic(IntrinsicExprNode::GetUserId { location: loc })),
+            program.exprs.alloc_item(ExprNode::LambdaFunction(LambdaFunctionNode { parameters: vec![], body: e0, return_type: None, location: loc })),
+            program.exprs.alloc_item(ExprNode::BlockExpr(BlockExprNode { stmts: vec![], expr: None, expr_comments: vec![], location: loc })),
+            program.exprs.alloc_item(ExprNode::IfExpr(IfExprNode { if_branch: Case::new(e0, e0, loc), elseif_branches: vec![], else_branch: None, location: loc })),
+            program.exprs.alloc_item(ExprNode::Tuple(TupleExprNode { elements: vec![], location: loc })),
+            program.exprs.alloc_item(ExprNode::TupleAccess(TupleAccessNode { target: e0, index: 0, location: loc })),
+            program.exprs.alloc_item(ExprNode::Match(MatchNode { scrutinee: e0, arms: vec![], location: loc })),
+            program.exprs.alloc_item(ExprNode::Parentheses(e0)),
+        ];
+
+        let use_def = program.defs.alloc_item(DefinitionNode::Use(UseNode {
+            visibility: Visibility::Private, kind: ident, segments: vec![], target: None, comments: vec![], location: loc,
+        }));
+        let def_ids = vec![
+            program.defs.alloc_item(DefinitionNode::Function(FunctionNode {
+                name: ident, parameters: vec![], generic_parameters: vec![], body: None, return_type: None,
+                qualifier: Qualifier { is_extern: false, is_const: false, location: loc }, visibility: Visibility::Private,
+                attrs: vec![], comments: vec![], location: loc,
+            })),
+            program.defs.alloc_item(DefinitionNode::Struct(StructNode {
+                name: ident, generic_parameters: vec![], fields: IndexMap::new(), attrs: vec![],
+                visibility: Visibility::Private, comments: vec![], location: loc, is_generated: false,
+            })),
+            program.defs.alloc_item(DefinitionNode::Impl(ImplNode {
+                generic_parameters: vec![], associated_types: IndexMap::new(), ty: UncheckedType::Unknown,
+                body: vec![], attrs: vec![], comments: vec![], location: loc, is_generated: false,
+            })),
+            program.defs.alloc_item(DefinitionNode::TraitImpl(TraitImplNode {
+                generic_parameters: vec![], associated_types: IndexMap::new(), trait_ty: UncheckedType::Unknown,
+                ty: UncheckedType::Unknown, body: vec![], attrs: vec![], comments: vec![], location: loc, is_generated: false,
+            })),
+            program.defs.alloc_item(DefinitionNode::Trait(TraitNode {
+                name: ident, associated_types: IndexMap::new(), generic_parameters: vec![], body: vec![],
+                visibility: Visibility::Private, comments: vec![], location: loc,
+            })),
+            program.defs.alloc_item(DefinitionNode::TypeAlias(TypeAliasNode {
+                name: ident, ty: UncheckedType::Unknown, visibility: Visibility::Private, comments: vec![], location: loc,
+            })),
+            program.defs.alloc_item(DefinitionNode::Const(ConstNode {
+                name: ident, ty: UncheckedType::Unknown, value: e0, visibility: Visibility::Private, comments: vec![], location: loc,
+            })),
+            use_def,
+        ];
+
+        let stmt_ids = vec![
+            program.stmts.alloc_item(StmtNode::While(WhileNode { predicate: e0, body: e0, comments: vec![], location: loc })),
+            program.stmts.alloc_item(StmtNode::For(ForNode { variable: ident, start: e0, end: e0, body: e0, comments: vec![], location: loc })),
+            program.stmts.alloc_item(StmtNode::Assignment(AssignmentNode::new(e0, AssignmentOperator::Eq, e0, vec![], loc))),
+            program.stmts.alloc_item(StmtNode::Variable(VariableNode {
+                name: ident, ty: UncheckedType::Unknown, qualifier: TypeQualifier::new(false, loc), value: e0, comments: vec![], location: loc,
+            })),
+            program.stmts.alloc_item(StmtNode::Return(ReturnNode { expr_id: None, comments: vec![], location: loc })),
+            program.stmts.alloc_item(StmtNode::Definition(use_def)),
+            program.stmts.alloc_item(StmtNode::Expression(e0)),
+            program.stmts.alloc_item(StmtNode::Intrinsic(IntrinsicStmtNode::ClearEntireTree { comments: vec![], location: loc })),
+        ];
+
+        let child = program.modules.add_node(ModuleNode {
+            name: ident, file_id: FileId(0), modules: vec![], inline_modules: vec![],
+            definitions: vec![use_def], visibility: Visibility::Public, comments: vec![], location: loc,
+        });
+        let root = program.modules.add_node(ModuleNode {
+            name: ident, file_id: FileId(0), modules: vec![], inline_modules: vec![],
+            definitions: def_ids, visibility: Visibility::Public, comments: vec![], location: loc,
+        });
+        program.add_module_child(Some(root), child);
+        program.dependency_graph.add_node(CrateId::from_module_id(root));
+
+        let mut ctx = DefaultVisitorContext::new(program);
+        let mut visitor = RecordingVisitor::default();
+        visitor.visit_program(&mut ctx).unwrap();
+        assert_eq!(
+            visitor.visited,
+            vec!["use", "fn", "struct", "impl", "trait_impl", "trait", "type_alias", "const", "use"]
+        );
+        assert!(ctx.node_path().is_empty());
+
+        visitor.visited.clear();
+        for stmt_id in stmt_ids {
+            visitor.visit_stmt(stmt_id, &mut ctx).unwrap();
+        }
+        assert_eq!(visitor.visited, vec!["while", "for", "assign", "var", "return", "use", "value", "intrinsic_stmt"]);
+
+        visitor.visited.clear();
+        for expr_id in expr_ids {
+            visitor.visit_expr(expr_id, &mut ctx).unwrap();
+        }
+        assert_eq!(
+            visitor.visited,
+            vec![
+                "path", "value", "binary", "unary", "call", "member_call", "cast", "index", "member",
+                "intrinsic_expr", "lambda", "block", "if", "tuple", "tuple_access", "match", "parens"
+            ]
+        );
+        assert!(ctx.node_path().is_empty());
+    }
+}

@@ -65,3 +65,33 @@ impl NodeInfo for AssignmentNode {
         NodeType::AssignmentStmt
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assignment_operator_display_and_node_info_cover_all_variants() {
+        let cases = [
+            (AssignmentOperator::Eq, "="),
+            (AssignmentOperator::AddAssign, "+="),
+            (AssignmentOperator::SubAssign, "-="),
+            (AssignmentOperator::MulAssign, "*="),
+            (AssignmentOperator::DivAssign, "/="),
+            (AssignmentOperator::ModAssign, "%="),
+            (AssignmentOperator::BitAndAssign, "&="),
+            (AssignmentOperator::BitOrAssign, "|="),
+            (AssignmentOperator::BitXorAssign, "^="),
+            (AssignmentOperator::BitShlAssign, "<<="),
+            (AssignmentOperator::BitShrAssign, ">>="),
+        ];
+        for (op, expected) in cases {
+            assert_eq!(op.to_string(), expected);
+        }
+        let node = AssignmentNode::new(ExprId(1), AssignmentOperator::BitShrAssign, ExprId(2), vec![], Location::default());
+        assert_eq!(node.target, ExprId(1));
+        assert_eq!(node.value, ExprId(2));
+        assert_eq!(node.operator, AssignmentOperator::BitShrAssign);
+        assert_eq!(node.node_type(), NodeType::AssignmentStmt);
+    }
+}

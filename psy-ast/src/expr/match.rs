@@ -35,3 +35,28 @@ impl NodeInfo for MatchNode {
         NodeType::MatchExpr
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use psy_common::FileId;
+
+    use super::*;
+
+    #[test]
+    fn match_node_and_patterns_report_type_and_location() {
+        let val_loc = Location::new(FileId(1), 4, 8);
+        let ph_loc = Location::new(FileId(1), 10, 11);
+        let val = MatchPattern::Value(ExprId(2), val_loc);
+        let ph = MatchPattern::PlaceHolder(ph_loc);
+        assert_eq!(val.location(), val_loc);
+        assert_eq!(ph.location(), ph_loc);
+        assert!(val.is_value());
+        assert!(ph.is_place_holder());
+        let node = MatchNode {
+            scrutinee: ExprId(0),
+            arms: vec![MatchArm { pattern: val, body: ExprId(3), location: val_loc }],
+            location: val_loc,
+        };
+        assert_eq!(node.node_type(), NodeType::MatchExpr);
+    }
+}

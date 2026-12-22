@@ -86,3 +86,74 @@ impl ExpectedToken {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use psy_common::FileId;
+    use psy_lexer::Token;
+
+    use super::*;
+
+    #[test]
+    fn expected_token_display_and_classification_cover_all_variants() {
+        assert_eq!(ExpectedToken::Keyword("fn").to_string(), "fn");
+        assert_eq!(ExpectedToken::Symbol(";".into()).to_string(), ";");
+        assert_eq!(ExpectedToken::Literal.to_string(), "literal");
+        assert_eq!(ExpectedToken::Ident.to_string(), "identifier");
+        assert_eq!(ExpectedToken::Type.to_string(), "type");
+        assert_eq!(ExpectedToken::Expression.to_string(), "expression");
+        assert_eq!(ExpectedToken::Statement.to_string(), "statement");
+        assert_eq!(ExpectedToken::Eof.to_string(), "end of file");
+
+        for kw in [
+            Token::KeywordConst, Token::KeywordLet, Token::KeywordMut, Token::KeywordFn,
+            Token::KeywordStruct, Token::KeywordImpl, Token::KeywordTrait, Token::KeywordReturn,
+            Token::KeywordMatch, Token::KeywordIf, Token::KeywordElse, Token::KeywordWhile,
+            Token::KeywordFor, Token::KeywordIn, Token::KeywordWhere, Token::KeywordAs,
+            Token::KeywordType, Token::KeywordExtern, Token::KeywordMod, Token::KeywordUse,
+            Token::KeywordSelf, Token::KeywordCrate, Token::KeywordSuper, Token::KeywordPub,
+        ] {
+            assert_eq!(ExpectedToken::from_token(&kw), ExpectedToken::Keyword("keyword"));
+        }
+
+        assert_eq!(ExpectedToken::from_token(&Token::Ident("x")), ExpectedToken::Ident);
+
+        for lit in [
+            Token::U64(1), Token::U32(1), Token::U128([0; 4]), Token::U256([0; 8]),
+            Token::FeltLiteral(1), Token::Bool(true), Token::String("s"),
+        ] {
+            assert_eq!(ExpectedToken::from_token(&lit), ExpectedToken::Literal);
+        }
+
+        for ty in [
+            Token::TypeBool, Token::TypeFelt, Token::TypeU64, Token::TypeU128,
+            Token::TypeU256, Token::TypeU32, Token::TypeArray, Token::TypeSelf,
+        ] {
+            assert_eq!(ExpectedToken::from_token(&ty), ExpectedToken::Type);
+        }
+
+        assert_eq!(ExpectedToken::from_token(&Token::OperatorAdd), ExpectedToken::Symbol("OperatorAdd".into()));
+    }
+
+    #[test]
+    fn error_display_formats_every_parser_variant() {
+        let loc = Location::new(FileId(0), 1, 2);
+        let cases = [
+            (Error::FileUnresolved, "File could not be resolved"),
+            (Error::FileParsedMultipleTimes(PathBuf::from("a.psy")), "File parsed multiple times: a.psy"),
+            (Error::NoEntryModule(PathBuf::from("pkg")), "No entry module found in pkg"),
+            (Error::InvalidModuleName, "Invalid module name"),
+            (Error::ExternFnNotInStd, "Extern function can only be defined in std"),
+            (Error::FunctionBodyMissing, "Missing function body"),
+            (Error::InvalidSelfParameter, "Invalid self parameter"),
+            (Error::UnexpectedEof { expected: vec![ExpectedToken::Eof], location: loc }, "unexpected end of file"),
+            (Error::UnexpectedToken { found: "Plus".into(), expected: vec![ExpectedToken::Expression], location: loc }, "unexpected token Plus"),
+            (Error::UnsupportedSyntax { feature: "empty".into(), location: loc }, "unsupported syntax: empty"),
+            (Error::DuplicateField { name: "x".into(), location: loc }, "duplicate field `x`"),
+            (Error::LexicalError { location: loc }, "lexical error"),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected);
+        }
+    }
+}

@@ -80,3 +80,41 @@ impl NodeInfo for BinaryNode {
         NodeType::BinaryExpr
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_operator_display_and_node_info_cover_all_variants() {
+        let cases = [
+            (BinaryOperator::Add, "+"),
+            (BinaryOperator::Sub, "-"),
+            (BinaryOperator::Mul, "*"),
+            (BinaryOperator::Div, "/"),
+            (BinaryOperator::Pow, "**"),
+            (BinaryOperator::Mod, "%"),
+            (BinaryOperator::BitShr, ">>"),
+            (BinaryOperator::BitShl, "<<"),
+            (BinaryOperator::BitAnd, "&"),
+            (BinaryOperator::BitOr, "|"),
+            (BinaryOperator::BitXor, "^"),
+            (BinaryOperator::And, "&&"),
+            (BinaryOperator::Or, "||"),
+            (BinaryOperator::Eq, "=="),
+            (BinaryOperator::Neq, "!="),
+            (BinaryOperator::Lt, "<"),
+            (BinaryOperator::Lte, "<="),
+            (BinaryOperator::Gt, ">"),
+            (BinaryOperator::Gte, ">="),
+        ];
+        for (op, expected) in cases {
+            assert_eq!(op.to_string(), expected);
+        }
+        let node = BinaryNode::new(ExprId(3), BinaryOperator::Pow, ExprId(4), Location::default());
+        assert_eq!(node.lhs, ExprId(3));
+        assert_eq!(node.rhs, ExprId(4));
+        assert_eq!(node.operator, BinaryOperator::Pow);
+        assert_eq!(node.node_type(), NodeType::BinaryExpr);
+    }
+}

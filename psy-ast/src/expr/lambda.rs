@@ -13,3 +13,19 @@ impl NodeInfo for LambdaFunctionNode {
         NodeType::LambdaFunctionExpr
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lambda_node_reports_lambda_node_type() {
+        let node = LambdaFunctionNode {
+            parameters: vec![],
+            body: ExprId(1),
+            return_type: None,
+            location: Location::default(),
+        };
+        assert_eq!(node.node_type(), NodeType::LambdaFunctionExpr);
+    }
+}

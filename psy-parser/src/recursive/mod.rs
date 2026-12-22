@@ -197,3 +197,79 @@ where
     let parser = ModuleParser::new(input, program, ctx)?;
     parser.parse(module_name, visibility)
 }
+
+#[cfg(test)]
+mod tests {
+    use psy_ast::{IdentId, Identifier, Location, Program, Visibility};
+    use psy_common::FileId;
+    use psy_vm::dpn::ops::{exec_context::QExecContext, sym_felt::SymFeltRef};
+
+    use super::*;
+    use crate::error::ExpectedToken;
+
+    #[test]
+    fn module_parser_reports_lexical_errors_and_collects_trailing_comments() {
+        let mut program = Program::<SymFeltRef>::new();
+        let mut ctx = QExecContext::new();
+        let bad = ModuleParser::new(
+            ParseModuleInput {
+                source: "fn f() { @ }",
+                file_id: FileId(3),
+                module_name: Identifier::new(IdentId::STD, Location::default()),
+                visibility: Visibility::Public,
+            },
+            &mut program,
+            &mut ctx,
+        );
+        assert!(matches!(bad, Err(Error::LexicalError { location }) if location.file_id == FileId(3) && location.start == 9 && location.end == 10));
+
+        let module = parse_module_into(
+            ParseModuleInput {
+                source: "// head\nmod ext;\nmod inner {}\nfn f() {}\n// tail\n",
+                file_id: FileId(4),
+                module_name: Identifier::new(IdentId::STD, Location::default()),
+                visibility: Visibility::Private,
+            },
+            &mut program,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(module.file_id, FileId(4));
+        assert_eq!(module.visibility, Visibility::Private);
+        assert_eq!(module.modules.len(), 1);
+        assert_eq!(module.inline_modules.len(), 1);
+        assert_eq!(module.definitions.len(), 1);
+        assert_eq!(module.comments.len(), 2);
+    }
+
+    #[test]
+    fn unexpected_distinguishes_token_from_eof() {
+        let mut program = Program::<SymFeltRef>::new();
+        let mut ctx = QExecContext::new();
+        let tok_parser = ModuleParser::new(
+            ParseModuleInput {
+                source: "+",
+                file_id: FileId(0),
+                module_name: Identifier::new(IdentId::STD, Location::default()),
+                visibility: Visibility::Public,
+            },
+            &mut program,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(matches!(tok_parser.unexpected(vec![ExpectedToken::Ident]), Error::UnexpectedToken { .. }));
+
+        let eof_parser = ModuleParser::new(
+            ParseModuleInput {
+                source: "",
+                file_id: FileId(0),
+                module_name: Identifier::new(IdentId::STD, Location::default()),
+                visibility: Visibility::Public,
+            },
+            &mut program,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(matches!(eof_parser.unexpected(vec![ExpectedToken::Eof]), Error::UnexpectedEof { .. }));
+    }
+}

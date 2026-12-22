@@ -69,4 +69,12 @@ mod tests {
         assert_eq!(PathBuf::from("../../a").normalize(), PathBuf::from("a"));
         assert_eq!(PathBuf::from("/../../a").normalize(), PathBuf::from("/a"));
     }
+
+    #[test]
+    fn normalize_handles_empty_dot_and_nested_parent_segments() {
+        assert_eq!(PathBuf::from("").normalize(), PathBuf::from(""));
+        assert_eq!(Path::new(".").normalize(), PathBuf::from(""));
+        assert_eq!(Path::new("..").normalize(), PathBuf::from(""));
+        assert_eq!(Path::new("/a/./b/../c/../d/").normalize(), PathBuf::from("/a/d"));
+    }
 }

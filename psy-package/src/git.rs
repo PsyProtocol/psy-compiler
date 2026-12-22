@@ -243,4 +243,63 @@ mod tests {
             dargo_crates().unwrap().join(PathBuf::from("example.test/org/repository/release"))
         );
     }
+
+    #[test]
+    fn rejects_empty_control_whitespace_and_malformed_ssh_urls() {
+        for bad in [
+            "",
+            "https://example.com/a\\b",
+            "https://example.com/a b",
+            "https://example.com/a\nb",
+            "https://:bad/org/repo",
+            "unknown://broken",
+            ":org/repo.git",
+            "git@github.com:",
+            "git@github.com:a:b.git",
+            "git@github.com:/abs.git",
+            "git@github.com:-flag.git",
+            "git@:org/repo.git",
+        ] {
+            assert!(git_dep_location_from_url(bad, "main").is_err(), "expected error for {bad:?}");
+        }
+        assert!(git_dep_location_from_url("https://example.com/org/repo.git", "v1\n").is_err());
+        assert!(git_dep_location_from_url("https://example.com/org/repo.git", ".").is_err());
+        assert!(git_dep_location_from_url("https://example.com/org/repo.git", "a//b").is_err());
+        assert!(resolve_folder_name(&Url::parse("http://example.com/a/../b").unwrap(), "main").is_ok());
+        assert!(super::push_safe_segment(&mut PathBuf::new(), "..", "path").is_err());
+        assert!(super::push_safe_segment(&mut PathBuf::new(), "a/b", "path").is_err());
+        assert!(super::push_safe_segment(&mut PathBuf::new(), "a\0b", "path").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn clone_git_repo_reports_nonzero_status_and_handles_latest_tag() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let saved_home = std::env::var("HOME").ok();
+        let saved_path = std::env::var("PATH").ok();
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake_git = bin.join("git");
+        std::fs::write(&fake_git, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        unsafe { std::env::set_var("HOME", temp.path()) };
+        unsafe { std::env::set_var("PATH", &bin) };
+        let fail = clone_git_repo("https://github.com/PsyProtocol/demo.git", crate::TAG_LATEST);
+        assert!(fail.as_deref().err().is_some_and(|m| m.contains("Git clone failed with status")));
+
+        std::fs::write(&fake_git, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ok = clone_git_repo("https://github.com/PsyProtocol/demo.git", crate::TAG_LATEST).unwrap();
+        assert!(ok.ends_with("github.com/PsyProtocol/demo.git/latest"));
+
+        unsafe { std::env::set_var("PATH", saved_path.unwrap_or_default()) };
+        match saved_home {
+            Some(home) => unsafe { std::env::set_var("HOME", home) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+    }
 }

@@ -273,4 +273,77 @@ mod tests {
             vec![Token::BlockComment("/* /* */"), Token::OperatorMul, Token::OperatorDiv]
         );
     }
+
+    #[test]
+    fn hex_and_uint_boundary_literals_and_overflows() {
+        let tokens: Vec<_> = lex_all("0x0 0Xff 0x100u64 0xffffffffffffffffffffffffffffffffu128 340282366920938463463374607431768211455u128")
+            .unwrap()
+            .into_iter()
+            .map(|t| t.kind)
+            .collect();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::FeltLiteral(0),
+                Token::FeltLiteral(255),
+                Token::U64(0x100),
+                Token::U128([u32::MAX; 4]),
+                Token::U128([u32::MAX; 4]),
+            ]
+        );
+
+        assert!(matches!(lex_all("0x10000000000000000u64").unwrap_err().kind, Error::InvalidWideInteger(_)));
+        assert!(matches!(lex_all("0x100000000000000000000000000000000u128").unwrap_err().kind, Error::InvalidWideInteger(_)));
+        assert!(matches!(lex_all("0x10000000000000000").unwrap_err().kind, Error::InvalidWideInteger(_)));
+        assert!(matches!(lex_all("0x10000000000000000000000000000000000000000000000000000000000000000u256").unwrap_err().kind, Error::InvalidWideInteger(_)));
+        assert_eq!(Error::default(), Error::InvalidToken);
+        assert_eq!(Error::InvalidToken.to_string(), "invalid token");
+    }
+
+    #[test]
+    fn string_escape_and_comment_boundaries() {
+        assert_eq!(lex_all(r#""""#).unwrap()[0].kind, Token::String(""));
+        assert_eq!(lex_all(r#""a\nb\tc\\d\"e""#).unwrap()[0].kind, Token::String(r#"a\nb\tc\\d\"e"#));
+        assert_eq!(lex_all("\"abc\\").unwrap_err().kind, Error::InvalidToken);
+        assert_eq!(lex_all("/**/").unwrap()[0].kind, Token::BlockComment("/**/"));
+        assert_eq!(lex_all("/* * ** / */").unwrap()[0].kind, Token::BlockComment("/* * ** / */"));
+        assert_eq!(lex_all("/*/").unwrap_err().kind, Error::InvalidToken);
+        let crlf = lex_all("// line\r\n42").unwrap();
+        assert_eq!(crlf[0].kind, Token::LineComment("// line"));
+        assert_eq!(crlf[1].kind, Token::FeltLiteral(42));
+    }
+
+    #[test]
+    fn compound_operators_and_system_intrinsics_lex_precisely() {
+        let kinds: Vec<_> = lex_all("<<= ^= |= &= %= /= += -= != <= >= && || << __ctx_get_session_proof_tree_root __invoke_deferred __secp256k1_verify __split_bits __sum_bits __emit")
+            .unwrap()
+            .into_iter()
+            .map(|t| t.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                Token::OperatorBitShlAssign,
+                Token::OperatorBitXorAssign,
+                Token::OperatorBitOrAssign,
+                Token::OperatorBitAndAssign,
+                Token::OperatorModAssign,
+                Token::OperatorDivAssign,
+                Token::OperatorAddAssign,
+                Token::OperatorSubAssign,
+                Token::OperatorNeq,
+                Token::OperatorLte,
+                Token::OperatorGte,
+                Token::OperatorAnd,
+                Token::OperatorOr,
+                Token::OperatorShl,
+                Token::IntrinsicCtxGetSessionProofTreeRoot,
+                Token::IntrinsicInvokeDeferred,
+                Token::IntrinsicSecp256k1Verify,
+                Token::IntrinsicSplitBits,
+                Token::IntrinsicSumBits,
+                Token::IntrinsicEmit,
+            ]
+        );
+    }
 }

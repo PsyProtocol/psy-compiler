@@ -677,6 +677,50 @@ mod dependency_cycle_tests {
             "symlinked remote dependency directory must be rejected: {result:?}"
         );
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn resolves_contained_cached_remote_dependency_and_rejects_escape() {
+        let saved_home = std::env::var("HOME").ok();
+        let temp = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("HOME", temp.path()) };
+
+        let cached_repo = temp.path().join("dargo/github.com/PsyProtocol/cached-repo.git/v1");
+        let sub_dir = cached_repo.join("crates/sub");
+        let _ = write_plain_manifest(&cached_repo, "[package]\nname = \"root_dep\"\ntype = \"lib\"\n");
+        let _ = write_plain_manifest(&sub_dir, "[package]\nname = \"sub_dep\"\ntype = \"lib\"\n");
+
+        let root_with_sub = temp.path().join("root_sub");
+        let sub_toml = write_plain_manifest(
+            &root_with_sub,
+            "[package]\nname = \"root_sub\"\ntype = \"lib\"\n[dependencies]\nsub = { git = \"https://github.com/PsyProtocol/cached-repo.git\", tag = \"v1\", directory = \"crates/sub\" }\nfull = { git = \"https://github.com/PsyProtocol/cached-repo.git\", tag = \"v1\" }\n",
+        );
+        let ws = resolve_workspace_from_toml(&sub_toml).unwrap();
+        assert_eq!(ws.package.dependencies.len(), 2);
+        let sub_pkg = ws.package.dependencies.get(&"sub".parse().unwrap()).unwrap().package();
+        assert_eq!(sub_pkg.root_dir, sub_dir.canonicalize().unwrap());
+        let full_pkg = ws.package.dependencies.get(&"full".parse().unwrap()).unwrap().package();
+        assert_eq!(full_pkg.root_dir, cached_repo.canonicalize().unwrap());
+
+        let root_escape = temp.path().join("root_escape");
+        let esc_toml = write_plain_manifest(
+            &root_escape,
+            "[package]\nname = \"root_escape\"\ntype = \"lib\"\n[dependencies]\nesc = { git = \"https://github.com/PsyProtocol/cached-repo.git\", tag = \"v1\", directory = \"../outside\" }\n",
+        );
+        let esc_err = resolve_workspace_from_toml(&esc_toml);
+        assert!(matches!(esc_err, Err(ManifestError::InvalidDirectory { .. })));
+
+        let saved_path = std::env::var("PATH").ok();
+        unsafe { std::env::set_var("PATH", "") };
+        let clone_err = try_clone_std("v0.0.0-missing");
+        assert!(matches!(clone_err, Err(ManifestError::GitError(ref msg)) if msg.contains("HTTPS") && msg.contains("SSH")));
+        unsafe { std::env::set_var("PATH", saved_path.unwrap_or_default()) };
+
+        match saved_home {
+            Some(home) => unsafe { std::env::set_var("HOME", home) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+    }
 }
 
 #[cfg(test)]
