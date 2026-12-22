@@ -3701,4 +3701,266 @@ impl SmallRef {
             "unexpected deploy error: {deploy}"
         );
     }
+
+    #[test]
+    #[serial]
+    fn failed_call_rolls_back_slot_and_imt_writes() {
+        init_chain();
+        *lock_last_compile() = None;
+
+        let source = r#"
+            #[contract]
+            #[derive(Storage)]
+            pub struct RollbackContract {
+                pub counter: Felt,
+                pub aux: Felt,
+            }
+
+            #[contract::write_method]
+            pub fn mutate_then_maybe_abort(next_val: Felt, aux_val: Felt, key_val: Felt, should_commit: Felt) {
+                let c = RollbackContractRef::new(ContractMetadata::current());
+                c.counter = next_val;
+                c.aux = aux_val;
+                let k: Hash = [key_val, 0, 0, 0];
+                let v: Hash = [key_val, next_val, 0, 0];
+                imt_set(k, v, 0, 128);
+                assert(should_commit == 1, "rollback triggered");
+            }
+
+            #[contract::view_method]
+            pub fn get_counter() -> Felt {
+                let c = RollbackContractRef::new(ContractMetadata::current());
+                c.counter.get()
+            }
+        "#;
+
+        let compiled = parse_result(&compile_source(source));
+        assert!(compiled.success, "fixture must compile, got {:?}", compiled.error);
+        let alice: serde_json::Value = serde_json::from_str(&create_account("Alice")).unwrap();
+        let alice_id = alice["user_id"].as_u64().unwrap();
+        let deployed: serde_json::Value = serde_json::from_str(&deploy_contract(alice_id)).unwrap();
+        assert_eq!(deployed["success"], true, "{deployed}");
+        let contract_id = deployed["contract_id"].as_u64().unwrap();
+
+        let ok_call: serde_json::Value =
+            serde_json::from_str(&call_contract(alice_id, contract_id, "mutate_then_maybe_abort", "[10, 0, 101, 1]")).unwrap();
+        assert_eq!(ok_call["success"], true, "{ok_call}");
+
+        let aborted: serde_json::Value =
+            serde_json::from_str(&call_contract(alice_id, contract_id, "mutate_then_maybe_abort", "[99, 77, 202, 0]")).unwrap();
+        assert_eq!(aborted["success"], false, "{aborted}");
+        assert!(
+            aborted["failure_message"].as_str().is_some_and(|msg| msg.contains("rollback triggered")),
+            "{aborted}"
+        );
+
+        let counter: serde_json::Value =
+            serde_json::from_str(&call_contract(alice_id, contract_id, "get_counter", "[]")).unwrap();
+        assert_eq!(counter["success"], true, "{counter}");
+        assert_eq!(counter["outputs"][0].as_u64(), Some(10));
+
+        let slots: serde_json::Value = serde_json::from_str(&read_contract_state(contract_id, alice_id)).unwrap();
+        let slot_entries = slots.as_array().expect("state array");
+        assert_eq!(slot_entries.len(), 1, "{slot_entries:?}");
+        assert_eq!(slot_entries[0]["slot_index"].as_u64(), Some(0));
+        assert_eq!(slot_entries[0]["value"].as_u64(), Some(10));
+
+        let imt: serde_json::Value = serde_json::from_str(&read_imt_state(contract_id as u32, alice_id as u32)).unwrap();
+        let imt_entries = imt.as_array().expect("imt array");
+        assert_eq!(imt_entries.len(), 1, "{imt_entries:?}");
+        assert_eq!(imt_entries[0]["key"][0].as_u64(), Some(101));
+    }
+
+    #[test]
+    #[serial]
+    fn call_contract_rejects_methods_reading_user_balance() {
+        init_chain();
+        *lock_last_compile() = None;
+
+        let source = r#"
+            use std::prelude::*;
+
+            #[contract]
+            #[derive(Storage)]
+            pub struct BalanceProbe {
+                pub x: Felt,
+            }
+
+            #[contract::view_method]
+            pub fn peek_balance() -> Felt {
+                return get_user_balance();
+            }
+        "#;
+        let compiled = parse_result(&compile_source(source));
+        assert!(compiled.success, "fixture must compile, got {:?}", compiled.error);
+        let alice: serde_json::Value = serde_json::from_str(&create_account("Alice")).unwrap();
+        let alice_id = alice["user_id"].as_u64().unwrap();
+        let deployed: serde_json::Value = serde_json::from_str(&deploy_contract(alice_id)).unwrap();
+        assert_eq!(deployed["success"], true, "{deployed}");
+        let contract_id = deployed["contract_id"].as_u64().unwrap();
+
+        let call_res: serde_json::Value =
+            serde_json::from_str(&call_contract(alice_id, contract_id, "peek_balance", "[]")).unwrap();
+        assert_eq!(call_res["success"], false, "{call_res}");
+        assert_eq!(
+            call_res["error"].as_str(),
+            Some("Session start user balance unavailable in chain simulation")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn read_contract_state_truncates_slots_at_256_bound() {
+        init_chain();
+        let alice: serde_json::Value = serde_json::from_str(&create_account("Alice")).unwrap();
+        let user_id = alice["user_id"].as_u64().unwrap();
+        with_chain(|chain| {
+            chain.contracts.push(DeployedContract {
+                contract_id: 100,
+                name: "Wide".to_string(),
+                deployer_id: user_id,
+                abi: Abi {
+                    schema_version: "2.0.0".to_string(),
+                    contract: psy_abi::AbiContract {
+                        name: "Wide".to_string(),
+                        state_tree_height: 9,
+                        state: vec![],
+                        state_layout: psy_abi::AbiStateLayout::empty(),
+                        methods: vec![],
+                    },
+                    types: vec![],
+                },
+                circuit_definitions: vec![],
+                state_tree_height: 9,
+            });
+            chain.state.set_slot(user_id, 100, 255, 55);
+            chain.state.set_slot(user_id, 100, 256, 66);
+            Ok(())
+        })
+        .unwrap();
+
+        let entries: serde_json::Value = serde_json::from_str(&read_contract_state(100, user_id)).unwrap();
+        let arr = entries.as_array().expect("entries array");
+        assert_eq!(arr.len(), 1, "{arr:?}");
+        assert_eq!(arr[0]["slot_index"].as_u64(), Some(255));
+        assert_eq!(arr[0]["value"].as_u64(), Some(55));
+    }
+
+    #[test]
+    #[serial]
+    fn interpret_source_keeps_cached_compile_for_deploy_and_call() {
+        init_chain();
+        *lock_last_compile() = None;
+
+        let contract_src = r#"
+            #[contract]
+            #[derive(Storage)]
+            pub struct CacheContract {
+                pub v: Felt,
+            }
+
+            #[contract::view_method]
+            pub fn answer() -> Felt {
+                return 42;
+            }
+        "#;
+        let compiled = parse_result(&compile_source(contract_src));
+        assert!(compiled.success, "{:?}", compiled.error);
+
+        let interpreted: TestInterpretResult = serde_json::from_str(&interpret_source(
+            "fn main(x: Felt) -> Felt { return x + 100; }",
+            r#"{"inputs":[7]}"#,
+        ))
+        .unwrap();
+        assert!(interpreted.success, "{:?}", interpreted.error);
+        assert_eq!(interpreted.execution_result.unwrap()["outputs"][0].as_u64(), Some(107));
+
+        let alice: serde_json::Value = serde_json::from_str(&create_account("Alice")).unwrap();
+        let alice_id = alice["user_id"].as_u64().unwrap();
+        let deployed: serde_json::Value = serde_json::from_str(&deploy_contract(alice_id)).unwrap();
+        assert_eq!(deployed["success"], true, "{deployed}");
+        let contract_id = deployed["contract_id"].as_u64().unwrap();
+
+        let call_res: serde_json::Value =
+            serde_json::from_str(&call_contract(alice_id, contract_id, "answer", "[]")).unwrap();
+        assert_eq!(call_res["success"], true, "{call_res}");
+        assert_eq!(call_res["outputs"][0].as_u64(), Some(42));
+
+        let bad_project = parse_result(&compile_project(r#"{"entry":["main"],"method_names":[],"files":[[["main"],"fn main() {}"]]}"#));
+        assert!(!bad_project.success);
+        assert!(bad_project.error.unwrap_or_default().contains("method_names must not be empty"));
+        let after_bad: serde_json::Value = serde_json::from_str(&deploy_contract(alice_id)).unwrap();
+        assert_eq!(after_bad["success"], false);
+
+        assert!(parse_result(&compile_source(contract_src)).success);
+        let recovered: serde_json::Value = serde_json::from_str(&deploy_contract(alice_id)).unwrap();
+        assert_eq!(recovered["success"], true, "{recovered}");
+    }
+
+    #[test]
+    #[serial]
+    fn remaining_wasm_error_paths_return_structured_errors() {
+        let bad_dargo_path = serde_json::json!({
+            "root": "root",
+            "packages": [{
+                "id": "root",
+                "manifest": "[package]\nname = \"root\"\ntype = \"bin\"\n",
+                "files": { "../escape.psy": "fn main() {}" },
+                "dependencies": {}
+            }]
+        });
+        let bad_path_res = parse_result(&compile_dargo_project(&bad_dargo_path.to_string()));
+        assert!(!bad_path_res.success);
+        assert!(bad_path_res.error.unwrap_or_default().contains("Invalid relative VFS path"));
+
+        let huge_contract = r#"
+            #[contract]
+            #[derive(Storage)]
+            pub struct TooTall {
+                pub m: Map<Felt, Felt, 4294967295u32>,
+                pub tail: Felt,
+            }
+            #[contract::view_method]
+            pub fn peek() -> Felt {
+                return 1;
+            }
+        "#;
+        let tall_res = parse_result(&compile_source(huge_contract));
+        assert!(!tall_res.success);
+        assert!(tall_res.error.unwrap_or_default().contains("state_tree_height"));
+
+        let tall_dargo = dargo_project(huge_contract);
+        let tall_dargo_res = parse_result(&compile_dargo_project(&tall_dargo.to_string()));
+        assert!(!tall_dargo_res.success);
+        assert!(tall_dargo_res.error.unwrap_or_default().contains("state_tree_height"));
+
+        let entry = PathBuf::from("/vfs/src/main.psy");
+        let mut graph = Graph::new();
+        graph.add_node(entry.clone());
+        let mut interpreted_prog = psy_interpreter::interpret_vfs_files(
+            None,
+            vec!["main".to_string()],
+            graph,
+            vec![(entry, Arc::<str>::from("fn main() -> Felt { return 1; }"))],
+        )
+        .unwrap();
+        let fake_circuit = DPNFunctionCircuitDefinition {
+            name: "missing_from_program".to_string(),
+            ..interpreted_prog.compile_results[0].clone()
+        };
+        let (_height, abi_err) = extract_abi_and_height(&mut interpreted_prog, &[fake_circuit], None);
+        assert!(abi_err.is_err());
+
+        assert!(validate_state_tree_height(0).is_err());
+        assert_eq!(source_vfs_to_pathbuf(&VfsPath::Real(PathBuf::from("/tmp/a.psy"))), PathBuf::from("/tmp/a.psy"));
+
+        let no_method_res: TestInterpretResult =
+            serde_json::from_str(&interpret_source("pub struct Empty {}", "{}")).unwrap();
+        assert!(!no_method_res.success);
+
+        *CHAIN.lock().unwrap() = None;
+        let read_uninit: serde_json::Value = serde_json::from_str(&read_contract_state(1, 1)).unwrap();
+        assert_eq!(read_uninit["error"].as_str(), Some("Chain not initialized. Call init_chain() first."));
+        init_chain();
+    }
 }
