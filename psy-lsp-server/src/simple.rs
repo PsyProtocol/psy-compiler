@@ -58,15 +58,27 @@ impl QLspSimple {
     }
 
     pub fn get_ctx_read(&self) -> RwLockReadGuard<'_, TypeCheckerVisitorContext<SymFeltRef, QExecContext>> {
-        self.ctx.read().expect("ctx read lock poisoned")
+        self.ctx.read().unwrap_or_else(|poisoned| {
+            self.ctx.clear_poison();
+            poisoned.into_inner()
+        })
     }
 
     pub fn get_ctx_write(&self) -> RwLockWriteGuard<'_, TypeCheckerVisitorContext<SymFeltRef, QExecContext>> {
-        self.ctx.write().expect("ctx write lock poisoned")
+        self.ctx.write().unwrap_or_else(|poisoned| {
+            self.ctx.clear_poison();
+            poisoned.into_inner()
+        })
     }
 
     pub fn get_root_path(&self) -> PathBuf {
-        self.root_path.read().expect("root_path read lock poisoned").clone()
+        self.root_path
+            .read()
+            .unwrap_or_else(|poisoned| {
+                self.root_path.clear_poison();
+                poisoned.into_inner()
+            })
+            .clone()
     }
     pub fn root_uri(&self) -> Option<Url> {
         let path = self.get_root_path();
@@ -93,20 +105,32 @@ impl QLspSimple {
         self.crate_path_graph_cache.read().ok().and_then(|map| map.get(path).cloned())
     }
     pub fn set_crate_path_graph_cache(&self, path: PathBuf, graph: Graph<PathBuf>) {
-        let mut map = self.crate_path_graph_cache.write().expect("lock poisoned");
+        let mut map = self.crate_path_graph_cache.write().unwrap_or_else(|poisoned| {
+            self.crate_path_graph_cache.clear_poison();
+            poisoned.into_inner()
+        });
         map.insert(path, graph);
     }
     pub fn clear_all_crate_path_graph_cache(&self) {
-        let mut map = self.crate_path_graph_cache.write().expect("lock poisoned");
+        let mut map = self.crate_path_graph_cache.write().unwrap_or_else(|poisoned| {
+            self.crate_path_graph_cache.clear_poison();
+            poisoned.into_inner()
+        });
         map.clear();
     }
     pub fn remove_crate_path_graph_cache(&self, path: &PathBuf) {
-        let mut map = self.crate_path_graph_cache.write().expect("lock poisoned");
+        let mut map = self.crate_path_graph_cache.write().unwrap_or_else(|poisoned| {
+            self.crate_path_graph_cache.clear_poison();
+            poisoned.into_inner()
+        });
         map.remove(path);
     }
 
     pub fn set_last_diagnostics(&self, bundle: DiagnosticBundle) {
-        let mut guard = self.last_diagnostics.write().expect("lock poisoned");
+        let mut guard = self.last_diagnostics.write().unwrap_or_else(|poisoned| {
+            self.last_diagnostics.clear_poison();
+            poisoned.into_inner()
+        });
         *guard = Some(bundle);
     }
 
@@ -115,7 +139,10 @@ impl QLspSimple {
     }
 
     pub fn clear_last_diagnostics(&self) {
-        let mut guard = self.last_diagnostics.write().expect("lock poisoned");
+        let mut guard = self.last_diagnostics.write().unwrap_or_else(|poisoned| {
+            self.last_diagnostics.clear_poison();
+            poisoned.into_inner()
+        });
         *guard = None;
     }
     pub async fn maybe_publish_cached_diagnostics(&self, uri: &Url) {

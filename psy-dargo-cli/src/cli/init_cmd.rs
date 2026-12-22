@@ -29,18 +29,21 @@ pub(crate) fn run(args: InitCommand, config: DargoConfig) -> Result<()> {
     let package_name = match args.name {
         Some(name) => name,
         None => {
-            let name = config.program_dir.file_name().unwrap().to_str().unwrap();
+            let name = config
+                .program_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| CliError::InvalidPackageName(config.program_dir.display().to_string()))?;
             name.parse().map_err(|_| CliError::InvalidPackageName(name.into()))?
         }
     };
 
     let package_type = if args.lib { PackageType::Library } else { PackageType::Binary };
-    initialize_project(config.program_dir, package_name, package_type);
-    Ok(())
+    initialize_project(config.program_dir, package_name, package_type)
 }
 
 /// Initializes a new project in `package_dir`.
-pub(crate) fn initialize_project(package_dir: PathBuf, package_name: CrateName, package_type: PackageType) {
+pub(crate) fn initialize_project(package_dir: PathBuf, package_name: CrateName, package_type: PackageType) -> Result<()> {
     let src_dir = package_dir.join("src");
 
     let toml_contents = format!(
@@ -52,18 +55,19 @@ authors = [""]
 [dependencies]"#
     );
 
-    write_to_file(toml_contents.as_bytes(), &package_dir.join("Dargo.toml")).unwrap();
+    write_to_file(toml_contents.as_bytes(), &package_dir.join("Dargo.toml"))?;
     // This uses the `match` syntax instead of `if` so we get a compile error when
     // we add new package types (which likely need new template files)
     match package_type {
         PackageType::Binary => {
-            write_to_file(BIN_EXAMPLE.as_bytes(), &src_dir.join("main.psy")).unwrap();
+            write_to_file(BIN_EXAMPLE.as_bytes(), &src_dir.join("main.psy"))?;
         }
         PackageType::Library => {
-            write_to_file(LIB_EXAMPLE.as_bytes(), &src_dir.join("lib.psy")).unwrap();
+            write_to_file(LIB_EXAMPLE.as_bytes(), &src_dir.join("lib.psy"))?;
         }
     };
     println!("Project successfully created! It is located at {}", package_dir.display());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -81,7 +85,7 @@ mod tests {
         for (suffix, package_type, entry) in [("bin", PackageType::Binary, "main.psy"), ("lib", PackageType::Library, "lib.psy")] {
             let directory = temporary_project_dir(suffix);
             let _ = fs::remove_dir_all(&directory);
-            initialize_project(directory.clone(), "demo".parse().unwrap(), package_type);
+            initialize_project(directory.clone(), "demo".parse().unwrap(), package_type).unwrap();
 
             let manifest = fs::read_to_string(directory.join("Dargo.toml")).unwrap();
             assert!(manifest.contains("name = \"demo\""));

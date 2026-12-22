@@ -79,7 +79,9 @@ pub struct DargoConfig {
 fn parse_path(path: &str) -> std::result::Result<PathBuf, String> {
     let mut path: PathBuf = path.parse().map_err(|e| format!("failed to parse path: {e}"))?;
     if !path.is_absolute() {
-        path = std::env::current_dir().unwrap().join(path);
+        path = std::env::current_dir()
+            .map_err(|e| format!("failed to read current directory: {e}"))?
+            .join(path);
     }
     Ok(path)
 }
@@ -149,6 +151,15 @@ pub fn resolve_crate_path_graph(workspace: &Workspace, entry_path: Option<PathBu
 }
 
 pub fn save_build_artifact_to_file<T: ?Sized + serde::Serialize>(build_artifact: &T, artifact_name: &str, output_dir: &Path) -> Result<PathBuf> {
+    save_json_artifact(build_artifact, artifact_name, output_dir, false)
+}
+
+pub fn save_json_artifact<T: ?Sized + serde::Serialize>(
+    build_artifact: &T,
+    artifact_name: &str,
+    output_dir: &Path,
+    pretty: bool,
+) -> Result<PathBuf> {
     validate_artifact_name(artifact_name)?;
     let artifact_path = output_dir.join(artifact_name);
     let artifact_path = match artifact_path.extension().and_then(|ext| ext.to_str()) {
@@ -161,7 +172,11 @@ pub fn save_build_artifact_to_file<T: ?Sized + serde::Serialize>(build_artifact:
                 .to_string_lossy()
         )),
     };
-    let bytes = serde_json::to_vec(build_artifact)?;
+    let bytes = if pretty {
+        serde_json::to_vec_pretty(build_artifact)?
+    } else {
+        serde_json::to_vec(build_artifact)?
+    };
     write_to_file(&bytes, &artifact_path)?;
     Ok(artifact_path)
 }

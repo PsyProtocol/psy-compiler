@@ -124,4 +124,62 @@ mod tests {
         let event = ctx.format_file(&std_module_path("event.psy")).expect("format event.psy");
         assert!(event.contains("__emit(self)"), "{event}");
     }
+
+    #[test]
+    #[serial]
+    fn formatter_preserves_impl_attrs_trait_generics_pub_type_and_user_std_imports() {
+        let dir = std::env::temp_dir().join(format!("dargo_fmt_preserve_syntax_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let entry = dir.join("main.psy");
+        let source = r#"pub use std::prelude::get_user_id;
+use std::prelude::get_contract_id;
+
+pub type Amount = Felt;
+
+pub trait Calc {
+    #[inline]
+    fn compute<T>(x: T) -> T;
+}
+
+pub struct Boxed {
+    pub value: Felt,
+}
+
+#[custom_impl]
+impl Boxed {
+    pub fn get(self) -> Felt {
+        return self.value;
+    }
+}
+
+#[custom_trait_impl]
+impl Calc for Boxed {
+    fn compute<T>(x: T) -> T {
+        return x;
+    }
+}
+
+fn main() -> Felt {
+    return get_user_id() + get_contract_id();
+}
+"#;
+        std::fs::write(&entry, source).unwrap();
+        let result = run(FmtCommand { file: entry.clone() });
+        let formatted = std::fs::read_to_string(&entry).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        result.expect("fmt must succeed");
+        assert!(
+            formatted.lines().any(|line| line.trim() == "pub use std::prelude::get_user_id;"),
+            "dropped pub use std import:\n{formatted}"
+        );
+        assert!(
+            formatted.lines().any(|line| line.trim() == "use std::prelude::get_contract_id;"),
+            "dropped private user std import:\n{formatted}"
+        );
+        assert!(formatted.contains("pub type Amount = Felt;"), "dropped pub on type alias:\n{formatted}");
+        assert!(formatted.contains("#[inline]"), "dropped trait method attr:\n{formatted}");
+        assert!(formatted.contains("fn compute<T>(x: T) -> T;"), "dropped trait method generics:\n{formatted}");
+        assert!(formatted.contains("#[custom_impl]\nimpl Boxed"), "dropped impl attr:\n{formatted}");
+        assert!(formatted.contains("#[custom_trait_impl]\nimpl Calc for Boxed"), "dropped trait impl attr:\n{formatted}");
+    }
 }

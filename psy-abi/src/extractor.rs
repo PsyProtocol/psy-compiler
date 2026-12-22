@@ -56,7 +56,7 @@ impl AbiExtractor {
         let mut types: Vec<AbiStructType> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for (name, struct_node) in &struct_nodes {
-            if self.is_internal_type(name) || contract_struct.is_some_and(|node| std::ptr::eq(node, *struct_node)) {
+            if self.is_internal_type(name, struct_node) || contract_struct.is_some_and(|node| std::ptr::eq(node, *struct_node)) {
                 continue;
             }
             if !seen.insert(name.clone()) {
@@ -72,15 +72,15 @@ impl AbiExtractor {
                 .enumerate()
                 .map(|(field_idx, (fname, field))| {
                     let felt_size = self.state_felt_size_for_type(&ctx, &field.ty, &struct_nodes, &mut struct_layouts.clone());
-                    AbiStructField {
+                    Ok(AbiStructField {
                         name: ctx.ident(*fname).0.to_string(),
-                        ty: self.unchecked_type_to_typeref(&ctx, &field.ty),
+                        ty: self.unchecked_type_to_typeref(&ctx, &field.ty)?,
                         offset_within_parent: layout.fields.get(field_idx).map(|f| f.offset).unwrap_or(0),
                         felt_size,
                         visibility: field_visibility(&field.visibility),
-                    }
+                    })
                 })
-                .collect();
+                .collect::<Result<Vec<_>, psy_common::Error>>()?;
             types.push(AbiStructType {
                 kind: AbiTypeKind::Struct,
                 name: name.clone(),
@@ -95,9 +95,10 @@ impl AbiExtractor {
         // The public `state` list stays filtered, but the canonical manifest keeps
         // every physical field, including private prefix, interleaved, and trailing
         // storage, plus map alignment and the recursive storage footprint.
-        let (state, manifest, _total_virtual_felts) = contract_struct
-            .map(|sn| self.extract_canonical_state(&ctx, sn, &struct_nodes, &struct_layouts))
-            .unwrap_or_else(|| (Vec::new(), Vec::new(), 0));
+        let (state, manifest, _total_virtual_felts) = match contract_struct {
+            Some(sn) => self.extract_canonical_state(&ctx, sn, &struct_nodes, &struct_layouts)?,
+            None => (Vec::new(), Vec::new(), 0),
+        };
         let state_layout = AbiStateLayout::from_state_fields(&manifest, &types).map_err(|error| psy_common::Error::Message(error.to_string()))?;
 
         // --- Build methods ---
@@ -136,9 +137,26 @@ impl AbiExtractor {
         let struct_nodes = self.collect_struct_nodes(&ctx);
         let struct_layouts = self.compute_struct_layouts(&ctx, &struct_nodes);
         let (_, _, total_virtual_felts) = contract_struct
-            .map(|sn| self.extract_canonical_state(&ctx, sn, &struct_nodes, &struct_layouts))
+            .and_then(|sn| self.extract_canonical_state(&ctx, sn, &struct_nodes, &struct_layouts).ok())
             .unwrap_or_else(|| (Vec::new(), Vec::new(), 0));
         state_tree_height_for_total_felts(total_virtual_felts)
+    }
+
+    pub fn extract_contract_abi<F: Clone + From<u32> + Debug, I, S>(
+        &self,
+        program: &mut Program<F>,
+        methods: I,
+    ) -> Result<Abi, psy_common::Error>
+    where
+        I: IntoIterator<Item = (S, u32, bool)>,
+        S: Into<String>,
+    {
+        let state_tree_height = self.compute_state_tree_height(program);
+        let method_metadata: HashMap<String, (u32, bool)> = methods
+            .into_iter()
+            .map(|(name, method_id, is_view)| (name.into(), (method_id, is_view)))
+            .collect();
+        self.extract_abi(program, state_tree_height, &method_metadata)
     }
 
     /// Convert an `UncheckedType` into a `TypeRef`.
@@ -146,7 +164,7 @@ impl AbiExtractor {
         &self,
         ctx: &DefaultVisitorContext<F, ()>,
         ty: &UncheckedType,
-    ) -> TypeRef {
+    ) -> Result<TypeRef, psy_common::Error> {
         match ty {
             UncheckedType::Basic(identifier) => {
                 let name = ctx.ident(*identifier).0.to_string();
@@ -154,49 +172,62 @@ impl AbiExtractor {
             }
             UncheckedType::Path(path) => match self.resolved_path_type(ctx, path) {
                 Some(resolved) => self.unchecked_type_to_typeref(ctx, resolved),
-                None => TypeRef::Struct { name: "unresolved".into() },
+                None => Ok(TypeRef::Struct { name: "unresolved".into() }),
             },
             UncheckedType::Array(inner, size, _) => {
                 let struct_nodes = self.collect_struct_nodes(ctx);
                 let mut layouts = self.compute_struct_layouts(ctx, &struct_nodes);
-                let item = self.unchecked_type_to_typeref(ctx, inner);
+                let item = self.unchecked_type_to_typeref(ctx, inner)?;
                 let item_felt_size = self.felt_size_for_type(ctx, inner, &struct_nodes, &mut layouts);
-                TypeRef::Array {
+                Ok(TypeRef::Array {
                     item: Box::new(item),
                     length: size.as_u64().unwrap_or(0),
                     item_felt_size,
-                }
+                })
             }
             UncheckedType::Generic(identifier, generics, _) => {
                 let type_name = ctx.ident(*identifier).0.as_str();
                 if let Some((map_kind, key, value, capacity)) =
-                    self.extract_canonical_map_info(ctx, type_name, generics)
+                    self.extract_canonical_map_info(ctx, type_name, generics)?
                 {
-                    let value_felt_size = self.felt_size_for_type(ctx, &generics[1], &self.collect_struct_nodes(ctx), &mut self.compute_struct_layouts(ctx, &self.collect_struct_nodes(ctx)));
-                    return TypeRef::Map {
+                    let struct_nodes = self.collect_struct_nodes(ctx);
+                    let mut layouts = self.compute_struct_layouts(ctx, &struct_nodes);
+                    let value_felt_size = self.felt_size_for_type(ctx, &generics[1], &struct_nodes, &mut layouts);
+                    return Ok(TypeRef::Map {
                         map_kind,
                         key: Box::new(key),
                         value: Box::new(value),
                         capacity,
                         value_felt_size,
                         alignment_felts: 4,
-                    };
+                    });
                 }
                 self.named_type_to_typeref(type_name, ctx)
             }
-            _ => TypeRef::Primitive {
+            UncheckedType::Tuple(elements, _) => {
+                let elements = elements
+                    .iter()
+                    .map(|element| self.unchecked_type_to_typeref(ctx, element))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(TypeRef::Tuple { elements })
+            }
+            _ => Ok(TypeRef::Primitive {
                 name: PrimitiveTypeName::Felt,
-            },
+            }),
         }
     }
 
     /// Map a named type to a `TypeRef` — primitives, structs, or unknown (Felt fallback).
-    fn named_type_to_typeref<F: Clone + From<u32> + Debug>(&self, name: &str, ctx: &DefaultVisitorContext<F, ()>) -> TypeRef {
+    fn named_type_to_typeref<F: Clone + From<u32> + Debug>(
+        &self,
+        name: &str,
+        ctx: &DefaultVisitorContext<F, ()>,
+    ) -> Result<TypeRef, psy_common::Error> {
         if let Some(target) = self.type_alias_target(ctx, name) {
             return self.unchecked_type_to_typeref(ctx, target);
         }
 
-        match name {
+        Ok(match name {
             "Felt" => TypeRef::Primitive { name: PrimitiveTypeName::Felt },
             "Bool" | "bool" => TypeRef::Primitive { name: PrimitiveTypeName::Bool },
             "u32" => TypeRef::Primitive { name: PrimitiveTypeName::U32 },
@@ -208,7 +239,7 @@ impl AbiExtractor {
                 // If it's a known struct, reference it
                 TypeRef::Struct { name: other.to_string() }
             }
-        }
+        })
     }
 
     /// Extract map info as `TypeRef`s.
@@ -217,20 +248,25 @@ impl AbiExtractor {
         ctx: &DefaultVisitorContext<F, ()>,
         type_name: &str,
         generics: &[UncheckedType],
-    ) -> Option<(MapKind, TypeRef, TypeRef, usize)> {
+    ) -> Result<Option<(MapKind, TypeRef, TypeRef, usize)>, psy_common::Error> {
         let map_kind = match type_name {
             "ContractHashMap" => MapKind::ContractHashMap,
             "Map" => MapKind::Map,
             "NamespacedMap" => MapKind::NamespacedMap,
-            _ => return None,
+            _ => return Ok(None),
         };
         if generics.len() < 3 {
-            return None;
+            return Ok(None);
         }
-        let key = self.unchecked_type_to_typeref(ctx, &generics[0]);
-        let value = self.unchecked_type_to_typeref(ctx, &generics[1]);
-        let capacity = self.const_len_from_type(ctx, &generics[2]).unwrap_or(0);
-        Some((map_kind, key, value, capacity))
+        let key = self.unchecked_type_to_typeref(ctx, &generics[0])?;
+        let value = self.unchecked_type_to_typeref(ctx, &generics[1])?;
+        let capacity = self.const_len_from_type(ctx, &generics[2]).ok_or_else(|| {
+            psy_common::Error::Message(format!(
+                "unresolved or ambiguous map capacity '{}'",
+                self.stringify_unchecked_type(ctx, &generics[2])
+            ))
+        })?;
+        Ok(Some((map_kind, key, value, capacity)))
     }
 
     /// Build state fields from the contract struct.
@@ -247,13 +283,13 @@ impl AbiExtractor {
         contract_struct: &StructNode,
         struct_nodes: &BTreeMap<String, &StructNode>,
         struct_layouts: &HashMap<String, StructLayout>,
-    ) -> (Vec<AbiStateField>, Vec<AbiStateField>, usize) {
+    ) -> Result<(Vec<AbiStateField>, Vec<AbiStateField>, usize), psy_common::Error> {
         let mut offset = 0usize;
         let mut public_fields = Vec::new();
         let mut manifest_fields = Vec::new();
 
         for (field_name, field) in &contract_struct.fields {
-            let ty = self.unchecked_type_to_typeref(ctx, &field.ty);
+            let ty = self.unchecked_type_to_typeref(ctx, &field.ty)?;
             let (felt_size, is_map) = self.canonical_felt_size_and_is_map(ctx, &field.ty, struct_nodes, struct_layouts);
             let aligned = if is_map { (offset + 3) & !3 } else { offset };
             let state_field = AbiStateField {
@@ -270,7 +306,7 @@ impl AbiExtractor {
             offset = aligned + felt_size;
         }
 
-        (public_fields, manifest_fields, offset)
+        Ok((public_fields, manifest_fields, offset))
     }
 
     fn extract_canonical_methods<F: Clone + From<u32> + Debug>(
@@ -286,7 +322,7 @@ impl AbiExtractor {
                 .ok_or_else(|| psy_common::Error::Message("compiled method declaration is not a function".into()))?;
             let name = ctx.ident(function.name);
             if let Some(&(method_id, is_view)) = method_metadata.get(name.0.as_str()) {
-                let method = self.function_to_canonical_method(ctx, function, method_id, is_view, &struct_nodes, struct_layouts);
+                let method = self.function_to_canonical_method(ctx, function, method_id, is_view, &struct_nodes, struct_layouts)?;
                 if let Some(&(inputs, outputs)) = ctx.program().compiled_method_widths.get(name.0.as_str()) {
                     if (method.input_felt_count, method.output_felt_count) != (inputs, outputs) {
                         return Err(psy_common::Error::Message(format!(
@@ -314,35 +350,38 @@ impl AbiExtractor {
         is_view: bool,
         struct_nodes: &BTreeMap<String, &StructNode>,
         struct_layouts: &HashMap<String, StructLayout>,
-    ) -> AbiMethod {
+    ) -> Result<AbiMethod, psy_common::Error> {
         let inputs: Vec<AbiParam> = function
             .parameters
             .iter()
             .filter(|param| ctx.ident(param.name).0.as_str() != "self")
             .map(|param| {
                 let felt_size = self.felt_size_for_type(ctx, &param.ty, struct_nodes, &mut struct_layouts.clone());
-                AbiParam {
+                Ok(AbiParam {
                     name: ctx.ident(param.name).0.to_string(),
-                    ty: self.unchecked_type_to_typeref(ctx, &param.ty),
+                    ty: self.unchecked_type_to_typeref(ctx, &param.ty)?,
                     felt_size,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, psy_common::Error>>()?;
 
         let input_felt_count: usize = inputs.iter().map(|p| p.felt_size).sum();
 
         // Outputs — extract from the function's return_type.
-        let outputs: Vec<AbiParam> = function.return_type.as_ref().map(|rt| {
-            let felt_size = self.felt_size_for_type(ctx, rt, struct_nodes, &mut struct_layouts.clone());
-            vec![AbiParam {
-                name: "return".to_string(),
-                ty: self.unchecked_type_to_typeref(ctx, rt),
-                felt_size,
-            }]
-        }).unwrap_or_default();
+        let outputs: Vec<AbiParam> = match function.return_type.as_ref() {
+            Some(rt) => {
+                let felt_size = self.felt_size_for_type(ctx, rt, struct_nodes, &mut struct_layouts.clone());
+                vec![AbiParam {
+                    name: "return".to_string(),
+                    ty: self.unchecked_type_to_typeref(ctx, rt)?,
+                    felt_size,
+                }]
+            }
+            None => Vec::new(),
+        };
         let output_felt_count: usize = outputs.iter().map(|p| p.felt_size).sum();
 
-        AbiMethod {
+        Ok(AbiMethod {
             name: ctx.ident(function.name).0.to_string(),
             method_id,
             state_mutability: if is_view { StateMutability::View } else { StateMutability::External },
@@ -351,26 +390,21 @@ impl AbiExtractor {
             input_felt_count,
             output_felt_count,
             vm_type: None,
-        }
+        })
     }
 
     fn is_public(visibility: &Visibility) -> bool {
         matches!(visibility, Visibility::Public)
     }
 
-    fn is_internal_type(&self, type_name: &str) -> bool {
-        // Filter out internal types that shouldn't appear in the ABI
-        // 1. Known internal types
-        if matches!(type_name, "ContractMetadata" | "StorageRef") {
+    fn is_internal_type(&self, type_name: &str, struct_node: &StructNode) -> bool {
+        if struct_node.is_generated {
             return true;
         }
-
-        // 2. Generated Ref types (e.g., ContractRef, OtherUserInfoRef)
-        if type_name.ends_with("Ref") {
-            return true;
-        }
-
-        false
+        matches!(
+            type_name,
+            "ContractMetadata" | "StorageRef" | "ArrayRef" | "MapRef" | "NamespacedMapRef"
+        )
     }
 
     fn is_internal_function(&self, function_name: &str) -> bool {
@@ -589,6 +623,7 @@ impl AbiExtractor {
                 }
             }
             UncheckedType::Array(inner, _, _) => self.type_is_map_bearing(ctx, inner, struct_nodes, visiting),
+            UncheckedType::Tuple(items, _) => items.iter().any(|item| self.type_is_map_bearing(ctx, item, struct_nodes, visiting)),
             UncheckedType::Path(path) => self
                 .resolved_path_type(ctx, path)
                 .is_some_and(|resolved| self.type_is_map_bearing(ctx, resolved, struct_nodes, visiting)),
@@ -645,6 +680,10 @@ impl AbiExtractor {
                 let item = self.state_felt_size_for_type(ctx, inner, struct_nodes, layouts);
                 item.saturating_mul(size.as_u64().unwrap_or(0) as usize)
             }
+            UncheckedType::Tuple(items, _) => items
+                .iter()
+                .map(|item| self.state_felt_size_for_type(ctx, item, struct_nodes, layouts))
+                .fold(0usize, usize::saturating_add),
             UncheckedType::Path(path) => match self.resolved_path_type(ctx, path) {
                 Some(resolved) => self.state_felt_size_for_type(ctx, resolved, struct_nodes, layouts),
                 None => 0,
@@ -719,7 +758,7 @@ impl AbiExtractor {
         }
         let key_type = self.stringify_unchecked_type(ctx, &generics[0]);
         let value_type = self.stringify_unchecked_type(ctx, &generics[1]);
-        let capacity = self.const_len_from_type(ctx, &generics[2]).unwrap_or(0);
+        let capacity = self.const_len_from_type(ctx, &generics[2])?;
         Some((key_type, value_type, capacity))
     }
 
@@ -742,24 +781,227 @@ impl AbiExtractor {
                 if !seen.insert(name.clone()) {
                     return None;
                 }
-                let value = (0..ctx.program().defs.len()).find_map(|index| {
-                    let def_id = DefId::from(index);
-                    match ctx.program().abi_definition(def_id).as_const() {
-                        Some(item) if ctx.ident(item.name).0 == name => Some(item.value),
-                        _ => None,
+                let value = self.find_const_in_scope(ctx, identifier.location, &name)?;
+                self.const_expr_to_usize(ctx, value)
+            }
+            UncheckedType::Path(path) => {
+                let target_ident = path.target.as_basic()?;
+                let target_name = ctx.ident(target_ident.id).0.to_string();
+                if !seen.insert(format!("{path:?}")) {
+                    return None;
+                }
+                if let Some(root) = path.root.as_ref() {
+                    let mut segments = Vec::with_capacity(1 + path.segments.len());
+                    segments.push(root.as_basic()?.id);
+                    for seg in &path.segments {
+                        segments.push(seg.as_basic()?.id);
                     }
-                });
-                let value = value?;
-                let numeric = match ctx.expression(value) {
-                    ExprNode::Value(ValueNode::Uint(limbs, _, _)) => Some(limbs[0] as u64 | (limbs[1] as u64) << 32),
-                    ExprNode::Value(ValueNode::Felt(felt, _)) => literal_u64(felt),
-                    ExprNode::Value(ValueNode::IntLiteral(n, _)) => Some(*n),
-                    _ => None,
-                }?;
-                usize::try_from(numeric).ok()
+                    let enclosing = self.enclosing_module_for_location(ctx, path.location);
+                    let mod_id = self.resolve_module_path(ctx, enclosing, &segments)?;
+                    let value = self.find_const_in_module(ctx, mod_id, &target_name)?;
+                    return self.const_expr_to_usize(ctx, value);
+                }
+                let value = self.find_const_in_scope(ctx, target_ident.location, &target_name)?;
+                self.const_expr_to_usize(ctx, value)
             }
             _ => None,
         }
+    }
+
+    fn const_expr_to_usize<F: Clone + From<u32> + Debug>(
+        &self,
+        ctx: &DefaultVisitorContext<F, ()>,
+        expr_id: psy_ast::ExprId,
+    ) -> Option<usize> {
+        let numeric = match ctx.expression(expr_id) {
+            ExprNode::Value(ValueNode::Uint(limbs, _, _)) => Some(limbs[0] as u64 | (limbs[1] as u64) << 32),
+            ExprNode::Value(ValueNode::Felt(felt, _)) => literal_u64(felt),
+            ExprNode::Value(ValueNode::IntLiteral(n, _)) => Some(*n),
+            _ => None,
+        }?;
+        usize::try_from(numeric).ok()
+    }
+
+    fn find_const_in_module<F: Clone + From<u32> + Debug>(
+        &self,
+        ctx: &DefaultVisitorContext<F, ()>,
+        module_id: psy_ast::ModuleId,
+        name: &str,
+    ) -> Option<psy_ast::ExprId> {
+        ctx.module(module_id).definitions.iter().find_map(|&def_id| {
+            match ctx.program().abi_definition(def_id).as_const() {
+                Some(item) if ctx.ident(item.name).0 == name => Some(item.value),
+                _ => None,
+            }
+        })
+    }
+
+    fn crate_root_module<F: Clone + From<u32> + Debug>(
+        &self,
+        ctx: &DefaultVisitorContext<F, ()>,
+        mut module_id: psy_ast::ModuleId,
+    ) -> psy_ast::ModuleId {
+        while let Some(parent) = ctx.program().modules[module_id].parent() {
+            module_id = parent;
+        }
+        module_id
+    }
+
+    fn walk_module_segments<F: Clone + From<u32> + Debug>(
+        &self,
+        ctx: &DefaultVisitorContext<F, ()>,
+        mut current: psy_ast::ModuleId,
+        segments: &[psy_ast::IdentId],
+    ) -> Option<psy_ast::ModuleId> {
+        let modules = &ctx.program().modules;
+        for &seg in segments {
+            current = match seg {
+                psy_ast::IdentId::SELF => current,
+                psy_ast::IdentId::SUPER => modules[current].parent()?,
+                _ => modules[current]
+                    .children()
+                    .iter()
+                    .copied()
+                    .find(|&child| modules[child].data().name.id == seg)?,
+            };
+        }
+        Some(current)
+    }
+
+    fn resolve_module_path<F: Clone + From<u32> + Debug>(
+        &self,
+        ctx: &DefaultVisitorContext<F, ()>,
+        enclosing: Option<psy_ast::ModuleId>,
+        segments: &[psy_ast::IdentId],
+    ) -> Option<psy_ast::ModuleId> {
+        let (&first, rest) = segments.split_first()?;
+        let modules = &ctx.program().modules;
+        match first {
+            psy_ast::IdentId::SELF => self.walk_module_segments(ctx, enclosing?, rest),
+            psy_ast::IdentId::SUPER => self.walk_module_segments(ctx, modules[enclosing?].parent()?, rest),
+            psy_ast::IdentId::CRATE => self.walk_module_segments(ctx, self.crate_root_module(ctx, enclosing?), rest),
+            _ => {
+                if let Some(scope) = enclosing {
+                    if let Some(found) = self.walk_module_segments(ctx, scope, segments) {
+                        return Some(found);
+                    }
+                    let root = self.crate_root_module(ctx, scope);
+                    if let Some(found) = self.walk_module_segments(ctx, root, segments) {
+                        return Some(found);
+                    }
+                }
+                let mut matches = modules
+                    .iter()
+                    .filter(|node| node.parent().is_none() && node.data().name.id == first)
+                    .filter_map(|node| self.walk_module_segments(ctx, node.id(), rest));
+                let first_match = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                Some(first_match)
+            }
+        }
+    }
+
+    fn enclosing_module_for_location<F: Clone + From<u32> + Debug>(
+        &self,
+        ctx: &DefaultVisitorContext<F, ()>,
+        location: psy_ast::Location,
+    ) -> Option<psy_ast::ModuleId> {
+        let mut best_span: Option<(psy_ast::ModuleId, usize)> = None;
+        let mut first_same_file: Option<psy_ast::ModuleId> = None;
+        for node in ctx.program().modules.iter() {
+            let data = node.data();
+            if data.file_id != location.file_id {
+                continue;
+            }
+            if first_same_file.is_none() {
+                first_same_file = Some(node.id());
+            }
+            let mod_loc = data.location;
+            if mod_loc.end > mod_loc.start && mod_loc.start <= location.start && location.end <= mod_loc.end {
+                let span = mod_loc.end - mod_loc.start;
+                if best_span.is_none_or(|(_, best)| span < best) {
+                    best_span = Some((node.id(), span));
+                }
+            }
+        }
+        best_span.map(|(id, _)| id).or(first_same_file)
+    }
+
+    fn find_const_in_imports<F: Clone + From<u32> + Debug>(
+        &self,
+        ctx: &DefaultVisitorContext<F, ()>,
+        enclosing: psy_ast::ModuleId,
+        name: &str,
+    ) -> Option<psy_ast::ExprId> {
+        let mut found: Option<(psy_ast::ModuleId, psy_ast::ExprId)> = None;
+        for &def_id in &ctx.module(enclosing).definitions {
+            let Some(use_node) = ctx.program().abi_definition(def_id).as_use() else {
+                continue;
+            };
+            if let Some(target) = &use_node.target {
+                if ctx.ident(target.id).0 != name {
+                    continue;
+                }
+            }
+            let path_segments: Vec<_> = std::iter::once(use_node.kind.id)
+                .chain(use_node.segments.iter().map(|seg| seg.id))
+                .collect();
+            let Some(mod_id) = self.resolve_module_path(ctx, Some(enclosing), &path_segments) else {
+                continue;
+            };
+            let Some(expr) = self.find_const_in_module(ctx, mod_id, name) else {
+                continue;
+            };
+            if let Some((prev_mod, _)) = found {
+                if prev_mod != mod_id {
+                    return None;
+                }
+            } else {
+                found = Some((mod_id, expr));
+            }
+        }
+        found.map(|(_, expr)| expr)
+    }
+
+    fn find_const_in_scope<F: Clone + From<u32> + Debug>(
+        &self,
+        ctx: &DefaultVisitorContext<F, ()>,
+        location: psy_ast::Location,
+        name: &str,
+    ) -> Option<psy_ast::ExprId> {
+        if let Some(enclosing) = self.enclosing_module_for_location(ctx, location) {
+            if let Some(expr) = self.find_const_in_module(ctx, enclosing, name) {
+                return Some(expr);
+            }
+            if let Some(expr) = self.find_const_in_imports(ctx, enclosing, name) {
+                return Some(expr);
+            }
+            let mut parent = ctx.program().modules[enclosing].parent();
+            while let Some(parent_id) = parent {
+                if let Some(expr) = self.find_const_in_module(ctx, parent_id, name) {
+                    return Some(expr);
+                }
+                parent = ctx.program().modules[parent_id].parent();
+            }
+            return None;
+        }
+        if !ctx.program().modules.is_empty() {
+            return None;
+        }
+        let mut matches = (0..ctx.program().defs.len()).filter_map(|index| {
+            let def_id = DefId::from(index);
+            match ctx.program().abi_definition(def_id).as_const() {
+                Some(item) if ctx.ident(item.name).0 == name => Some(item.value),
+                _ => None,
+            }
+        });
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(first)
     }
 
 
@@ -892,7 +1134,9 @@ mod tests {
             is_generated: false,
         };
 
-        let (state, manifest, total) = extractor.extract_canonical_state(&ctx, &contract, &BTreeMap::new(), &HashMap::new());
+        let (state, manifest, total) = extractor
+            .extract_canonical_state(&ctx, &contract, &BTreeMap::new(), &HashMap::new())
+            .unwrap();
 
         assert_eq!(state[0].offset, 0);
         assert!(matches!(state[0].ty, TypeRef::Map { capacity: 4, .. }));
@@ -948,7 +1192,9 @@ mod tests {
             is_generated: false,
         };
 
-        let (state, manifest, total) = extractor.extract_canonical_state(&ctx, &contract, &BTreeMap::new(), &HashMap::new());
+        let (state, manifest, total) = extractor
+            .extract_canonical_state(&ctx, &contract, &BTreeMap::new(), &HashMap::new())
+            .unwrap();
 
         assert_eq!(state[0].offset, 0);
         assert_eq!(state[0].felt_size, 1);
@@ -1087,17 +1333,263 @@ mod tests {
     #[test]
     fn test_internal_type_filtering() {
         let extractor = AbiExtractor::new("TestContract".to_string());
+        let mk_struct = |is_generated| StructNode {
+            name: Identifier::new(psy_ast::IdentId::from(0), psy_ast::Location::default()),
+            fields: Default::default(),
+            generic_parameters: vec![],
+            attrs: vec![],
+            visibility: Visibility::Public,
+            comments: vec![],
+            location: psy_ast::Location::default(),
+            is_generated,
+        };
+        let user_struct = mk_struct(false);
+        let generated_struct = mk_struct(true);
 
-        // Test internal types
-        assert!(extractor.is_internal_type("ContractMetadata"));
-        assert!(extractor.is_internal_type("StorageRef"));
-        assert!(extractor.is_internal_type("ContractRef"));
-        assert!(extractor.is_internal_type("SomeStructRef"));
+        assert!(extractor.is_internal_type("ContractMetadata", &user_struct));
+        assert!(extractor.is_internal_type("StorageRef", &user_struct));
+        assert!(extractor.is_internal_type("ArrayRef", &user_struct));
+        assert!(extractor.is_internal_type("MapRef", &user_struct));
+        assert!(extractor.is_internal_type("NamespacedMapRef", &user_struct));
+        assert!(extractor.is_internal_type("ContractRef", &generated_struct));
+        assert!(extractor.is_internal_type("SomeStructRef", &generated_struct));
 
-        // Test valid types
-        assert!(!extractor.is_internal_type("Contract"));
-        assert!(!extractor.is_internal_type("UserInfo"));
-        assert!(!extractor.is_internal_type("Balance"));
+        assert!(!extractor.is_internal_type("AssetRef", &user_struct));
+        assert!(!extractor.is_internal_type("Contract", &user_struct));
+        assert!(!extractor.is_internal_type("UserInfo", &user_struct));
+        assert!(!extractor.is_internal_type("Balance", &user_struct));
+    }
+
+    #[test]
+    fn tuple_type_emits_tuple_typeref_instead_of_felt_fallback() {
+        let (mut program, identifiers) = type_fixture();
+        let ctx = DefaultVisitorContext::<u32, ()>::new(&mut program);
+        let extractor = AbiExtractor::new("Contract".into());
+        let tuple_ty = UncheckedType::Tuple(
+            vec![
+                UncheckedType::Basic(identifiers["u32"]),
+                UncheckedType::Basic(identifiers["Hash"]),
+            ],
+            psy_ast::Location::default(),
+        );
+        assert_eq!(
+            extractor.unchecked_type_to_typeref(&ctx, &tuple_ty).unwrap(),
+            TypeRef::Tuple {
+                elements: vec![
+                    TypeRef::Primitive { name: PrimitiveTypeName::U32 },
+                    TypeRef::Primitive { name: PrimitiveTypeName::Hash },
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn cross_module_map_capacity_prefers_enclosing_module_const() {
+        use psy_ast::{ConstNode, ExprNode, Location, ModuleNode, ValueNode};
+        use psy_common::FileId;
+
+        let mut program = Program::<u32>::new();
+        let cap_ident = program.interner.intern_ident("CAP");
+        let mod_a_name = program.interner.intern_ident("mod_a");
+        let mod_b_name = program.interner.intern_ident("mod_b");
+        let u32_ident = program.interner.intern_ident("u32");
+        let map_ident = program.interner.intern_ident("Map");
+        let hash_ident = program.interner.intern_ident("Hash");
+        let felt_ident = program.interner.intern_ident("Felt");
+
+        let expr_4 = program.exprs.alloc_item(ExprNode::Value(ValueNode::IntLiteral(4, Location::new(FileId(1), 0, 1))));
+        let expr_16 = program.exprs.alloc_item(ExprNode::Value(ValueNode::IntLiteral(16, Location::new(FileId(2), 0, 2))));
+
+        let const_a = program.defs.alloc_item(DefinitionNode::Const(ConstNode {
+            name: Identifier::new(cap_ident, Location::new(FileId(1), 0, 3)),
+            ty: UncheckedType::Basic(Identifier::new(u32_ident, Location::new(FileId(1), 0, 3))),
+            value: expr_4,
+            visibility: Visibility::Public,
+            comments: vec![],
+            location: Location::new(FileId(1), 0, 10),
+        }));
+        let const_b = program.defs.alloc_item(DefinitionNode::Const(ConstNode {
+            name: Identifier::new(cap_ident, Location::new(FileId(2), 0, 3)),
+            ty: UncheckedType::Basic(Identifier::new(u32_ident, Location::new(FileId(2), 0, 3))),
+            value: expr_16,
+            visibility: Visibility::Public,
+            comments: vec![],
+            location: Location::new(FileId(2), 0, 10),
+        }));
+
+        program.modules.add_node(ModuleNode {
+            name: Identifier::new(mod_a_name, Location::new(FileId(1), 0, 50)),
+            file_id: FileId(1),
+            modules: vec![],
+            inline_modules: vec![],
+            definitions: vec![const_a],
+            visibility: Visibility::Public,
+            comments: vec![],
+            location: Location::new(FileId(1), 0, 50),
+        });
+        program.modules.add_node(ModuleNode {
+            name: Identifier::new(mod_b_name, Location::new(FileId(2), 0, 50)),
+            file_id: FileId(2),
+            modules: vec![],
+            inline_modules: vec![],
+            definitions: vec![const_b],
+            visibility: Visibility::Public,
+            comments: vec![],
+            location: Location::new(FileId(2), 0, 50),
+        });
+
+        let ctx = DefaultVisitorContext::<u32, ()>::new(&mut program);
+        let extractor = AbiExtractor::new("Contract".into());
+        let map_in_b = UncheckedType::Generic(
+            Identifier::new(map_ident, Location::new(FileId(2), 20, 40)),
+            vec![
+                UncheckedType::Basic(Identifier::new(hash_ident, Location::new(FileId(2), 24, 28))),
+                UncheckedType::Basic(Identifier::new(felt_ident, Location::new(FileId(2), 30, 34))),
+                UncheckedType::Basic(Identifier::new(cap_ident, Location::new(FileId(2), 36, 39))),
+            ],
+            Location::new(FileId(2), 20, 40),
+        );
+        assert!(matches!(
+            extractor.unchecked_type_to_typeref(&ctx, &map_in_b).unwrap(),
+            TypeRef::Map { capacity: 16, .. }
+        ));
+    }
+
+    #[test]
+    fn qualified_and_imported_map_capacity_resolves_full_module_path_and_rejects_ambiguity() {
+        use psy_ast::{ConstNode, ExprNode, Location, ModuleNode, UseNode, ValueNode};
+        use psy_common::FileId;
+
+        for reverse_order in [false, true] {
+            let mut program = Program::<u32>::new();
+            let root_id = program.interner.intern_ident("main");
+            let mod_a = program.interner.intern_ident("a");
+            let mod_b = program.interner.intern_ident("b");
+            let limits = program.interner.intern_ident("limits");
+            let consumer = program.interner.intern_ident("consumer");
+            let cap = program.interner.intern_ident("CAP");
+            let u32_ident = program.interner.intern_ident("u32");
+            let map_ident = program.interner.intern_ident("Map");
+            let hash_ident = program.interner.intern_ident("Hash");
+            let felt_ident = program.interner.intern_ident("Felt");
+            let crate_ident = program.interner.intern_ident("crate");
+
+            let expr_a = program.exprs.alloc_item(ExprNode::Value(ValueNode::IntLiteral(4, Location::new(FileId(1), 0, 1))));
+            let expr_b = program.exprs.alloc_item(ExprNode::Value(ValueNode::IntLiteral(32, Location::new(FileId(2), 0, 2))));
+            let const_a = program.defs.alloc_item(DefinitionNode::Const(ConstNode {
+                name: Identifier::new(cap, Location::new(FileId(1), 0, 3)),
+                ty: UncheckedType::Basic(Identifier::new(u32_ident, Location::new(FileId(1), 0, 3))),
+                value: expr_a,
+                visibility: Visibility::Public,
+                comments: vec![],
+                location: Location::new(FileId(1), 0, 10),
+            }));
+            let const_b = program.defs.alloc_item(DefinitionNode::Const(ConstNode {
+                name: Identifier::new(cap, Location::new(FileId(2), 0, 3)),
+                ty: UncheckedType::Basic(Identifier::new(u32_ident, Location::new(FileId(2), 0, 3))),
+                value: expr_b,
+                visibility: Visibility::Public,
+                comments: vec![],
+                location: Location::new(FileId(2), 0, 10),
+            }));
+            let use_b_cap = program.defs.alloc_item(DefinitionNode::Use(UseNode {
+                visibility: Visibility::Private,
+                kind: Identifier::new(crate_ident, Location::new(FileId(3), 0, 5)),
+                segments: vec![
+                    Identifier::new(mod_b, Location::new(FileId(3), 7, 8)),
+                    Identifier::new(limits, Location::new(FileId(3), 10, 16)),
+                ],
+                target: Some(Identifier::new(cap, Location::new(FileId(3), 18, 21))),
+                comments: vec![],
+                location: Location::new(FileId(3), 0, 22),
+            }));
+
+            let mk_mod = |name, file_id, defs| ModuleNode {
+                name: Identifier::new(name, Location::new(FileId(file_id), 0, 60)),
+                file_id: FileId(file_id),
+                modules: vec![],
+                inline_modules: vec![],
+                definitions: defs,
+                visibility: Visibility::Public,
+                comments: vec![],
+                location: Location::new(FileId(file_id), 0, 60),
+            };
+            let crate_root = program.modules.add_node(mk_mod(root_id, 0, vec![]));
+            let (first_ns, first_const, second_ns, second_const) = if reverse_order {
+                ((mod_b, 2), const_b, (mod_a, 1), const_a)
+            } else {
+                ((mod_a, 1), const_a, (mod_b, 2), const_b)
+            };
+            let ns1 = program.modules.add_node(mk_mod(first_ns.0, first_ns.1, vec![]));
+            let lim1 = program.modules.add_node(mk_mod(limits, first_ns.1, vec![first_const]));
+            program.modules.add_child(crate_root, ns1);
+            program.modules.add_child(ns1, lim1);
+
+            let ns2 = program.modules.add_node(mk_mod(second_ns.0, second_ns.1, vec![]));
+            let lim2 = program.modules.add_node(mk_mod(limits, second_ns.1, vec![second_const]));
+            program.modules.add_child(crate_root, ns2);
+            program.modules.add_child(ns2, lim2);
+
+            let consumer_mod = program.modules.add_node(mk_mod(consumer, 3, vec![use_b_cap]));
+            program.modules.add_child(crate_root, consumer_mod);
+
+            let ctx = DefaultVisitorContext::<u32, ()>::new(&mut program);
+            let extractor = AbiExtractor::new("Contract".into());
+            let loc3 = Location::new(FileId(3), 30, 50);
+
+            let imported_map = UncheckedType::Generic(
+                Identifier::new(map_ident, loc3),
+                vec![
+                    UncheckedType::Basic(Identifier::new(hash_ident, loc3)),
+                    UncheckedType::Basic(Identifier::new(felt_ident, loc3)),
+                    UncheckedType::Basic(Identifier::new(cap, loc3)),
+                ],
+                loc3,
+            );
+            assert!(matches!(
+                extractor.unchecked_type_to_typeref(&ctx, &imported_map).unwrap(),
+                TypeRef::Map { capacity: 32, .. }
+            ));
+
+            let qualified_a = UncheckedType::Path(Box::new(PathNode {
+                root: Some(UncheckedType::Basic(Identifier::new(mod_a, loc3))),
+                segments: vec![UncheckedType::Basic(Identifier::new(limits, loc3))],
+                target: UncheckedType::Basic(Identifier::new(cap, loc3)),
+                is_ty: true,
+                location: loc3,
+            }));
+            let qualified_map = UncheckedType::Generic(
+                Identifier::new(map_ident, loc3),
+                vec![
+                    UncheckedType::Basic(Identifier::new(hash_ident, loc3)),
+                    UncheckedType::Basic(Identifier::new(felt_ident, loc3)),
+                    qualified_a,
+                ],
+                loc3,
+            );
+            assert!(matches!(
+                extractor.unchecked_type_to_typeref(&ctx, &qualified_map).unwrap(),
+                TypeRef::Map { capacity: 4, .. }
+            ));
+
+            let leaf_only = UncheckedType::Path(Box::new(PathNode {
+                root: Some(UncheckedType::Basic(Identifier::new(limits, loc3))),
+                segments: vec![],
+                target: UncheckedType::Basic(Identifier::new(cap, loc3)),
+                is_ty: true,
+                location: loc3,
+            }));
+            let ambiguous_map = UncheckedType::Generic(
+                Identifier::new(map_ident, loc3),
+                vec![
+                    UncheckedType::Basic(Identifier::new(hash_ident, loc3)),
+                    UncheckedType::Basic(Identifier::new(felt_ident, loc3)),
+                    leaf_only,
+                ],
+                loc3,
+            );
+            assert!(extractor.unchecked_type_to_typeref(&ctx, &ambiguous_map).is_err());
+        }
     }
 
     #[test]
@@ -1123,35 +1615,35 @@ mod tests {
         let basic = |name| UncheckedType::Basic(identifiers[name]);
 
         assert_eq!(
-            extractor.unchecked_type_to_typeref(&ctx, &basic("Felt")),
+            extractor.unchecked_type_to_typeref(&ctx, &basic("Felt")).unwrap(),
             TypeRef::Primitive { name: PrimitiveTypeName::Felt }
         );
         assert_eq!(
-            extractor.unchecked_type_to_typeref(&ctx, &basic("Bool")),
+            extractor.unchecked_type_to_typeref(&ctx, &basic("Bool")).unwrap(),
             TypeRef::Primitive { name: PrimitiveTypeName::Bool }
         );
         assert_eq!(
-            extractor.unchecked_type_to_typeref(&ctx, &basic("u32")),
+            extractor.unchecked_type_to_typeref(&ctx, &basic("u32")).unwrap(),
             TypeRef::Primitive { name: PrimitiveTypeName::U32 }
         );
         assert_eq!(
-            extractor.unchecked_type_to_typeref(&ctx, &basic("u64")),
+            extractor.unchecked_type_to_typeref(&ctx, &basic("u64")).unwrap(),
             TypeRef::Primitive { name: PrimitiveTypeName::U64 }
         );
         assert_eq!(
-            extractor.unchecked_type_to_typeref(&ctx, &basic("u128")),
+            extractor.unchecked_type_to_typeref(&ctx, &basic("u128")).unwrap(),
             TypeRef::Primitive { name: PrimitiveTypeName::U128 }
         );
         assert_eq!(
-            extractor.unchecked_type_to_typeref(&ctx, &basic("u256")),
+            extractor.unchecked_type_to_typeref(&ctx, &basic("u256")).unwrap(),
             TypeRef::Primitive { name: PrimitiveTypeName::U256 }
         );
         assert_eq!(
-            extractor.unchecked_type_to_typeref(&ctx, &basic("Hash")),
+            extractor.unchecked_type_to_typeref(&ctx, &basic("Hash")).unwrap(),
             TypeRef::Primitive { name: PrimitiveTypeName::Hash }
         );
         assert_eq!(
-            extractor.unchecked_type_to_typeref(&ctx, &basic("Widget")),
+            extractor.unchecked_type_to_typeref(&ctx, &basic("Widget")).unwrap(),
             TypeRef::Struct { name: "Widget".into() }
         );
 
@@ -1161,7 +1653,7 @@ mod tests {
             Location::default(),
         );
         assert_eq!(
-            extractor.unchecked_type_to_typeref(&ctx, &array),
+            extractor.unchecked_type_to_typeref(&ctx, &array).unwrap(),
             TypeRef::Array {
                 item: Box::new(TypeRef::Primitive { name: PrimitiveTypeName::Hash }),
                 length: 3,
@@ -1171,7 +1663,7 @@ mod tests {
 
         let path = UncheckedType::Path(Box::new(PathNode::from_target_ty(basic("u32"))));
         assert_eq!(
-            extractor.unchecked_type_to_typeref(&ctx, &path),
+            extractor.unchecked_type_to_typeref(&ctx, &path).unwrap(),
             TypeRef::Primitive { name: PrimitiveTypeName::U32 }
         );
 
@@ -1181,7 +1673,7 @@ mod tests {
             Location::default(),
         );
         assert_eq!(
-            extractor.unchecked_type_to_typeref(&ctx, &map),
+            extractor.unchecked_type_to_typeref(&ctx, &map).unwrap(),
             TypeRef::Map {
                 map_kind: MapKind::Map,
                 key: Box::new(TypeRef::Primitive { name: PrimitiveTypeName::Hash }),
@@ -1226,19 +1718,19 @@ mod tests {
 
         assert!(extractor
             .extract_canonical_map_info(&ctx, "Other", &[])
+            .unwrap()
             .is_none());
         assert!(extractor
             .extract_canonical_map_info(&ctx, "Map", &[basic("Felt")])
+            .unwrap()
             .is_none());
-        let namespaced = extractor
+        assert!(extractor
             .extract_canonical_map_info(
                 &ctx,
                 "NamespacedMap",
                 &[basic("Felt"), basic("u32"), constant(ConstValue::Bool(false))],
             )
-            .unwrap();
-        assert_eq!(namespaced.0, MapKind::NamespacedMap);
-        assert_eq!(namespaced.3, 0);
+            .is_err());
 
         let tuple = UncheckedType::Tuple(vec![basic("Felt"), basic("u32")], Location::default());
         let nested = UncheckedType::Generic(

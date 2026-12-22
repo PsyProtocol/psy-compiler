@@ -63,7 +63,7 @@ pub(crate) async fn run(args: TestCommand) -> crate::errors::Result<()> {
         println!("result_vm: {:?}", cfc_input.outputs);
         println!("result_events: {:?}", cfc_input.events);
 
-        let proof = circuit.prove_base(&cfc_input).unwrap();
+        let proof = circuit.prove_base(&cfc_input)?;
         println!("public_inputs: {:?}", &proof.public_inputs);
     }
 

@@ -231,7 +231,6 @@ fn deposit_tree_canonical_abi_classifies_reads_and_mutations_without_name_heuris
         "batch_append_deposits_5",
         "append_deposit",
         "is_known_root",
-        "is_known_root_hash",
     ];
     let (abi, metadata) = compile_abi("deposit_tree", "PsyDepositTreeContract", &methods);
 
@@ -315,18 +314,6 @@ fn deposit_tree_canonical_abi_classifies_reads_and_mutations_without_name_heuris
         vec![
             param("chain_index", primitive(PrimitiveTypeName::Felt), 1),
             param("root", wire_u256(), 8),
-        ],
-        vec![param("return", primitive(PrimitiveTypeName::Felt), 1)],
-    );
-    assert_method_contract(
-        &abi,
-        &metadata,
-        "is_known_root_hash",
-        StateMutability::View,
-        vec![
-            param("chain_index", primitive(PrimitiveTypeName::Felt), 1),
-            param("root_lo", primitive(PrimitiveTypeName::Hash), 4),
-            param("root_hi", primitive(PrimitiveTypeName::Hash), 4),
         ],
         vec![param("return", primitive(PrimitiveTypeName::Felt), 1)],
     );

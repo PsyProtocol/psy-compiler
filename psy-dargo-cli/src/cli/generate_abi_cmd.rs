@@ -1,6 +1,6 @@
-use std::{collections::HashMap, path::PathBuf};
+use std::path::PathBuf;
 
-use clap::Args;
+use clap::{ArgAction, Args};
 use psy_abi::AbiExtractor;
 use psy_interpreter::interpret;
 use psy_package::Workspace;
@@ -9,7 +9,7 @@ use crate::{
     cli::{
         compile_cmd::{CompileOptions, resolve_workspace_method_names},
         resolve_crate_path_graph,
-        save_build_artifact_to_file,
+        save_json_artifact,
         validate_artifact_name,
     },
     errors::Result,
@@ -35,7 +35,7 @@ pub(crate) struct GenerateAbiCommand {
     pub abi_name: Option<String>,
 
     /// Pretty print the ABI JSON output
-    #[clap(long, default_value = "true")]
+    #[clap(long, default_value_t = true, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub pretty: bool,
 
     /// Restrict ABI output to the same method subset used by compile targets.
@@ -66,18 +66,15 @@ pub(crate) fn run(args: GenerateAbiCommand, workspace: Workspace) -> Result<()> 
     // which carry method_id and is_view metadata needed by the ABI extractor.
     let mut result = interpret(Some(args.contract_name.clone()), method_names, crate_path_graph)?;
 
-    // Build method metadata from compiled circuit definitions
-    let method_metadata: HashMap<String, (u32, bool)> = result
-        .compile_results
-        .iter()
-        .map(|f| (f.name.clone(), (f.method_id, f.is_view_function())))
-        .collect();
-
-    // Create ABI extractor and extract the ABI
     let extractor = AbiExtractor::new(args.contract_name.clone());
-    let state_tree_height = extractor.compute_state_tree_height(&mut result.ctx.program);
     let abi = extractor
-        .extract_abi(&mut result.ctx.program, state_tree_height, &method_metadata)
+        .extract_contract_abi(
+            &mut result.ctx.program,
+            result
+                .compile_results
+                .iter()
+                .map(|f| (f.name.as_str(), f.method_id, f.is_view_function())),
+        )
         .map_err(|e| crate::errors::CliError::Generic(e.to_string()))?;
 
     // Determine output directory
@@ -88,7 +85,7 @@ pub(crate) fn run(args: GenerateAbiCommand, workspace: Workspace) -> Result<()> 
     let abi_filename = format!("{}.abi", abi_stem);
 
     // Save ABI to file in target directory
-    let abi_path = save_build_artifact_to_file(&abi, &abi_filename, &output_dir)?;
+    let abi_path = save_json_artifact(&abi, &abi_filename, &output_dir, args.pretty)?;
 
     println!("Generate ABI file successfully: {}", abi_path.display());
     Ok(())
@@ -215,6 +212,63 @@ mod tests {
         let abi = fs::read_to_string(target_dir.join("Demo.abi.json"))
             .expect("the default ABI file must land in the workspace target dir");
         assert!(abi.contains("\"main\""), "ABI must list the compiled method: {abi}");
+        assert!(abi.contains('\n'), "pretty=true must format multi-line JSON");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn generate_abi_honors_pretty_flag_for_compact_and_pretty_output() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos();
+        let dir = std::env::temp_dir().join(format!("psy_dargo_genabi_pretty_{nanos}"));
+        fs::create_dir_all(dir.join("src")).expect("create src");
+        fs::write(
+            dir.join("src").join("app.psy"),
+            "#[contract]\npub struct Demo {}\n#[contract::write_method]\nfn main() { assert_eq(1, 1, \"ok\"); }\n",
+        )
+        .expect("write app.psy");
+        fs::write(
+            dir.join("Dargo.toml"),
+            "[package]\nname = \"genabipretty\"\ntype = \"bin\"\nentry = \"src/app.psy\"\nauthors = [\"\"]\n\n[dependencies]\n",
+        )
+        .expect("write Dargo.toml");
+        let workspace = resolve_workspace_from_toml(&dir.join("Dargo.toml")).expect("resolve workspace");
+        let output_dir = dir.join("target");
+
+        run(
+            GenerateAbiCommand {
+                contract_name: "Demo".to_string(),
+                entry_path: None,
+                output_dir: Some(output_dir.clone()),
+                abi_name: Some("compact".to_string()),
+                pretty: false,
+                method_names: Some(vec!["main".to_string()]),
+            },
+            workspace.clone(),
+        )
+        .expect("compact generate-abi");
+
+        run(
+            GenerateAbiCommand {
+                contract_name: "Demo".to_string(),
+                entry_path: None,
+                output_dir: Some(output_dir.clone()),
+                abi_name: Some("pretty".to_string()),
+                pretty: true,
+                method_names: Some(vec!["main".to_string()]),
+            },
+            workspace,
+        )
+        .expect("pretty generate-abi");
+
+        let compact = fs::read_to_string(output_dir.join("compact.abi.json")).unwrap();
+        let pretty = fs::read_to_string(output_dir.join("pretty.abi.json")).unwrap();
+        assert!(!compact.contains('\n'), "pretty=false must emit single-line compact JSON: {compact}");
+        assert!(pretty.contains('\n'), "pretty=true must emit multi-line pretty JSON: {pretty}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&compact).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&pretty).unwrap(),
+        );
         fs::remove_dir_all(dir).ok();
     }
 }

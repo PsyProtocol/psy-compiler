@@ -72,6 +72,7 @@ pub enum AbiTypeProofCircuitKind {
     FixedArray,
     FixedMap,
     Struct,
+    Tuple,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +186,9 @@ pub enum TypeRef {
         value_felt_size: usize,
         alignment_felts: u32,
     },
+    Tuple {
+        elements: Vec<TypeRef>,
+    },
 }
 
 /// The set of primitive type names the compiler actually emits.
@@ -250,13 +254,27 @@ impl Abi {
         self.contract
             .state_layout
             .validate_append_only_from(&old.contract.state_layout)?;
+        let mut old_by_name = BTreeMap::new();
         for old_type in &old.types {
-            let new_type = self
-                .types
-                .iter()
-                .find(|candidate| candidate.name == old_type.name)
-                .with_context(|| format!("existing ABI type '{}' was removed", old_type.name))?;
-            anyhow::ensure!(new_type == old_type, "existing ABI type '{}' was modified", old_type.name);
+            anyhow::ensure!(
+                old_by_name.insert(old_type.name.as_str(), old_type).is_none(),
+                "duplicate ABI struct type '{}' in previous ABI",
+                old_type.name
+            );
+        }
+        let mut new_by_name = BTreeMap::new();
+        for new_type in &self.types {
+            anyhow::ensure!(
+                new_by_name.insert(new_type.name.as_str(), new_type).is_none(),
+                "duplicate ABI struct type '{}' in updated ABI",
+                new_type.name
+            );
+        }
+        for (name, old_type) in old_by_name {
+            let new_type = new_by_name
+                .get(name)
+                .with_context(|| format!("existing ABI type '{}' was removed", name))?;
+            anyhow::ensure!(*new_type == old_type, "existing ABI type '{}' was modified", name);
         }
         Ok(())
     }
@@ -424,10 +442,14 @@ impl AbiStateLayout {
 
 impl AbiTypeProofPlan {
     pub fn from_fields(fields: &[AbiStateField], types: &[AbiStructType]) -> anyhow::Result<Self> {
-        let definitions = types
-            .iter()
-            .map(|definition| (definition.name.as_str(), definition))
-            .collect::<BTreeMap<_, _>>();
+        let mut definitions = BTreeMap::new();
+        for definition in types {
+            anyhow::ensure!(
+                definitions.insert(definition.name.as_str(), definition).is_none(),
+                "duplicate ABI struct type '{}'",
+                definition.name
+            );
+        }
         let mut by_key = BTreeMap::<String, u32>::new();
         let mut nodes = Vec::new();
         let mut visiting = Vec::new();
@@ -493,6 +515,18 @@ impl AbiTypeProofPlan {
                     .collect::<Vec<_>>()
                     .join(",");
                 (format!("struct:{name}:[{member_keys}]"), AbiTypeProofCircuitKind::Struct, dependencies)
+            }
+            TypeRef::Tuple { elements } => {
+                let dependencies = elements
+                    .iter()
+                    .map(|element| Self::intern_type(element, definitions, by_key, nodes, visiting))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let element_keys = dependencies
+                    .iter()
+                    .map(|node| nodes[*node as usize].type_key.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                (format!("tuple:[{element_keys}]"), AbiTypeProofCircuitKind::Tuple, dependencies)
             }
         };
         if let Some(node_id) = by_key.get(&type_key) {
@@ -662,6 +696,45 @@ mod tests {
                 length: 8,
             }
         );
+    }
+
+    #[test]
+    fn duplicate_struct_names_are_rejected_in_layout_updates_and_proof_plans() {
+        let old = sample_abi();
+        let mut updated = old.clone();
+        let mut altered_owner = old.types[0].clone();
+        altered_owner.felt_size = 8;
+        updated.types.push(altered_owner);
+
+        let err = updated
+            .validate_layout_update_from(&old)
+            .expect_err("duplicate struct type names must be rejected during layout update");
+        assert!(err.to_string().contains("duplicate ABI struct type 'Owner'"), "{err}");
+
+        let plan_err = AbiTypeProofPlan::from_fields(&updated.contract.state, &updated.types)
+            .expect_err("duplicate struct type names must be rejected in AbiTypeProofPlan");
+        assert!(plan_err.to_string().contains("duplicate ABI struct type 'Owner'"), "{plan_err}");
+    }
+
+    #[test]
+    fn type_proof_plan_supports_tuple_types() {
+        let state = vec![AbiStateField {
+            name: "pair".to_string(),
+            ty: TypeRef::Tuple {
+                elements: vec![
+                    TypeRef::Primitive { name: PrimitiveTypeName::U32 },
+                    TypeRef::Primitive { name: PrimitiveTypeName::Hash },
+                ],
+            },
+            offset: 0,
+            felt_size: 5,
+            visibility: FieldVisibility::Public,
+        }];
+        let layout = AbiStateLayout::from_state_fields(&state, &[]).expect("tuple layout must be valid");
+        assert_eq!(layout.type_proof_plan.field_nodes.len(), 1);
+        let root = &layout.type_proof_plan.nodes[layout.type_proof_plan.field_nodes[0] as usize];
+        assert_eq!(root.circuit_kind, AbiTypeProofCircuitKind::Tuple);
+        assert_eq!(root.dependencies.len(), 2);
     }
 }
 

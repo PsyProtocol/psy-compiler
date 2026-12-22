@@ -61,25 +61,29 @@ pub fn compile_workspace_full(workspace: &Workspace, compile_options: &CompileOp
         &mut interpret_result.typechecker,
         &interpret_result.compile_results,
     );
-    let state_tree_height = AbiExtractor::new(compile_options.contract_name.clone().unwrap_or_else(|| "contract".to_string()))
-        .compute_state_tree_height(&mut interpret_result.ctx.program);
+    let extractor = AbiExtractor::new(compile_options.contract_name.clone().unwrap_or_else(|| "contract".to_string()));
+    let (state_tree_height, abi) = if compile_options.debug {
+        let state_tree_height = extractor.compute_state_tree_height(&mut interpret_result.ctx.program);
+        (state_tree_height, None)
+    } else {
+        let abi = extractor
+            .extract_contract_abi(
+                &mut interpret_result.ctx.program,
+                interpret_result
+                    .compile_results
+                    .iter()
+                    .map(|f| (f.name.as_str(), f.method_id, f.is_view_function())),
+            )
+            .map_err(|e| crate::errors::CliError::Generic(e.to_string()))?;
+        (abi.contract.state_tree_height, Some(abi))
+    };
     validate_static_state_accesses(state_tree_height, &interpret_result.compile_results)?;
 
     if compile_options.debug {
         println!("workspace: {:?}", workspace);
         println!("compile_result: {:?}", interpret_result.compile_results);
         println!("state_tree_height: {state_tree_height}");
-    } else {
-        let method_metadata: HashMap<String, (u32, bool)> = interpret_result
-            .compile_results
-            .iter()
-            .map(|f| (f.name.clone(), (f.method_id, f.is_view_function())))
-            .collect();
-        let extractor = AbiExtractor::new(compile_options.contract_name.clone().unwrap_or_else(|| "contract".to_string()));
-        let abi = extractor
-            .extract_abi(&mut interpret_result.ctx.program, state_tree_height, &method_metadata)
-            .map_err(|e| crate::errors::CliError::Generic(e.to_string()))?;
-
+    } else if let Some(abi) = abi {
         save_build_artifact_to_file(
             &CompilationArtifact {
                 state_tree_height,
@@ -504,9 +508,9 @@ mod tests {
                     length: 5,
                 })
             }),
-            ("SetIMTContractStateValue", vec![constant_def(0, DPNOpType::Constant, 60), constant_def(1, DPNOpType::Constant, 2)], {
+            ("SetIMTContractStateValue", vec![constant_def(0, DPNOpType::Constant, 60), constant_def(1, DPNOpType::Constant, 1)], {
                 let base = constant_def(0, DPNOpType::Constant, 60).get_combined_data_type_index();
-                let capacity = constant_def(1, DPNOpType::Constant, 2).get_combined_data_type_index();
+                let capacity = constant_def(1, DPNOpType::Constant, 1).get_combined_data_type_index();
                 DPNStateCmd::SetIMTContractStateValue(DPNStateCmdSetIMTContractStateValue {
                     condition: 0,
                     base_offset: base,
@@ -517,10 +521,10 @@ mod tests {
             }),
             (
                 "GetSelfUserCurrentIMTContractStateValue",
-                vec![constant_def(0, DPNOpType::Constant, 60), constant_def(1, DPNOpType::Constant, 2)],
+                vec![constant_def(0, DPNOpType::Constant, 60), constant_def(1, DPNOpType::Constant, 1)],
                 {
                     let base = constant_def(0, DPNOpType::Constant, 60).get_combined_data_type_index();
-                    let capacity = constant_def(1, DPNOpType::Constant, 2).get_combined_data_type_index();
+                    let capacity = constant_def(1, DPNOpType::Constant, 1).get_combined_data_type_index();
                     DPNStateCmd::GetSelfUserCurrentIMTContractStateValue(DPNStateCmdGetSelfUserCurrentIMTContractStateValue {
                         base_offset: base,
                         capacity,
@@ -530,10 +534,10 @@ mod tests {
             ),
             (
                 "ContainsSelfUserCurrentIMTContractStateValue",
-                vec![constant_def(0, DPNOpType::Constant, 60), constant_def(1, DPNOpType::Constant, 2)],
+                vec![constant_def(0, DPNOpType::Constant, 60), constant_def(1, DPNOpType::Constant, 1)],
                 {
                     let base = constant_def(0, DPNOpType::Constant, 60).get_combined_data_type_index();
-                    let capacity = constant_def(1, DPNOpType::Constant, 2).get_combined_data_type_index();
+                    let capacity = constant_def(1, DPNOpType::Constant, 1).get_combined_data_type_index();
                     DPNStateCmd::ContainsSelfUserCurrentIMTContractStateValue(DPNStateCmdContainsSelfUserCurrentIMTContractStateValue {
                         base_offset: base,
                         capacity,
@@ -609,7 +613,8 @@ mod tests {
             })],
         );
 
-        assert!(validate_static_state_accesses(4, &[zero_capacity, overflowing, range_overflow, dynamic]).is_ok());
+        assert!(validate_static_state_accesses(4, &[overflowing]).is_err());
+        assert!(validate_static_state_accesses(4, &[zero_capacity, range_overflow, dynamic]).is_ok());
 
         // A height of 64 (or more) leaves has no representable capacity bound,
         // so even a slot constant of u64::MAX is accepted.

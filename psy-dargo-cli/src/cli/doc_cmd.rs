@@ -322,7 +322,7 @@ pub(crate) async fn run_doc(args: ExecuteCommand, workspace: Workspace) -> crate
                     );
                 }
             }
-            let proof = circuit.prove_base(&cfc_input).unwrap();
+            let proof = circuit.prove_base(&cfc_input)?;
             if args.compile_options.debug {
                 println!("file:{:?}, input: {:?}", args.compile_options.entry_path, param);
                 println!("result_vm input: {:?}", cfc_input.inputs);

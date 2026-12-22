@@ -42,13 +42,16 @@ pub(crate) fn run(args: NewCommand, config: DargoConfig) -> Result<()> {
     let package_name = match args.name {
         Some(name) => name,
         None => {
-            let name = args.path.file_name().unwrap().to_str().unwrap();
+            let name = args
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| CliError::InvalidPackageName(args.path.display().to_string()))?;
             name.parse().map_err(|_| CliError::InvalidPackageName(name.into()))?
         }
     };
     let package_type = if args.lib { PackageType::Library } else { PackageType::Binary };
-    initialize_project(package_dir, package_name, package_type);
-    Ok(())
+    initialize_project(package_dir, package_name, package_type)
 }
 
 #[cfg(test)]
@@ -143,6 +146,13 @@ mod tests {
         )
         .expect_err("a path starting with a digit is not a valid package name");
         assert!(matches!(error, CliError::InvalidPackageName(name) if name == "0fresh"));
+
+        let dotdot_error = run(
+            NewCommand { path: PathBuf::from("missing/.."), name: None, lib: false, bin: false, contract: false },
+            config_under(&root),
+        )
+        .expect_err("a path without a file name must be rejected without panicking");
+        assert!(matches!(dotdot_error, CliError::InvalidPackageName(_)));
         fs::remove_dir_all(root).unwrap();
     }
 }

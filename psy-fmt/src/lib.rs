@@ -547,7 +547,7 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
             generic_parameters,
             ty,
             body,
-            attrs: _attrs,
+            attrs,
             comments,
             location: _location,
             is_generated,
@@ -570,6 +570,7 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
             .collect::<Vec<_>>()
             .join("\n");
         let comments_content = self.visit_comments(&comments);
+        let attrs_content = self.visit_attr(&attrs, ctx);
 
         let generic_parameters = self.visit_generic_parameters(&generic_parameters, ctx);
         let struct_name = self.visit_unchecked_type(&ty, false, ctx);
@@ -583,8 +584,9 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
         self.dedent();
 
         Ok(format!(
-            "{}impl{} {} {{\n{}{}{}}}",
+            "{}{}impl{} {} {{\n{}{}{}}}",
             comments_content,
+            attrs_content,
             generic_parameters,
             struct_name,
             associated_types,
@@ -716,9 +718,10 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
                         .iter()
                         .map(|(field_name, field)| {
                             format!(
-                                "{}{}{}{}: {},\n",
+                                "{}{}{}{}{}: {},\n",
                                 self.read_indent(0),
                                 self.visit_comments(&field.comments),
+                                self.visit_attr(&field.attrs, ctx),
                                 self.visit_visibility(&field.visibility),
                                 ctx.ident(field_name),
                                 self.visit_unchecked_type(&field.ty, false, ctx)
@@ -805,7 +808,9 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
             .map(|func| -> Result<String, Self::Error> {
                 let func = ctx.definition(func.clone()).as_function().cloned().unwrap();
                 let func_comments_content = self.visit_comments(&func.comments);
+                let func_attrs_content = self.visit_attr(&func.attrs, ctx);
                 let func_name = ctx.ident(func.name).to_string();
+                let func_generics = self.visit_generic_parameters(&func.generic_parameters, ctx);
                 let parameters = func
                     .parameters
                     .iter()
@@ -824,12 +829,14 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
                     None => ";".to_string(),
                 };
                 let func_content = format!(
-                    "{}{}{}{}fn {}({}){}{}\n",
+                    "{}{}{}{}{}fn {}{}({}){}{}\n",
                     func_comments_content,
                     self.read_indent(0),
+                    func_attrs_content,
                     self.visit_visibility(&func.visibility),
                     self.visit_qualifier(&func.qualifier),
                     func_name,
+                    func_generics,
                     parameters,
                     self.visit_return_type(&func.return_type, ctx),
                     func_body_content,
@@ -1191,8 +1198,9 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
         let node = ctx.definition(node).as_type_alias().cloned().unwrap();
         let comments_content = self.visit_comments(&node.comments);
         Ok(format!(
-            "{}type {} = {};",
+            "{}{}type {} = {};",
             comments_content,
+            self.visit_visibility(&node.visibility),
             ctx.ident(node.name),
             self.visit_unchecked_type(&node.ty, false, ctx)
         ))
@@ -1306,7 +1314,7 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
             trait_ty,
             ty,
             body,
-            attrs: _attrs,
+            attrs,
             comments,
             location: _location,
             is_generated,
@@ -1335,6 +1343,7 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
         let generic_parameters = self.visit_generic_parameters(&generic_parameters, ctx);
 
         let comments_content = self.visit_comments(&comments);
+        let attrs_content = self.visit_attr(&attrs, ctx);
         let trait_name = self.visit_unchecked_type(&trait_ty, false, ctx);
         let struct_name = self.visit_unchecked_type(&ty, false, ctx);
 
@@ -1347,8 +1356,9 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
         self.dedent();
 
         Ok(format!(
-            "{}impl{} {} for {} {{\n{}{}{}}}",
+            "{}{}impl{} {} for {} {{\n{}{}{}}}",
             comments_content,
+            attrs_content,
             generic_parameters,
             trait_name,
             struct_name,
@@ -1505,7 +1515,21 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> Formatt
         let module_definitions = module
             .definitions
             .iter()
-            .filter(|&def_id| !ctx.definition(*def_id).is_use() || ctx.definition(*def_id).as_use().unwrap().kind.id != IdentId::STD)
+            .filter(|&def_id| {
+                let Some(use_node) = ctx.definition(*def_id).as_use() else {
+                    return true;
+                };
+                // Only omit the compiler-injected synthetic `use std::prelude::*;`
+                // (zero-span Private import); preserve user-written `use std::...;` statements.
+                let is_synthetic_std_prelude = use_node.kind.id == IdentId::STD
+                    && use_node.segments.len() == 1
+                    && use_node.segments[0].id == IdentId::PRELUDE
+                    && use_node.target.is_none()
+                    && !use_node.visibility.is_public()
+                    && use_node.location.start == 0
+                    && use_node.location.end == 0;
+                !is_synthetic_std_prelude
+            })
             .cloned()
             .collect::<Vec<_>>();
 
@@ -1529,7 +1553,7 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> Formatt
                     self.write_line("");
                 }
             }
-            let last_definition_content = self.visit_definition(*last_definition, ctx).unwrap();
+            let last_definition_content = self.visit_definition(*last_definition, ctx)?;
             self.write_line(&last_definition_content);
         }
 
