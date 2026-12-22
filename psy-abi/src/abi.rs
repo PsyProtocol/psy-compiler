@@ -251,25 +251,11 @@ impl Abi {
             self.contract.state_tree_height == old.contract.state_tree_height,
             "contract state tree height cannot change"
         );
+        let old_by_name = index_struct_types(&old.types, "previous ABI")?;
+        let new_by_name = index_struct_types(&self.types, "updated ABI")?;
         self.contract
             .state_layout
-            .validate_append_only_from(&old.contract.state_layout)?;
-        let mut old_by_name = BTreeMap::new();
-        for old_type in &old.types {
-            anyhow::ensure!(
-                old_by_name.insert(old_type.name.as_str(), old_type).is_none(),
-                "duplicate ABI struct type '{}' in previous ABI",
-                old_type.name
-            );
-        }
-        let mut new_by_name = BTreeMap::new();
-        for new_type in &self.types {
-            anyhow::ensure!(
-                new_by_name.insert(new_type.name.as_str(), new_type).is_none(),
-                "duplicate ABI struct type '{}' in updated ABI",
-                new_type.name
-            );
-        }
+            .validate_append_only_with_definitions(&old.contract.state_layout, Some(&old_by_name), Some(&new_by_name))?;
         for (name, old_type) in old_by_name {
             let new_type = new_by_name
                 .get(name)
@@ -278,6 +264,77 @@ impl Abi {
         }
         Ok(())
     }
+}
+
+fn index_struct_types<'a>(types: &'a [AbiStructType], scope: &str) -> anyhow::Result<BTreeMap<&'a str, &'a AbiStructType>> {
+    let mut by_name = BTreeMap::new();
+    for struct_type in types {
+        anyhow::ensure!(
+            by_name.insert(struct_type.name.as_str(), struct_type).is_none(),
+            "duplicate ABI struct type '{}' in {scope}",
+            struct_type.name
+        );
+    }
+    Ok(by_name)
+}
+
+fn alignment_for_type(
+    ty: &TypeRef,
+    definitions: &BTreeMap<&str, &AbiStructType>,
+    visiting: &mut Vec<String>,
+) -> anyhow::Result<u64> {
+    let alignment = match ty {
+        TypeRef::Primitive { .. } => 1,
+        TypeRef::Map { alignment_felts, .. } => u64::from(*alignment_felts),
+        TypeRef::Array { item: element, .. } => alignment_for_type(element, definitions, visiting)?,
+        TypeRef::Tuple { elements } => {
+            let mut max_align = 1u64;
+            for element in elements {
+                max_align = max_align.max(alignment_for_type(element, definitions, visiting)?);
+            }
+            max_align
+        }
+        TypeRef::Struct { name } => {
+            anyhow::ensure!(!visiting.contains(name), "recursive ABI struct '{name}' is not supported");
+            let definition = definitions
+                .get(name.as_str())
+                .with_context(|| format!("ABI struct '{name}' not found"))?;
+            visiting.push(name.clone());
+            let mut max_align = 1u64;
+            for member in &definition.fields {
+                max_align = max_align.max(alignment_for_type(&member.ty, definitions, visiting)?);
+            }
+            visiting.pop();
+            max_align
+        }
+    };
+    anyhow::ensure!(alignment > 0 && alignment.is_power_of_two(), "invalid alignment {alignment}");
+    Ok(alignment)
+}
+
+fn validated_field_alignment(
+    field_name: &str,
+    ty: &TypeRef,
+    field_node: usize,
+    node_has_map: &[bool],
+    definitions: Option<&BTreeMap<&str, &AbiStructType>>,
+) -> anyhow::Result<u64> {
+    let alignment = if let Some(defs) = definitions {
+        alignment_for_type(ty, defs, &mut Vec::new())
+            .with_context(|| format!("state layout field '{}' has invalid alignment", field_name))?
+    } else {
+        match ty {
+            TypeRef::Map { alignment_felts, .. } => u64::from(*alignment_felts),
+            _ if node_has_map.get(field_node).copied().unwrap_or(false) => 4,
+            _ => 1,
+        }
+    };
+    anyhow::ensure!(
+        alignment > 0 && alignment.is_power_of_two(),
+        "state layout field '{}' has invalid alignment",
+        field_name
+    );
+    Ok(alignment)
 }
 
 impl AbiStateLayout {
@@ -304,6 +361,8 @@ impl AbiStateLayout {
     /// storage footprint. Private fields are not filtered out: dropping them
     /// leaves a gap the alignment check cannot explain.
     pub fn from_state_fields(state: &[AbiStateField], types: &[AbiStructType]) -> anyhow::Result<Self> {
+        let definitions = index_struct_types(types, "ABI")?;
+        let type_proof_plan = AbiTypeProofPlan::from_fields(state, types)?;
         let mut layout_frontier = 0u64;
         let fields = state
             .iter()
@@ -317,15 +376,8 @@ impl AbiStateLayout {
                 let slot_count = payload_offset
                     .checked_add(felt_size)
                     .context("state layout field slot count overflow")?;
-                let alignment = match &field.ty {
-                    TypeRef::Map { alignment_felts, .. } => u64::from(*alignment_felts),
-                    _ => 1,
-                };
-                anyhow::ensure!(
-                    alignment > 0 && alignment.is_power_of_two(),
-                    "state layout field '{}' has invalid alignment",
-                    field.name
-                );
+                let alignment = alignment_for_type(&field.ty, &definitions, &mut Vec::new())
+                    .with_context(|| format!("state layout field '{}' has invalid alignment", field.name))?;
                 let expected_payload_offset = (alignment - (layout_frontier % alignment)) % alignment;
                 anyhow::ensure!(
                     payload_offset == expected_payload_offset,
@@ -350,13 +402,17 @@ impl AbiStateLayout {
             field_count: fields.len() as u64,
             slot_count: layout_frontier,
             fields,
-            type_proof_plan: AbiTypeProofPlan::from_fields(state, types)?,
+            type_proof_plan,
         };
-        layout.validate()?;
+        layout.validate_with_definitions(Some(&definitions))?;
         Ok(layout)
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.validate_with_definitions(None)
+    }
+
+    fn validate_with_definitions(&self, definitions: Option<&BTreeMap<&str, &AbiStructType>>) -> anyhow::Result<()> {
         anyhow::ensure!(self.layout_version == 1, "unsupported state layout version {}", self.layout_version);
         anyhow::ensure!(
             self.encoding_version == 1,
@@ -375,12 +431,16 @@ impl AbiStateLayout {
             self.type_proof_plan.field_nodes.len() == self.fields.len(),
             "type proof plan must contain one endpoint per field"
         );
+        let mut node_has_map = Vec::with_capacity(self.type_proof_plan.nodes.len());
         for (index, node) in self.type_proof_plan.nodes.iter().enumerate() {
             anyhow::ensure!(node.node_id == index as u32, "type proof plan node ids must be contiguous");
             anyhow::ensure!(
                 node.dependencies.iter().all(|dependency| *dependency < node.node_id),
                 "type proof plan dependencies must precede their parent"
             );
+            let has_map = node.circuit_kind == AbiTypeProofCircuitKind::FixedMap
+                || node.dependencies.iter().any(|dependency| node_has_map[*dependency as usize]);
+            node_has_map.push(has_map);
         }
         anyhow::ensure!(
             self.type_proof_plan
@@ -402,15 +462,8 @@ impl AbiStateLayout {
                 "state layout field '{}' payload is outside its owned range",
                 field.name
             );
-            let alignment = match &field.ty {
-                TypeRef::Map { alignment_felts, .. } => u64::from(*alignment_felts),
-                _ => 1,
-            };
-            anyhow::ensure!(
-                alignment > 0 && alignment.is_power_of_two(),
-                "state layout field '{}' has invalid alignment",
-                field.name
-            );
+            let field_node = self.type_proof_plan.field_nodes[index] as usize;
+            let alignment = validated_field_alignment(&field.name, &field.ty, field_node, &node_has_map, definitions)?;
             let expected_payload_offset = (alignment - (field.start_slot % alignment)) % alignment;
             anyhow::ensure!(
                 field.payload_offset == expected_payload_offset,
@@ -424,8 +477,17 @@ impl AbiStateLayout {
     }
 
     pub fn validate_append_only_from(&self, old: &Self) -> anyhow::Result<()> {
-        old.validate()?;
-        self.validate()?;
+        self.validate_append_only_with_definitions(old, None, None)
+    }
+
+    fn validate_append_only_with_definitions(
+        &self,
+        old: &Self,
+        old_definitions: Option<&BTreeMap<&str, &AbiStructType>>,
+        new_definitions: Option<&BTreeMap<&str, &AbiStructType>>,
+    ) -> anyhow::Result<()> {
+        old.validate_with_definitions(old_definitions)?;
+        self.validate_with_definitions(new_definitions)?;
         anyhow::ensure!(
             self.layout_version == old.layout_version && self.encoding_version == old.encoding_version,
             "state layout version or encoding cannot change"
@@ -736,6 +798,272 @@ mod tests {
         assert_eq!(root.circuit_kind, AbiTypeProofCircuitKind::Tuple);
         assert_eq!(root.dependencies.len(), 2);
     }
+
+    #[test]
+    fn from_state_fields_and_validate_reject_layout_and_plan_violations() {
+        let felt_field = |name: &str, offset: usize, felt_size: usize| AbiStateField {
+            name: name.to_string(),
+            ty: TypeRef::Primitive { name: PrimitiveTypeName::Felt },
+            offset,
+            felt_size,
+            visibility: FieldVisibility::Public,
+        };
+        let bad_map = |name: &str, offset: usize, alignment_felts: u32| AbiStateField {
+            name: name.to_string(),
+            ty: TypeRef::Map {
+                map_kind: MapKind::Map,
+                key: Box::new(TypeRef::Primitive { name: PrimitiveTypeName::Felt }),
+                value: Box::new(TypeRef::Primitive { name: PrimitiveTypeName::Felt }),
+                capacity: 4,
+                value_felt_size: 1,
+                alignment_felts,
+            },
+            offset,
+            felt_size: 20,
+            visibility: FieldVisibility::Public,
+        };
+
+        assert!(AbiStateLayout::from_state_fields(&[felt_field("a", 0, 2), felt_field("b", 1, 1)], &[]).is_err());
+        assert!(AbiStateLayout::from_state_fields(&[bad_map("m", 0, 0)], &[]).is_err());
+        assert!(AbiStateLayout::from_state_fields(&[bad_map("m", 0, 3)], &[]).is_err());
+        assert!(AbiStateLayout::from_state_fields(&[felt_field("a", 0, 1), bad_map("m", 2, 4)], &[]).is_err());
+        assert!(AbiStateLayout::from_state_fields(&[felt_field("a", usize::MAX, 1)], &[]).is_err());
+
+        assert!(AbiStateLayout::empty().validate().is_ok());
+
+        let base = AbiStateLayout::from_state_fields(&[felt_field("a", 0, 1), bad_map("m", 4, 4)], &[]).unwrap();
+
+        let mut bad_layout_version = base.clone();
+        bad_layout_version.layout_version = 2;
+        assert!(bad_layout_version.validate().is_err());
+
+        let mut bad_encoding = base.clone();
+        bad_encoding.encoding_version = 2;
+        assert!(bad_encoding.validate().is_err());
+
+        let mut bad_field_count = base.clone();
+        bad_field_count.field_count += 1;
+        assert!(bad_field_count.validate().is_err());
+
+        let mut bad_protocol = base.clone();
+        bad_protocol.type_proof_plan.protocol_version = 2;
+        assert!(bad_protocol.validate().is_err());
+
+        let mut bad_endpoints = base.clone();
+        bad_endpoints.type_proof_plan.field_nodes.pop();
+        assert!(bad_endpoints.validate().is_err());
+
+        let mut bad_node_id = base.clone();
+        bad_node_id.type_proof_plan.nodes[0].node_id = 9;
+        assert!(bad_node_id.validate().is_err());
+
+        let mut forward_dep = base.clone();
+        forward_dep.type_proof_plan.nodes[0].dependencies.push(1);
+        assert!(forward_dep.validate().is_err());
+
+        let mut invalid_endpoint = base.clone();
+        invalid_endpoint.type_proof_plan.field_nodes[0] = 99;
+        assert!(invalid_endpoint.validate().is_err());
+
+        let mut bad_field_id = base.clone();
+        bad_field_id.fields[0].field_id = 2;
+        assert!(bad_field_id.validate().is_err());
+
+        let mut zero_slot = base.clone();
+        zero_slot.fields[0].slot_count = 0;
+        zero_slot.slot_count -= 1;
+        assert!(zero_slot.validate().is_err());
+
+        let mut gap = base.clone();
+        gap.fields[1].start_slot += 1;
+        gap.slot_count += 1;
+        assert!(gap.validate().is_err());
+
+        let mut overlap = base.clone();
+        overlap.fields[1].start_slot = 0;
+        assert!(overlap.validate().is_err());
+
+        let mut bad_payload = base.clone();
+        bad_payload.fields[0].payload_offset = bad_payload.fields[0].slot_count;
+        assert!(bad_payload.validate().is_err());
+
+        let mut non_pow2_align = base.clone();
+        if let TypeRef::Map { alignment_felts, .. } = &mut non_pow2_align.fields[1].ty {
+            *alignment_felts = 3;
+        }
+        assert!(non_pow2_align.validate().is_err());
+
+        let mut wrong_pad = base.clone();
+        wrong_pad.fields[1].payload_offset = 1;
+        assert!(wrong_pad.validate().is_err());
+
+        let mut wrong_total = base.clone();
+        wrong_total.slot_count -= 1;
+        assert!(wrong_total.validate().is_err());
+    }
+
+    #[test]
+    fn validate_append_only_and_layout_update_enforce_immutability() {
+        let old = sample_abi();
+        let mut new_owner_added = old.clone();
+        let extra_struct = AbiStructType {
+            kind: AbiTypeKind::Struct,
+            name: "Extra".to_string(),
+            felt_size: 2,
+            fields: vec![AbiStructField {
+                name: "x".to_string(),
+                ty: TypeRef::Primitive { name: PrimitiveTypeName::U64 },
+                offset_within_parent: 0,
+                felt_size: 2,
+                visibility: FieldVisibility::Public,
+            }],
+        };
+        let mut expanded_state = old.contract.state.clone();
+        expanded_state.push(AbiStateField {
+            name: "extra".to_string(),
+            ty: TypeRef::Struct { name: "Extra".to_string() },
+            offset: 256,
+            felt_size: 2,
+            visibility: FieldVisibility::Public,
+        });
+        new_owner_added.types.push(extra_struct);
+        new_owner_added.contract.state_layout =
+            AbiStateLayout::from_state_fields(&expanded_state, &new_owner_added.types).unwrap();
+        new_owner_added.contract.state = expanded_state;
+        assert!(new_owner_added.validate_layout_update_from(&old).is_ok());
+
+        let mut renamed = old.clone();
+        renamed.contract.name = "Other".to_string();
+        assert!(renamed.validate_layout_update_from(&old).is_err());
+
+        let mut height_changed = old.clone();
+        height_changed.contract.state_tree_height += 1;
+        assert!(height_changed.validate_layout_update_from(&old).is_err());
+
+        let mut dup_old = old.clone();
+        dup_old.types.push(old.types[0].clone());
+        assert!(old.validate_layout_update_from(&dup_old).is_err());
+
+        let mut removed_type = old.clone();
+        removed_type.types.clear();
+        assert!(removed_type.validate_layout_update_from(&old).is_err());
+
+        let mut mutated_type = old.clone();
+        mutated_type.types[0].felt_size = 8;
+        assert!(mutated_type.validate_layout_update_from(&old).is_err());
+
+        let mut version_changed = old.contract.state_layout.clone();
+        version_changed.layout_version = 2;
+        assert!(version_changed.validate_append_only_from(&old.contract.state_layout).is_err());
+
+        let mut encoding_changed = old.contract.state_layout.clone();
+        encoding_changed.encoding_version = 2;
+        assert!(encoding_changed.validate_append_only_from(&old.contract.state_layout).is_err());
+
+        assert!(old.contract.state_layout.validate_append_only_from(&new_owner_added.contract.state_layout).is_err());
+
+        let mut shrunk = old.contract.state_layout.clone();
+        shrunk.slot_count -= 1;
+        assert!(shrunk.validate_append_only_from(&old.contract.state_layout).is_err());
+
+        let mut offset_changed = old.contract.state_layout.clone();
+        offset_changed.fields[0].payload_offset = 1;
+        offset_changed.fields[0].slot_count += 1;
+        offset_changed.slot_count += 1;
+        assert!(offset_changed.validate_append_only_from(&old.contract.state_layout).is_err());
+
+        let mut size_changed = old.contract.state_layout.clone();
+        size_changed.fields[0].slot_count += 1;
+        size_changed.slot_count += 1;
+        assert!(size_changed.validate_append_only_from(&old.contract.state_layout).is_err());
+
+        let mut type_changed = old.contract.state_layout.clone();
+        type_changed.fields[0].ty = TypeRef::Primitive { name: PrimitiveTypeName::U32 };
+        assert!(type_changed.validate_append_only_from(&old.contract.state_layout).is_err());
+
+        let two_fields = vec![
+            AbiStateField {
+                name: "first".to_string(),
+                ty: TypeRef::Primitive { name: PrimitiveTypeName::Felt },
+                offset: 0,
+                felt_size: 1,
+                visibility: FieldVisibility::Public,
+            },
+            AbiStateField {
+                name: "second".to_string(),
+                ty: TypeRef::Primitive { name: PrimitiveTypeName::U32 },
+                offset: 1,
+                felt_size: 1,
+                visibility: FieldVisibility::Public,
+            },
+        ];
+        let two_layout = AbiStateLayout::from_state_fields(&two_fields, &[]).unwrap();
+        let reordered = AbiStateLayout::from_state_fields(&[
+            AbiStateField { offset: 0, ..two_fields[1].clone() },
+            AbiStateField { offset: 1, ..two_fields[0].clone() },
+        ], &[]).unwrap();
+        assert!(reordered.validate_append_only_from(&two_layout).is_err());
+
+        let map_ty = TypeRef::Map {
+            map_kind: MapKind::Map,
+            key: Box::new(TypeRef::Primitive { name: PrimitiveTypeName::Felt }),
+            value: Box::new(TypeRef::Primitive { name: PrimitiveTypeName::Felt }),
+            capacity: 4,
+            value_felt_size: 1,
+            alignment_felts: 4,
+        };
+        let nested_holder = AbiStructType {
+            kind: AbiTypeKind::Struct,
+            name: "Holder".to_string(),
+            felt_size: 20,
+            fields: vec![AbiStructField {
+                name: "m".to_string(),
+                ty: map_ty.clone(),
+                offset_within_parent: 0,
+                felt_size: 20,
+                visibility: FieldVisibility::Public,
+            }],
+        };
+        let nested_state = vec![
+            two_fields[0].clone(),
+            AbiStateField {
+                name: "arr".to_string(),
+                ty: TypeRef::Array {
+                    item: Box::new(TypeRef::Struct { name: "Holder".to_string() }),
+                    length: 1,
+                    item_felt_size: 20,
+                },
+                offset: 4,
+                felt_size: 20,
+                visibility: FieldVisibility::Public,
+            },
+            AbiStateField {
+                name: "pair".to_string(),
+                ty: TypeRef::Tuple { elements: vec![TypeRef::Primitive { name: PrimitiveTypeName::Felt }, map_ty] },
+                offset: 24,
+                felt_size: 21,
+                visibility: FieldVisibility::Public,
+            },
+        ];
+        let nested_layout = AbiStateLayout::from_state_fields(&nested_state, &[nested_holder]).unwrap();
+        assert!(nested_layout.validate().is_ok());
+        assert_eq!(nested_layout.fields[1].payload_offset, 3);
+        let cycle_struct = AbiStructType {
+            kind: AbiTypeKind::Struct,
+            name: "Loop".to_string(),
+            felt_size: 0,
+            fields: vec![AbiStructField {
+                name: "self_ref".to_string(),
+                ty: TypeRef::Struct { name: "Loop".to_string() },
+                offset_within_parent: 0,
+                felt_size: 0,
+                visibility: FieldVisibility::Public,
+            }],
+        };
+        let cycle_types = [cycle_struct];
+        let defs = index_struct_types(&cycle_types, "test").unwrap();
+        assert!(alignment_for_type(&TypeRef::Struct { name: "Loop".to_string() }, &defs, &mut Vec::new()).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -785,6 +1113,18 @@ mod type_spec_tests {
         // Paths classify by their target.
         let path = UncheckedType::Path(Box::new(PathNode::from_target(UncheckedType::Basic(owner))));
         assert!(matches!(TypeAbiSpec::from_unchecked_type(&path, ctx), TypeAbiSpec::Basic(name) if name == "Owner"));
+
+        let unresolved_path = UncheckedType::Path(Box::new(PathNode {
+            root: Some(UncheckedType::Basic(owner)),
+            segments: vec![],
+            target: UncheckedType::Basic(felt),
+            is_ty: true,
+            location: Location::default(),
+        }));
+        assert!(matches!(
+            TypeAbiSpec::from_unchecked_type(&unresolved_path, ctx),
+            TypeAbiSpec::Basic(name) if name == "unresolved"
+        ));
 
         // Everything else falls back to "unknown".
         let tuple = UncheckedType::Tuple(vec![], Location::default());
