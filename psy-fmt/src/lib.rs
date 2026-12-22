@@ -263,7 +263,11 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
             NodeType::DefinitionStmt => {
                 let def_id = ctx.statement(stmt_id).as_definition().unwrap().clone();
                 let definition_result = self.visit_definition(def_id, ctx)?;
-                Self::StmtResult::from(format!("{}\n", definition_result))
+                if definition_result.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", definition_result)
+                }
             }
             NodeType::ExpressionStmt => {
                 let expr_id = ctx.statement(stmt_id).as_expression().unwrap().clone();
@@ -556,25 +560,25 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
         if *is_generated {
             return Ok(Default::default());
         }
-        let associated_types = associated_types
-            .iter()
-            .map(|(name, ty)| {
-                format!(
-                    "{}{} type {} = {};",
-                    self.visit_comments(&ty.comments),
-                    self.visit_visibility(&ty.visibility),
-                    ctx.ident(name.clone()),
-                    self.visit_unchecked_type(&ty.ty, false, ctx)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
         let comments_content = self.visit_comments(&comments);
         let attrs_content = self.visit_attr(&attrs, ctx);
 
         let generic_parameters = self.visit_generic_parameters(&generic_parameters, ctx);
         let struct_name = self.visit_unchecked_type(&ty, false, ctx);
         self.indent();
+        let associated_types = associated_types
+            .iter()
+            .map(|(name, ty)| {
+                format!(
+                    "{}{}{}type {} = {};\n",
+                    self.read_indent(0),
+                    self.visit_comments(&ty.comments),
+                    self.visit_visibility(&ty.visibility),
+                    ctx.ident(name.clone()),
+                    self.visit_unchecked_type(&ty.ty, false, ctx)
+                )
+            })
+            .collect::<String>();
         // TODO: remove clone
         let mut funcs_content = String::new();
         for func in body.clone() {
@@ -695,6 +699,13 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
             comments,
             location: _location,
         } = ctx.definition(def_id).as_trait().cloned().unwrap();
+        let comments_content = self.visit_comments(&comments);
+
+        let trait_name = ctx.ident(name).to_string();
+
+        let generic_parameters = self.visit_generic_parameters(&generic_parameters, ctx);
+
+        self.indent();
         let associated_types = associated_types
             .iter()
             .map(|(name, ty)| {
@@ -702,7 +713,7 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
                 if ty.constraints.is_empty() {
                     format!(
                         "{}{}{}type {};\n",
-                        self.read_indent(1),
+                        self.read_indent(0),
                         comments_content,
                         self.visit_visibility(&ty.visibility),
                         ctx.ident(name.clone()),
@@ -717,7 +728,7 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
 
                     format!(
                         "{}{}{}type {}: {};\n",
-                        self.read_indent(1),
+                        self.read_indent(0),
                         comments_content,
                         self.visit_visibility(&ty.visibility),
                         ctx.ident(name.clone()),
@@ -727,13 +738,6 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
             })
             .collect::<Vec<_>>()
             .join("");
-        let comments_content = self.visit_comments(&comments);
-
-        let trait_name = ctx.ident(name).to_string();
-
-        let generic_parameters = self.visit_generic_parameters(&generic_parameters, ctx);
-
-        self.indent();
 
         let body_content = body
             .iter()
@@ -762,8 +766,8 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
                 };
                 let func_content = format!(
                     "{}{}{}{}{}fn {}{}({}){}{}\n",
-                    func_comments_content,
                     self.read_indent(0),
+                    func_comments_content,
                     func_attrs_content,
                     self.visit_visibility(&func.visibility),
                     self.visit_qualifier(&func.qualifier),
@@ -934,7 +938,7 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
                 length,
                 ..
             } => Ok(format!(
-                "__storage_read_range({}, {}, {}, {},{})",
+                "__storage_read_range({}, {}, {}, {}, {})",
                 self.visit_expr(contract_state_tree_height, ctx)?,
                 self.visit_expr(user_id, ctx)?,
                 self.visit_expr(contract_id, ctx)?,
@@ -1062,7 +1066,10 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
             } => {
                 let expr = self.visit_expr(left, ctx)?;
                 let comments_content = self.visit_comments(&comments);
-                format!("{}assert({}, \"{}\");", comments_content, expr, message.unwrap_or_default())
+                match message {
+                    Some(msg) => format!("{}assert({}, \"{}\");", comments_content, expr, escape_string_literal(&msg)),
+                    None => format!("{}assert({});", comments_content, expr),
+                }
             }
             IntrinsicStmtNode::AssertEq {
                 left,
@@ -1074,7 +1081,10 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
                 let left = self.visit_expr(left, ctx)?;
                 let right = self.visit_expr(right, ctx)?;
                 let comments_content = self.visit_comments(&comments);
-                format!("{}assert_eq({}, {}, \"{}\");", comments_content, left, right, message.unwrap_or_default())
+                match message {
+                    Some(msg) => format!("{}assert_eq({}, {}, \"{}\");", comments_content, left, right, escape_string_literal(&msg)),
+                    None => format!("{}assert_eq({}, {});", comments_content, left, right),
+                }
             }
             psy_ast::IntrinsicStmtNode::ClearEntireTree { comments, .. } => {
                 let comments_content = self.visit_comments(&comments);
@@ -1084,13 +1094,13 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
         Ok(s)
     }
     fn visit_module(&mut self, module_id: ModuleId, ctx: &mut Self::Context) -> Result<(), Self::Error> {
-        ctx.push_node_id(NodeId::from(module_id));
-
         let module = ctx.module(module_id).clone();
 
         if module.is_std() {
             return Ok(());
         }
+
+        ctx.push_node_id(NodeId::from(module_id));
 
         for comment in &module.comments {
             self.write_line(comment.content());
@@ -1143,7 +1153,7 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
         let value = self.visit_expr(node.value, ctx)?;
 
         Ok(format!(
-            "{}{}const {}:{} = {};",
+            "{}{}const {}: {} = {};",
             self.visit_comments(&node.comments),
             if node.visibility.is_public() { "pub " } else { "" },
             ctx.ident(node.name),
@@ -1180,12 +1190,12 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
             location: _location,
         } = ctx.expression(node).as_match().cloned().unwrap();
 
-        let mut m = format!("match {} {{ ", self.visit_expr(scrutinee.clone(), ctx)?);
+        let mut m = format!("match {} {{", self.visit_expr(scrutinee.clone(), ctx)?);
         self.indent();
         let current_indent = self.read_indent(0);
         for arm in arms {
             let s = format!(
-                " \n{}{} => ",
+                "\n{}{} => ",
                 current_indent,
                 if arm.pattern.is_place_holder() {
                     "_".to_string()
@@ -1255,23 +1265,6 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
         if *is_generated {
             return Ok(Default::default());
         }
-        let associated_types = associated_types
-            .iter()
-            .map(|(name, ty)| {
-                let comments_content = self.visit_comments(&ty.comments);
-
-                format!(
-                    "{}{}{}type {} = {};\n",
-                    self.read_indent(1),
-                    comments_content,
-                    if ty.visibility.is_public() { "pub " } else { "" },
-                    ctx.ident(name.clone()),
-                    self.visit_unchecked_type(&ty.ty, false, ctx)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("");
-
         let generic_parameters = self.visit_generic_parameters(&generic_parameters, ctx);
 
         let comments_content = self.visit_comments(&comments);
@@ -1280,6 +1273,22 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
         let struct_name = self.visit_unchecked_type(&ty, false, ctx);
 
         self.indent();
+        let associated_types = associated_types
+            .iter()
+            .map(|(name, ty)| {
+                let comments_content = self.visit_comments(&ty.comments);
+
+                format!(
+                    "{}{}{}type {} = {};\n",
+                    self.read_indent(0),
+                    comments_content,
+                    if ty.visibility.is_public() { "pub " } else { "" },
+                    ctx.ident(name.clone()),
+                    self.visit_unchecked_type(&ty.ty, false, ctx)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("");
         let mut funcs_content = String::new();
         for func in body.clone() {
             let func_content = self.visit_function(func, ctx)?;
@@ -1349,19 +1358,19 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
         } = ctx.expression(node).as_if_expr().unwrap().clone();
 
         let current_indent = self.read_indent(0);
-        let mut result = format!("if {} ", self.visit_expr(if_branch.predicate, ctx)?);
-        result.push_str(&format!("{}", self.visit_expr(if_branch.body, ctx)?));
-        result.push_str(&format!("{}\n", current_indent));
+        let mut result = format!("if {} {}", self.visit_expr(if_branch.predicate, ctx)?, self.visit_expr(if_branch.body, ctx)?);
 
         for branch in elseif_branches.into_iter() {
-            result.push_str(&format!("{}else if {} ", current_indent, self.visit_expr(branch.predicate, ctx)?));
-            result.push_str(&format!("{}", self.visit_expr(branch.body, ctx)?));
-            result.push_str(&format!("{}\n", current_indent));
+            result.push_str(&format!(
+                "\n{}else if {} {}",
+                current_indent,
+                self.visit_expr(branch.predicate, ctx)?,
+                self.visit_expr(branch.body, ctx)?
+            ));
         }
 
         if let Some(else_branch) = else_branch {
-            result.push_str(&format!("{}else ", current_indent));
-            result.push_str(&format!("{}", self.visit_expr(else_branch, ctx)?));
+            result.push_str(&format!("\n{}else {}", current_indent, self.visit_expr(else_branch, ctx)?));
         }
         Ok(result)
     }
@@ -1393,18 +1402,41 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
     }
 }
 
+fn escape_string_literal(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some(next) if next != '\n' && next != '\r' => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                Some(next) => {
+                    out.push_str("\\\\");
+                    out.push(next);
+                }
+                None => out.push_str("\\\\"),
+            },
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> Formatter<'a, F, C> {
     fn is_inline_module(ctx: &DefaultVisitorContext<'a, F, C>, module_id: ModuleId) -> bool {
-        let all_inline_modules = ctx
-            .program()
-            .modules
-            .iter()
-            .flat_map(|m| m.data().inline_modules.iter())
-            .map(|m| m.name)
-            .collect::<Vec<_>>();
-        let target_module = ctx.module(module_id).name;
-
-        all_inline_modules.contains(&target_module)
+        let Some(parent_id) = ctx.program().modules[module_id].parent() else {
+            return false;
+        };
+        let target = ctx.module(module_id);
+        let parent = ctx.module(parent_id);
+        parent.inline_modules.iter().any(|inline_module| {
+            inline_module.name.id == target.name.id
+                && inline_module.file_id == target.file_id
+                && inline_module.location == target.location
+        })
     }
 
     pub fn format_module_helper(
@@ -1495,5 +1527,852 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> Formatt
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::PathBuf, sync::Arc};
+
+    use indexmap::IndexMap;
+    use psy_common::{FileId, Graph};
+    use psy_parser::Parser;
+    use psy_vm::dpn::ops::{exec_context::QExecContext, sym_felt::SymFeltRef};
+
+    use super::*;
+
+    fn parse_program(files: &[(&str, &str)], entry: &str) -> Program<SymFeltRef> {
+        let mut program = Program::new();
+        for (path, source) in files {
+            program.file_resolver.add_file(PathBuf::from(path), Arc::from(*source));
+        }
+        let mut graph = Graph::new();
+        graph.add_node(PathBuf::from(entry));
+        let mut exec_ctx = QExecContext::new();
+        let mut parser = Parser::new(&mut program, &mut exec_ctx, graph);
+        parser.parse().unwrap_or_else(|err| panic!("source must parse: {err:#}"));
+        program
+    }
+
+    fn format_entry(files: &[(&str, &str)], entry: &str) -> String {
+        let mut program = parse_program(files, entry);
+        let mut vctx: DefaultVisitorContext<'_, SymFeltRef, QExecContext> = DefaultVisitorContext::new(&mut program);
+        let mut formatter = Formatter::new();
+        formatter
+            .format_module_helper(ModuleId::root(), true, &mut vctx)
+            .expect("format_module_helper must succeed");
+        formatter.get_output().to_owned()
+    }
+
+    fn format_whole_program(src: &str) -> String {
+        let mut program = parse_program(&[("/virtual/src/main.psy", src)], "/virtual/src/main.psy");
+        let mut vctx: DefaultVisitorContext<'_, SymFeltRef, QExecContext> = DefaultVisitorContext::new(&mut program);
+        let mut formatter = Formatter::new();
+        formatter.visit_program(&mut vctx).expect("visit_program must succeed");
+        formatter.get_output().to_owned()
+    }
+
+    fn assert_no_trailing_whitespace(text: &str) {
+        for (idx, line) in text.lines().enumerate() {
+            assert!(
+                !line.ends_with(' ') && !line.ends_with('\t'),
+                "line {} has trailing whitespace: {:?}\nfull output:\n{}",
+                idx + 1,
+                line,
+                text
+            );
+        }
+    }
+
+    fn assert_roundtrip(src: &str) -> String {
+        let entry = "/virtual/src/main.psy";
+        let first = format_entry(&[(entry, src)], entry);
+        assert_no_trailing_whitespace(&first);
+        let second = format_entry(&[(entry, &first)], entry);
+        assert_no_trailing_whitespace(&second);
+        assert_eq!(second, first, "formatting must be idempotent\nfirst:\n{first}\nsecond:\n{second}");
+        first
+    }
+
+    fn format_program_and_check_reparse(src: &str) -> String {
+        let out = format_whole_program(src);
+        assert_no_trailing_whitespace(&out);
+        parse_single_module(&out);
+        out
+    }
+
+    fn parse_single_module(src: &str) {
+        let _ = parse_program(&[("/virtual/check.psy", src)], "/virtual/check.psy");
+    }
+
+    fn loc() -> Location {
+        Location::new(FileId(0), 0, 0)
+    }
+
+    fn mk_ident(program: &mut Program<SymFeltRef>, name: &str) -> Identifier {
+        let id = program.interner.intern_ident(name);
+        Identifier::new(id, loc())
+    }
+
+    #[test]
+    fn formatter_dedent_at_zero_and_helpers() {
+        let mut formatter = Formatter::<SymFeltRef, QExecContext>::new();
+        formatter.dedent();
+        assert_eq!(formatter.read_indent(0), "");
+        formatter.indent();
+        assert_eq!(formatter.read_indent(1), "        ");
+        formatter.write_line("hello");
+        formatter.dedent();
+        assert_eq!(formatter.get_output(), "    hello\n");
+    }
+
+    #[test]
+    fn functions_generics_attrs_and_comments_roundtrip() {
+        let src = r#"// leading fn comment
+#[attr_one]
+#[attr_two(a, b)]
+#[ns::attr_three]
+#[ns::attr_four(x, y)]
+pub extern const fn compute<T: Copy + Clone, U>(mut a: T, b: U, c: fn(Felt, u32) -> Felt) -> [Felt; 4] {
+    let mut x: Felt = 1;
+    x = 2;
+    return [x, x, x, x];
+}
+
+fn plain() {
+    type Local = Felt;
+    return;
+}
+"#;
+        let out = assert_roundtrip(src);
+        assert!(out.contains("// leading fn comment\n"), "{out}");
+        assert!(out.contains("#[attr_one]\n"), "{out}");
+        assert!(out.contains("#[attr_two(a, b)]\n"), "{out}");
+        assert!(out.contains("#[ns::attr_three]\n"), "{out}");
+        assert!(out.contains("#[ns::attr_four(x, y)]\n"), "{out}");
+        assert!(out.contains("pub extern const fn compute<T: Copy + Clone, U>(mut a: T, b: U, c: fn(Felt, u32) -> Felt) -> [Felt; 4] {"), "{out}");
+        assert!(out.contains("return;"), "{out}");
+    }
+
+    #[test]
+    fn structs_literals_and_generic_paths_roundtrip() {
+        let src = r#"pub mod inner {
+    // inner struct comment
+    #[derive(Storage)]
+    pub struct Boxed<T> {
+        // field comment
+        #[field_attr]
+        pub value: T,
+        secret: Felt,
+    }
+}
+
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+fn build() -> Felt {
+    let a = inner::Boxed<Felt> { value: 1, secret: 2 };
+    let b = inner::Boxed::<Felt> { value: 3, secret: 4 };
+    let c = Pair<Felt, u32> { first: a.value, second: 5u32 };
+    let d = Pair::<Felt, u32> { first: b.value, second: 6u32 };
+    return c.first + d.first;
+}
+"#;
+        let out = assert_roundtrip(src);
+        assert!(out.contains("// field comment\n"), "{out}");
+        assert!(out.contains("    #[field_attr]\n"), "{out}");
+        assert!(out.contains("inner::Boxed<Felt> {"), "{out}");
+        assert!(out.contains("Pair<Felt, u32> {"), "{out}");
+    }
+
+    #[test]
+    fn traits_impls_consts_aliases_and_uses_roundtrip() {
+        let src = r#"// use comment
+pub use std::prelude::get_user_id;
+use std::prelude::get_contract_id;
+use std::prelude::*;
+use crate::inner::Alpha;
+pub use super::outer::*;
+
+// alias comment
+pub type MyArray = [Felt; 2];
+type PlainAlias = (Felt, u32);
+
+// const comment
+pub const MAX: Felt = 10;
+const LIMIT: u32 = 4u32;
+
+pub trait Empty {
+    fn ping();
+}
+
+// trait comment
+pub trait Runner<T> {
+    // assoc comment
+    pub type Output: Storage + Copy;
+    type Plain;
+
+    // method comment
+    #[inline]
+    pub fn run<U>(mut self: Self, val: T, extra: U) -> Self::Output;
+
+    fn default_val(self: Self) -> Felt {
+        return 7;
+    }
+}
+
+pub struct Host {
+    pub val: Felt,
+}
+
+// impl comment
+#[impl_attr]
+impl<T> Host {
+    pub fn read(mut self: Self) -> Felt {
+        return self.val;
+    }
+}
+
+// trait impl comment
+#[trait_impl_attr]
+impl Runner<Felt> for Host {
+    // impl assoc comment
+    pub type Output = Felt;
+    type Plain = u32;
+
+    fn run<U>(mut self: Self, val: Felt, extra: U) -> <Self as Runner<Felt>>::Output {
+        return self.val + val;
+    }
+}
+"#;
+        let out = assert_roundtrip(src);
+        assert!(out.contains("pub use std::prelude::get_user_id;"), "{out}");
+        assert!(out.contains("use std::prelude::get_contract_id;"), "{out}");
+        assert!(out.contains("use std::prelude::*;"), "{out}");
+        assert!(out.contains("pub const MAX: Felt = 10;"), "{out}");
+        assert!(out.contains("const LIMIT: u32 = 4u32;"), "{out}");
+        assert!(out.contains("    // assoc comment\n    pub type Output: Storage + Copy;"), "{out}");
+        assert!(out.contains("    // method comment\n    #[inline]\n    pub fn run<U>"), "{out}");
+        assert!(out.contains("    // impl assoc comment\n    pub type Output = Felt;"), "{out}");
+        assert!(out.contains("<Self as Runner<Felt>>::Output"), "{out}");
+        assert!(out.contains("pub type MyArray = [Felt; 2];"), "{out}");
+    }
+
+    #[test]
+    fn statements_expressions_literals_and_control_flow_roundtrip() {
+        let src = r#"fn helper<T>(x: T) -> T {
+    return x;
+}
+
+fn ops(a: Felt, mut b: Felt) -> Felt {
+    let f: Felt = 42;
+    let h: Felt = 0x2a;
+    let v32: u32 = 7u32;
+    let v64: u64 = 9u64;
+    let v128: u128 = 11u128;
+    let v256: u256 = 13u256;
+    let flag: bool = true;
+    let off: bool = false;
+    let empty_arr = [];
+    let arr = [1, 2, 3];
+    let rep = [0; 4];
+    let single = (7,);
+    let pair = (7, 8);
+    let idx = arr[0];
+    let elem = pair.0 + single.0;
+    let wrapped = (a + b) * (a - b);
+    let negated = -a;
+    let flipped = !off;
+    let casted = v32 as Felt;
+    let called = helper::<Felt>(f);
+    let closure = |mut p: Felt, q: u32| -> Felt {
+        return p + q as Felt;
+    };
+    let bare_closure = || {
+        return 1;
+    };
+
+    // assign comment
+    b += 1;
+    b -= 1;
+    b *= 2;
+    b /= 2;
+    b %= 3;
+    let bits = v32 & v32 | v32 ^ v32 << 1u32 >> 1u32;
+    let cmp = (a == b) || (a != b) && (a < b) && (a <= b) && (a > b) && (a >= b);
+
+    // if comment
+    let branch = if flag {
+        1
+    } else if off {
+        2
+    } else {
+        3
+    };
+
+    if flag {
+        b = 9;
+    };
+
+    // match comment
+    let matched = match a {
+        0 => 10,
+        1 => 20,
+        _ => 30,
+    };
+
+    // while comment
+    while b < 10 {
+        b = b + 1;
+    }
+
+    // for comment
+    for i in 0..4 {
+        b = b + i;
+    }
+
+    // assert comments
+    assert(flag);
+    assert(flag, "plain ok");
+    assert(flag, "");
+    assert(flag, "quote \"here\" and slash \\ end");
+    assert_eq(a, b);
+    assert_eq(a, b, "eq \"quote\" \\ ok");
+    __ctx_clear_entire_tree();
+
+    return {
+        let local = h + v64 as Felt + v128 as Felt + v256 as Felt + idx + elem + wrapped + negated + casted + called + branch + matched + bits as Felt;
+        // trailing block comment
+        local + closure(1, 2u32) + bare_closure() + rep[0] + empty_arr[0] + flipped as Felt + cmp as Felt
+    };
+}
+"#;
+        let out = assert_roundtrip(src);
+        assert!(out.contains("(7,)"), "{out}");
+        assert!(out.contains("(7, 8)"), "{out}");
+        assert!(out.contains("assert(flag);"), "{out}");
+        assert!(out.contains("assert(flag, \"\");"), "{out}");
+        assert!(out.contains("assert(flag, \"quote \\\"here\\\" and slash \\\\ end\");"), "{out}");
+        assert!(out.contains("assert_eq(a, b);"), "{out}");
+        assert!(out.contains("assert_eq(a, b, \"eq \\\"quote\\\" \\\\ ok\");"), "{out}");
+        assert!(out.contains("__ctx_clear_entire_tree();"), "{out}");
+        assert!(out.contains("match a {\n"), "{out}");
+        assert!(out.contains("    0 => 10,\n"), "{out}");
+        assert!(out.contains("    _ => 30,\n"), "{out}");
+        assert!(out.contains("if flag {\n"), "{out}");
+        assert!(out.contains("}\n    else if off {\n"), "{out}");
+        assert!(out.contains("}\n    else {\n"), "{out}");
+    }
+
+    #[test]
+    fn member_calls_turbofish_and_expr_paths_roundtrip() {
+        let src = r#"struct Holder {
+    pub v: Felt,
+}
+
+impl Holder {
+    pub fn set<S>(self: Self, x: S) -> Felt {
+        return 1;
+    }
+
+    pub fn get(self: Self) -> Felt {
+        return self.v;
+    }
+}
+
+fn call_methods(h: Holder) -> Felt {
+    let r = h.set::<u32>(2u32);
+    let v = h.get();
+    let m = h.set::<Felt>;
+    return r + v;
+}
+"#;
+        let out = assert_roundtrip(src);
+        assert!(out.contains("h.set::<u32>(2u32)"), "{out}");
+        assert!(out.contains("h.set::<Felt>"), "{out}");
+    }
+
+    #[test]
+    fn all_intrinsic_expressions_roundtrip_and_fix_storage_read_range_spacing() {
+        let src = r#"fn all_intrinsics(a: Felt, b: Felt, c: Felt, d: Felt, e: Felt, f: Felt, h: Hash) -> Felt {
+    let r0 = __ctx_get_user_id();
+    let r1 = __ctx_get_contract_id();
+    let r2 = __ctx_get_contract_deployer(a);
+    let r3 = __ctx_get_contract_state_tree_height(a);
+    let r4 = __ctx_get_caller_contract_id();
+    let r5 = __ctx_get_user_balance();
+    let r6 = __ctx_get_last_nonce();
+    let r7 = __ctx_get_checkpoint_id();
+    let r8 = __ctx_get_user_public_key_hash();
+    let r9 = __ctx_get_session_proof_tree_root();
+    let r10 = __ctx_get_state_hash_at(a);
+    let r11 = __imt_get(a, b, c);
+    let r12 = __imt_get_other_user(a, b, c, d, e, f);
+    let r13 = __ctx_get_other_contract_state_hash_at(a, b, c);
+    let r14 = __ctx_get_other_user_contract_state_hash_at(a, b, c, d);
+    let r15 = __ctx_set_state_hash_at(a, b);
+    let r16 = __imt_set(a, b, c, d);
+    let r17 = __imt_contains(a, b, c);
+    let r18 = __imt_contains_other_user(a, b, c, d, e, f);
+    let r19 = __mem_transmute::<u32>(a);
+    let r20 = __mem_size_of::<Hash>();
+    let r21 = __storage_read(a, b, c, d);
+    let r22 = __storage_read_range(a, b, c, d, e);
+    let r23 = __storage_write(a, b);
+    let r24 = __storage_write_range(a, b);
+    let r25 = hash(h);
+    let r26 = keccak256(h);
+    let r27 = hash_two_to_one(h, h);
+    let r28 = __invoke_sync::<Felt>(a, b, c);
+    let r29 = __invoke_deferred(a, b, c);
+    let r30 = __secp256k1_verify(a, b, c);
+    let r31 = __ctx_get_checkpoint_stats(a);
+    let r32 = __ctx_get_register_users_root(a);
+    let r33 = __ctx_get_gutas_root(a);
+    let r34 = __ctx_get_checkpoint_user_tree_root(a);
+    let r35 = __ctx_get_checkpoint_contract_tree_root(a);
+    let r36 = __ctx_get_checkpoint_deposit_tree_root(a);
+    let r37 = __ctx_get_checkpoint_withdrawal_tree_root(a);
+    let r38 = __ctx_get_checkpoint_user_registration_tree_root(a);
+    let r39 = __ctx_get_deploy_contracts_root(a);
+    let r40 = __ctx_get_guta_fees_collected(a);
+    let r41 = __ctx_get_da_fees_collected(a);
+    let r42 = __ctx_get_user_ops_processed(a);
+    let r43 = __ctx_get_total_transactions(a);
+    let r44 = __ctx_get_slots_modified(a);
+    let r45 = __ctx_get_register_users_completed(a);
+    let r46 = __ctx_get_gutas_completed(a);
+    let r47 = __ctx_get_deploy_contracts_completed(a);
+    let r48 = __sum_bits(a);
+    let r49 = __split_bits(a, b);
+    let r50 = __emit(a);
+    return r0;
+}
+"#;
+        let out = assert_roundtrip(src);
+        assert!(out.contains("__storage_read_range(a, b, c, d, e)"), "{out}");
+        assert!(out.contains("__mem_transmute::<u32>(a)"), "{out}");
+        assert!(out.contains("__mem_size_of::<Hash>()"), "{out}");
+        assert!(out.contains("__invoke_sync::<Felt>(a, b, c)"), "{out}");
+        assert!(out.contains("__emit(a)"), "{out}");
+    }
+
+    #[test]
+    fn inline_and_file_backed_same_name_modules_do_not_collide() {
+        let mut program = Program::<SymFeltRef>::new();
+        let root_name = mk_ident(&mut program, "root");
+        let alpha_name = mk_ident(&mut program, "alpha");
+        let beta_name = mk_ident(&mut program, "beta");
+        let shared_name = mk_ident(&mut program, "shared");
+        let alpha_fn_name = mk_ident(&mut program, "from_alpha");
+        let felt_name = mk_ident(&mut program, "Felt");
+
+        let body_expr = program.exprs.alloc_item(ExprNode::Value(ValueNode::IntLiteral(1, loc())));
+        let block_expr = program.exprs.alloc_item(ExprNode::BlockExpr(BlockExprNode {
+            stmts: vec![],
+            expr: Some(body_expr),
+            expr_comments: vec![],
+            location: loc(),
+        }));
+        let alpha_fn = program.defs.alloc_item(DefinitionNode::Function(FunctionNode {
+            name: alpha_fn_name,
+            parameters: vec![],
+            generic_parameters: vec![],
+            body: Some(block_expr),
+            return_type: Some(UncheckedType::Basic(felt_name)),
+            qualifier: Qualifier::default(),
+            visibility: Visibility::Public,
+            comments: vec![],
+            attrs: vec![],
+            location: loc(),
+        }));
+        let alpha_shared = ModuleNode {
+            name: shared_name,
+            file_id: FileId(1),
+            modules: vec![],
+            inline_modules: vec![],
+            definitions: vec![alpha_fn],
+            visibility: Visibility::Public,
+            comments: vec![],
+            location: Location::new(FileId(1), 0, 60),
+        };
+        let beta_shared = ModuleNode {
+            name: shared_name,
+            file_id: FileId(3),
+            modules: vec![],
+            inline_modules: vec![],
+            definitions: vec![],
+            visibility: Visibility::Private,
+            comments: vec![],
+            location: Location::new(FileId(3), 0, 10),
+        };
+        let alpha_node = ModuleNode {
+            name: alpha_name,
+            file_id: FileId(1),
+            modules: vec![],
+            inline_modules: vec![alpha_shared.clone()],
+            definitions: vec![],
+            visibility: Visibility::Private,
+            comments: vec![],
+            location: Location::new(FileId(1), 0, 60),
+        };
+        let beta_node = ModuleNode {
+            name: beta_name,
+            file_id: FileId(2),
+            modules: vec![(shared_name, Visibility::Private, Location::new(FileId(2), 0, 12))],
+            inline_modules: vec![],
+            definitions: vec![],
+            visibility: Visibility::Private,
+            comments: vec![],
+            location: Location::new(FileId(2), 0, 12),
+        };
+        let root_node = ModuleNode {
+            name: root_name,
+            file_id: FileId(0),
+            modules: vec![
+                (alpha_name, Visibility::Private, Location::new(FileId(0), 0, 10)),
+                (beta_name, Visibility::Private, Location::new(FileId(0), 11, 20)),
+            ],
+            inline_modules: vec![],
+            definitions: vec![],
+            visibility: Visibility::Public,
+            comments: vec![],
+            location: Location::new(FileId(0), 0, 20),
+        };
+
+        let root_id = program.modules.add_node(root_node);
+        let alpha_id = program.modules.add_node(alpha_node);
+        let alpha_shared_id = program.modules.add_node(alpha_shared);
+        let beta_id = program.modules.add_node(beta_node);
+        let beta_shared_id = program.modules.add_node(beta_shared);
+        program.add_module_child(Some(root_id), alpha_id);
+        program.add_module_child(Some(alpha_id), alpha_shared_id);
+        program.add_module_child(Some(root_id), beta_id);
+        program.add_module_child(Some(beta_id), beta_shared_id);
+
+        let vctx: DefaultVisitorContext<'_, SymFeltRef, QExecContext> = DefaultVisitorContext::new(&mut program);
+        assert!(!Formatter::is_inline_module(&vctx, root_id));
+        assert!(Formatter::is_inline_module(&vctx, alpha_shared_id));
+        assert!(!Formatter::is_inline_module(&vctx, beta_shared_id));
+        let mut vctx = vctx;
+
+        let mut alpha_fmt = Formatter::new();
+        alpha_fmt.format_module_helper(alpha_id, true, &mut vctx).unwrap();
+        let alpha_out = alpha_fmt.get_output();
+        assert_no_trailing_whitespace(alpha_out);
+        assert!(alpha_out.contains("pub mod shared {\n"), "{alpha_out}");
+        assert!(alpha_out.contains("pub fn from_alpha() -> Felt"), "{alpha_out}");
+        parse_single_module(alpha_out);
+
+        let mut beta_fmt = Formatter::new();
+        beta_fmt.format_module_helper(beta_id, true, &mut vctx).unwrap();
+        let beta_out = beta_fmt.get_output();
+        assert_no_trailing_whitespace(beta_out);
+        assert_eq!(beta_out, "mod shared;\n");
+
+        let files = [
+            ("/virtual/src/main.psy", "mod ext;\nmod other;\nfn root_fn() -> Felt {\n    return 0;\n}\n"),
+            ("/virtual/src/ext.psy", "pub fn from_ext() -> Felt { return 1; }\n"),
+            ("/virtual/src/other.psy", "pub fn from_other() -> Felt { return 2; }\n"),
+        ];
+        let main_out = format_entry(&files, "/virtual/src/main.psy");
+        assert_no_trailing_whitespace(&main_out);
+        assert!(main_out.contains("mod ext;\n\nmod other;\n\nfn root_fn()"), "{main_out}");
+
+        let program_out = format_program_and_check_reparse(
+            r#"// root comment
+mod shared {
+    pub fn inner() -> Felt {
+        return 1;
+    }
+}
+fn main() -> Felt {
+    return 0;
+}
+"#,
+        );
+        assert!(program_out.contains("pub mod virtual {"), "{program_out}");
+        assert!(program_out.contains("mod shared {"), "{program_out}");
+    }
+
+    #[test]
+    fn format_module_helper_omits_only_synthetic_std_prelude() {
+        let src = r#"use std::prelude::*;
+fn f() -> Felt {
+    return 1;
+}
+"#;
+        let mut program = parse_program(&[("/virtual/src/main.psy", src)], "/virtual/src/main.psy");
+        let root_id = ModuleId::root();
+        let synthetic_count = program.modules[root_id]
+            .data()
+            .definitions
+            .iter()
+            .filter(|def_id| {
+                program[**def_id]
+                    .as_use()
+                    .is_some_and(|u| u.location.start == 0 && u.location.end == 0 && u.segments.len() == 1)
+            })
+            .count();
+        assert_eq!(synthetic_count, 1);
+
+        let mut vctx: DefaultVisitorContext<'_, SymFeltRef, QExecContext> = DefaultVisitorContext::new(&mut program);
+        let mut formatter = Formatter::new();
+        formatter.format_module_helper(root_id, true, &mut vctx).unwrap();
+        let out = formatter.get_output();
+        assert_no_trailing_whitespace(out);
+        assert_eq!(out.matches("use std::prelude::*;").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn format_module_helper_skips_std_and_handles_root_same_name_child() {
+        let mut program = Program::<SymFeltRef>::new();
+        let root_ident = mk_ident(&mut program, "same");
+        let std_ident = Identifier::new(IdentId::STD, loc());
+        let child_inline = ModuleNode {
+            name: root_ident,
+            file_id: FileId(0),
+            modules: vec![],
+            inline_modules: vec![],
+            definitions: vec![],
+            visibility: Visibility::Public,
+            comments: vec![],
+            location: Location::new(FileId(0), 10, 20),
+        };
+        let root_node = ModuleNode {
+            name: root_ident,
+            file_id: FileId(0),
+            modules: vec![],
+            inline_modules: vec![child_inline.clone()],
+            definitions: vec![],
+            visibility: Visibility::Public,
+            comments: vec![],
+            location: Location::new(FileId(0), 0, 50),
+        };
+        let std_node = ModuleNode {
+            name: std_ident,
+            file_id: FileId(1),
+            modules: vec![],
+            inline_modules: vec![],
+            definitions: vec![],
+            visibility: Visibility::Public,
+            comments: vec![],
+            location: loc(),
+        };
+        let root_id = program.modules.add_node(root_node);
+        let child_id = program.modules.add_node(child_inline);
+        let std_id = program.modules.add_node(std_node);
+        program.add_module_child(Some(root_id), child_id);
+        program.add_module_child(Some(root_id), std_id);
+
+        let mut vctx: DefaultVisitorContext<'_, SymFeltRef, QExecContext> = DefaultVisitorContext::new(&mut program);
+        let mut formatter = Formatter::new();
+        formatter.format_module_helper(std_id, true, &mut vctx).unwrap();
+        assert_eq!(formatter.get_output(), "");
+        formatter.format_module_helper(root_id, true, &mut vctx).unwrap();
+        assert_eq!(formatter.get_output(), "pub mod same {\n}\n");
+
+        let mut program_formatter = Formatter::new();
+        program_formatter.visit_module(std_id, &mut vctx).unwrap();
+        assert_eq!(program_formatter.get_output(), "");
+    }
+
+    #[test]
+    fn direct_ast_branches_cover_remaining_formatter_arms() {
+        let mut program = Program::<SymFeltRef>::new();
+        let felt_node = program.exprs.alloc_item(ExprNode::Value(ValueNode::Felt(SymFeltRef::from(5u32), loc())));
+        let ty_ident = mk_ident(&mut program, "Box");
+        let seg_ident = mk_ident(&mut program, "Sub");
+        let trait_ident = mk_ident(&mut program, "Tr");
+        let assoc_ident = mk_ident(&mut program, "Out");
+        let fn_ident = mk_ident(&mut program, "f");
+
+        let const_felt_ty = UncheckedType::Const(ConstValue::Felt(3), loc());
+        let arr_generic_ty = UncheckedType::Generic(
+            Identifier::new(IdentId::TYPE_ARRAY, loc()),
+            vec![UncheckedType::Basic(mk_ident(&mut program, "Felt")), const_felt_ty.clone()],
+            loc(),
+        );
+        let non_arr_generic_ty = UncheckedType::Generic(
+            ty_ident,
+            vec![UncheckedType::Basic(mk_ident(&mut program, "Felt"))],
+            loc(),
+        );
+        let const_u32_ty = UncheckedType::Const(ConstValue::U32(4), loc());
+        let arr_ty = UncheckedType::Array(Box::new(UncheckedType::Basic(mk_ident(&mut program, "Felt"))), ConstValue::Felt(2), loc());
+        let expr_path = PathNode {
+            root: Some(UncheckedType::Generic(
+                seg_ident,
+                vec![UncheckedType::Basic(mk_ident(&mut program, "Felt"))],
+                loc(),
+            )),
+            segments: vec![arr_ty.clone(), arr_generic_ty.clone()],
+            target: UncheckedType::Basic(fn_ident),
+            is_ty: false,
+            location: loc(),
+        };
+        let ty_path = PathNode {
+            root: Some(non_arr_generic_ty.clone()),
+            segments: vec![],
+            target: UncheckedType::Basic(assoc_ident),
+            is_ty: true,
+            location: loc(),
+        };
+        let trait_cast_ty = UncheckedType::TraitCast(
+            Box::new(UncheckedType::Basic(ty_ident)),
+            Box::new(UncheckedType::Basic(trait_ident)),
+            loc(),
+        );
+        let empty_tuple_expr = program.exprs.alloc_item(ExprNode::Tuple(TupleExprNode {
+            elements: vec![],
+            location: loc(),
+        }));
+        let struct_path_expr = program.exprs.alloc_item(ExprNode::Path(PathNode::from_target(UncheckedType::Basic(ty_ident))));
+        let felt_ident = mk_ident(&mut program, "Felt");
+        let mut struct_fields = IndexMap::new();
+        struct_fields.insert(mk_ident(&mut program, "x"), felt_node);
+        let generic_struct_expr = program.exprs.alloc_item(ExprNode::Value(ValueNode::Struct(
+            struct_path_expr,
+            vec![UncheckedType::Basic(felt_ident)],
+            struct_fields,
+            loc(),
+        )));
+        let empty_match_expr = program.exprs.alloc_item(ExprNode::Match(MatchNode {
+            scrutinee: felt_node,
+            arms: vec![],
+            location: loc(),
+        }));
+        let raw_assert = program.stmts.alloc_item(StmtNode::Intrinsic(IntrinsicStmtNode::Assert {
+            left: felt_node,
+            message: Some("raw \"quote\" and \\\nline\\".to_string()),
+            comments: vec![],
+            location: loc(),
+        }));
+        let raw_assert_eq = program.stmts.alloc_item(StmtNode::Intrinsic(IntrinsicStmtNode::AssertEq {
+            left: felt_node,
+            right: felt_node,
+            message: Some("eq \"q\" \\".to_string()),
+            comments: vec![],
+            location: loc(),
+        }));
+        let bodyless_fn = program.defs.alloc_item(DefinitionNode::Function(FunctionNode {
+            name: fn_ident,
+            parameters: vec![],
+            generic_parameters: vec![],
+            body: None,
+            return_type: None,
+            qualifier: Qualifier::default(),
+            visibility: Visibility::Private,
+            comments: vec![],
+            attrs: vec![],
+            location: loc(),
+        }));
+        let mut assoc_map = IndexMap::new();
+        assoc_map.insert(
+            assoc_ident,
+            AssociatedTypeValue {
+                visibility: Visibility::Private,
+                ty: UncheckedType::Basic(mk_ident(&mut program, "Felt")),
+                comments: vec![Comment::new_line("// assoc".to_string(), loc())],
+                location: loc(),
+            },
+        );
+        let impl_with_assoc = program.defs.alloc_item(DefinitionNode::Impl(ImplNode {
+            associated_types: assoc_map,
+            generic_parameters: vec![],
+            ty: UncheckedType::Basic(ty_ident),
+            body: vec![bodyless_fn],
+            attrs: vec![],
+            comments: vec![],
+            location: loc(),
+            is_generated: false,
+        }));
+        let gen_impl = program.defs.alloc_item(DefinitionNode::Impl(ImplNode {
+            associated_types: IndexMap::new(),
+            generic_parameters: vec![],
+            ty: UncheckedType::Basic(ty_ident),
+            body: vec![],
+            attrs: vec![],
+            comments: vec![],
+            location: loc(),
+            is_generated: true,
+        }));
+        let gen_struct = program.defs.alloc_item(DefinitionNode::Struct(StructNode {
+            name: ty_ident,
+            fields: IndexMap::new(),
+            generic_parameters: vec![],
+            attrs: vec![],
+            visibility: Visibility::Private,
+            comments: vec![],
+            location: loc(),
+            is_generated: true,
+        }));
+        let gen_trait_impl = program.defs.alloc_item(DefinitionNode::TraitImpl(TraitImplNode {
+            associated_types: IndexMap::new(),
+            generic_parameters: vec![],
+            trait_ty: UncheckedType::Basic(trait_ident),
+            ty: UncheckedType::Basic(ty_ident),
+            body: vec![],
+            attrs: vec![],
+            comments: vec![],
+            location: loc(),
+            is_generated: true,
+        }));
+        let gen_def_stmt = program.stmts.alloc_item(StmtNode::Definition(gen_struct));
+        let block_with_gen_stmt = program.exprs.alloc_item(ExprNode::BlockExpr(BlockExprNode {
+            stmts: vec![gen_def_stmt],
+            expr: None,
+            expr_comments: vec![],
+            location: loc(),
+        }));
+        let root_node = ModuleNode {
+            name: mk_ident(&mut program, "root"),
+            file_id: FileId(0),
+            modules: vec![],
+            inline_modules: vec![],
+            definitions: vec![gen_struct, impl_with_assoc, gen_impl, gen_trait_impl, bodyless_fn],
+            visibility: Visibility::Public,
+            comments: vec![],
+            location: loc(),
+        };
+        let root_id = program.modules.add_node(root_node);
+
+        let mut vctx: DefaultVisitorContext<'_, SymFeltRef, QExecContext> = DefaultVisitorContext::new(&mut program);
+        let mut formatter = Formatter::new();
+        assert_eq!(formatter.visit_unchecked_type(&const_u32_ty, false, &vctx), "4u32");
+        assert_eq!(formatter.visit_unchecked_type(&const_felt_ty, false, &vctx), "3");
+        assert_eq!(formatter.visit_unchecked_type(&arr_generic_ty, false, &vctx), "[Felt; 3]");
+        assert_eq!(formatter.visit_unchecked_type(&arr_generic_ty, true, &vctx), "<[Felt; 3]>");
+        assert_eq!(formatter.visit_unchecked_type(&non_arr_generic_ty, true, &vctx), "<Box<Felt>>");
+        assert_eq!(formatter.visit_unchecked_type(&arr_ty, true, &vctx), "<[Felt; 2]>");
+        assert_eq!(formatter.visit_unchecked_type(&UncheckedType::Unknown, false, &vctx), "unknown");
+        assert_eq!(formatter.format_type(&trait_cast_ty, &vctx), "<Box as Tr>");
+        assert_eq!(formatter.visit_path_node(&expr_path, &vctx), "<Sub<Felt>>::<[Felt; 2]>::<[Felt; 3]>::f");
+        assert_eq!(formatter.visit_path_node(&ty_path, &vctx), "Box::<Felt>::Out");
+        assert_eq!(formatter.visit_expr(empty_tuple_expr, &mut vctx).unwrap(), "()");
+        let struct_out = formatter.visit_expr(generic_struct_expr, &mut vctx).unwrap();
+        assert!(struct_out.starts_with("Box<Felt> {\n    x: "), "{struct_out}");
+        parse_single_module(&format!("fn check() {{ let s = {struct_out}; }}"));
+        let match_out = formatter.visit_expr(empty_match_expr, &mut vctx).unwrap();
+        assert_eq!(match_out, "match 5 {\n}");
+        assert_no_trailing_whitespace(&match_out);
+        let assert_out = formatter.visit_stmt(raw_assert, &mut vctx).unwrap();
+        assert_eq!(assert_out, "assert(5, \"raw \\\"quote\\\" and \\\\\nline\\\\\");");
+        parse_single_module(&format!("fn check() {{ {assert_out} }}"));
+        let assert_eq_out = formatter.visit_stmt(raw_assert_eq, &mut vctx).unwrap();
+        assert_eq!(assert_eq_out, "assert_eq(5, 5, \"eq \\\"q\\\" \\\\\");");
+        parse_single_module(&format!("fn check() {{ {assert_eq_out} }}"));
+        assert_eq!(formatter.visit_expr(block_with_gen_stmt, &mut vctx).unwrap(), "{\n}");
+        let impl_out = formatter.visit_definition(impl_with_assoc, &mut vctx).unwrap();
+        assert_eq!(impl_out, "impl Box {\n    // assoc\n    type Out = Felt;\n    fn f() { }\n}");
+        assert_no_trailing_whitespace(&impl_out);
+        assert_eq!(formatter.visit_definition(gen_impl, &mut vctx).unwrap(), "");
+        assert_eq!(formatter.visit_definition(gen_struct, &mut vctx).unwrap(), "");
+        assert_eq!(formatter.visit_definition(gen_trait_impl, &mut vctx).unwrap(), "");
+        formatter.format_module_helper(root_id, true, &mut vctx).unwrap();
+        assert!(formatter.get_output().contains("impl Box {\n    // assoc\n    type Out = Felt;\n    fn f() { }\n}"), "{}", formatter.get_output());
+        assert_no_trailing_whitespace(formatter.get_output());
     }
 }

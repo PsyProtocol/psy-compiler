@@ -8,3 +8,7 @@ psy-ast = { workspace = true }
 psy_vm = { workspace = true }
 ruint = { workspace = true }
 psy_common = { workspace = true }
+
+[dev-dependencies]
+indexmap = { workspace = true }
+psy-parser = { workspace = true }
