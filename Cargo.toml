@@ -193,8 +193,8 @@ color-eyre = "0.6"
 enum-as-inner = "0.6"
 strum = { version = "0.27", features = ["derive"] }
 
-plonky2 = { git = "https://github.com/PsyProtocol/plonky2-hwa", rev = "1dfe6112c3eca3668c15820755371a8a3e75f934" }
-plonky2_maybe_rayon = { git = "https://github.com/PsyProtocol/plonky2-hwa", rev = "1dfe6112c3eca3668c15820755371a8a3e75f934", default-features = false }
+plonky2 = { git = "https://www.github.com/psyprotocol/plonky2-hwa", rev = "6b59d1a8d63f9779dbd6cc153990c2918c5cf94e" }
+plonky2_maybe_rayon = { git = "https://www.github.com/psyprotocol/plonky2-hwa", rev = "6b59d1a8d63f9779dbd6cc153990c2918c5cf94e", default-features = false }
 
 tracing-appender = "0.2"
 
