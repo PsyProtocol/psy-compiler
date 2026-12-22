@@ -433,3 +433,75 @@ fn debug_renderers_cover_impl_assoc_types_and_signature_params() {
     }
     assert!(types.contains("FunctionSignature"), "fn-signature type name missing:\n{types}");
 }
+
+const MATRIX_SOURCE: &str = r#"
+use std::prelude::*;
+
+const LIMIT_COUNT: Felt = 4;
+
+pub struct GenBox<T> {
+    pub inner: T,
+}
+
+pub trait Mapper<T> {
+    pub fn map_val(self: Self, x: T) -> T;
+}
+
+impl<T> Mapper<T> for GenBox<T> {
+    pub fn map_val(self: Self, x: T) -> T {
+        return x;
+    }
+}
+
+fn generic_id<T>(x: T) -> T {
+    return x;
+}
+
+fn main(x: Felt) -> Felt {
+    let b = GenBox { inner: x };
+    let h = hash([x, 1]);
+    assert_eq(h[0], h[0], "eq");
+    let f = |v: Felt| -> Felt { return v + LIMIT_COUNT; };
+    return f(generic_id(b.map_val(x)));
+}
+"#;
+
+#[test]
+#[serial]
+fn debug_renderers_cover_generics_intrinsics_lambda_and_scope_constants() {
+    let c = typecheck_virtual(MATRIX_SOURCE);
+    let mut defs = String::new();
+    for index in 0..c.ctx.program.defs.len() {
+        defs.push_str(&c.ctx.debug_definition(DefId(index)));
+        defs.push('\n');
+    }
+    assert!(defs.contains("Generic Parameters:"), "generic params missing:\n{defs}");
+
+    let mut exprs = String::new();
+    for index in 0..c.ctx.program.exprs.len() {
+        exprs.push_str(&c.ctx.debug_expr(ExprId(index)));
+        exprs.push('\n');
+    }
+    assert!(exprs.contains("Intrinsic Expr:"), "intrinsic expr missing:\n{exprs}");
+
+    let mut stmts = String::new();
+    for index in 0..c.ctx.program.stmts.len() {
+        stmts.push_str(&c.ctx.debug_stmt(StmtId(index)));
+        stmts.push('\n');
+    }
+    assert!(stmts.contains("Intrinsic:"), "intrinsic stmt missing:\n{stmts}");
+
+    let mut types = String::new();
+    for index in 0..c.ctx.symbols.types.len() {
+        types.push_str(&c.ctx.debug_type(TypeId::from(index)));
+        types.push('\n');
+    }
+    assert!(types.contains("LambdaFunction") || types.contains("Remaining"), "lambda/extra type missing:\n{types}");
+
+    let mut scopes = String::new();
+    for module in c.ctx.symbols.modules() {
+        scopes.push_str(&c.ctx.debug_scope(module.scope_id));
+        scopes.push('\n');
+    }
+    assert!(scopes.contains("Felt(4)"), "scope constant value missing:\n{scopes}");
+}

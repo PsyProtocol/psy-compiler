@@ -391,8 +391,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        CheckedArrayNode, CheckedExprNode, CheckedGenericParameter, CheckedProgram, Evaluator, FELT_TYPE, ScopeId, ScopeKind,
-        TypeCheckerVisitorContext,
+        CheckedArrayNode, CheckedConstNode, CheckedExprNode, CheckedGenericParameter, CheckedProgram, Evaluator, FELT_TYPE, ScopeId, ScopeKind,
+        TypeCheckerVisitorContext, U32_TYPE,
     };
 
     struct StubEvaluator;
@@ -560,9 +560,60 @@ mod tests {
     fn unify_binds_type_variable_on_right_hand_side() {
         let (mut tc, mut ctx) = setup_checker();
         let t0 = add_type_var(&mut ctx, 530);
+        let t1 = add_type_var(&mut ctx, 531);
+        let t2 = add_type_var(&mut ctx, 532);
 
         assert!(tc.unify(FELT_TYPE, t0, &mut ctx));
         assert_eq!(tc.infcx.probe(t0), Some(FELT_TYPE));
         assert_eq!(tc.substitute_all(t0, &mut ctx).unwrap(), FELT_TYPE);
+        assert!(tc.unify(FELT_TYPE, t0, &mut ctx));
+        assert!(!tc.unify(U32_TYPE, t0, &mut ctx));
+        assert!(!tc.unify(t0, U32_TYPE, &mut ctx));
+        assert_eq!(tc.infcx.probe(t0), Some(FELT_TYPE));
+
+        assert!(tc.unify(t1, t2, &mut ctx));
+        assert!(tc.unify(U32_TYPE, t2, &mut ctx));
+        assert_eq!(tc.infcx.probe(t2), Some(U32_TYPE));
+        assert_eq!(tc.substitute_all(t1, &mut ctx).unwrap(), U32_TYPE);
+        assert!(!tc.unify(FELT_TYPE, t1, &mut ctx));
+    }
+
+    #[test]
+    fn unify_covers_unknown_tuples_arrays_and_const_values() {
+        let (mut tc, mut ctx) = setup_checker();
+        let unknown_a = ctx.symbols.create_type(Type::Unknown).unwrap();
+        let unknown_b = ctx.symbols.create_type(Type::Unknown).unwrap();
+        assert!(!tc.unify(unknown_a, unknown_b, &mut ctx));
+        assert!(tc.unify(unknown_a, FELT_TYPE, &mut ctx));
+        assert!(tc.unify(FELT_TYPE, unknown_a, &mut ctx));
+
+        let t_elem = add_type_var(&mut ctx, 540);
+        let t_size = add_type_var(&mut ctx, 541);
+        let arr_var = add_array(&mut ctx, t_elem, t_size);
+        let arr_felt = add_array(&mut ctx, FELT_TYPE, U32_TYPE);
+        assert!(tc.unify(arr_felt, arr_var, &mut ctx));
+        assert_eq!(tc.substitute_all(t_elem, &mut ctx).unwrap(), FELT_TYPE);
+        assert_eq!(tc.substitute_all(t_size, &mut ctx).unwrap(), U32_TYPE);
+
+        let tup_a = add_tuple(&mut ctx, vec![FELT_TYPE, U32_TYPE]);
+        let tup_short = add_tuple(&mut ctx, vec![FELT_TYPE]);
+        assert!(!tc.unify(tup_a, tup_short, &mut ctx));
+        let t_tup = add_type_var(&mut ctx, 542);
+        let tup_var = add_tuple(&mut ctx, vec![FELT_TYPE, t_tup]);
+        assert!(tc.unify(tup_a, tup_var, &mut ctx));
+        assert_eq!(tc.substitute_all(t_tup, &mut ctx).unwrap(), U32_TYPE);
+        let tup_mismatch = add_tuple(&mut ctx, vec![FELT_TYPE, FELT_TYPE]);
+        assert!(!tc.unify(tup_a, tup_mismatch, &mut ctx));
+
+        let prim = ctx.symbols.primitive_scope_id();
+        let c_two_a = ctx.symbols.create_type(Type::Const(CheckedConstNode { name: None, ty: FELT_TYPE, value: crate::ConstId(2), visibility: Visibility::Private, scope_id: prim })).unwrap();
+        let c_two_b = ctx.symbols.create_type(Type::Const(CheckedConstNode { name: None, ty: FELT_TYPE, value: crate::ConstId(2), visibility: Visibility::Private, scope_id: prim })).unwrap();
+        let c_three = ctx.symbols.create_type(Type::Const(CheckedConstNode { name: None, ty: FELT_TYPE, value: crate::ConstId(3), visibility: Visibility::Private, scope_id: prim })).unwrap();
+        assert!(tc.unify(c_two_a, c_two_b, &mut ctx));
+        assert!(!tc.unify(c_two_a, c_three, &mut ctx));
+        assert!(tc.unify(c_two_a, FELT_TYPE, &mut ctx));
+        assert!(tc.unify(FELT_TYPE, c_two_a, &mut ctx));
+        assert!(!tc.unify(c_two_a, U32_TYPE, &mut ctx));
+        assert!(!tc.unify(FELT_TYPE, U32_TYPE, &mut ctx));
     }
 }

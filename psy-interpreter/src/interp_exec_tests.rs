@@ -1898,7 +1898,7 @@ fn formatter_renders_traits_impls_and_aliases() {
 
     // Type alias, const, and a body that uses them.
     assert!(output.contains("type Alias = [Felt; 4]"), "missing type alias:\n{output}");
-    assert!(output.contains("const MAX:Felt = 10"), "missing const:\n{output}");
+    assert!(output.contains("const MAX: Felt = 10"), "missing const:\n{output}");
     assert!(output.contains("fn main() -> Felt"), "missing main:\n{output}");
 }
 
@@ -4638,5 +4638,246 @@ fn trait_default_methods_compile_in_declaration_order() {
             })
             .collect();
         assert_eq!(impl_names, expected, "run {run_idx} changed default method order");
+    }
+}
+
+#[test]
+fn language_feature_matrix_executes_end_to_end() {
+    let source = r#"
+        use std::prelude::*;
+
+        pub struct Counter {
+            pub count: Felt,
+            pub tag: u32,
+        }
+
+        impl Counter {
+            pub fn bump(mut self: Self, step: Felt) -> Self {
+                self.count += step;
+                self.tag += 1u32;
+                return self;
+            }
+        }
+
+        pub struct Pair<A, B> {
+            pub left: A,
+            pub right: B,
+        }
+
+        pub trait Combine<T> {
+            pub type Out;
+            pub fn combine(self: Self, other: T) -> Self::Out;
+        }
+
+        impl Combine<Felt> for Pair<Felt, u32> {
+            pub type Out = (Felt, u32);
+            pub fn combine(self: Self, other: Felt) -> Self::Out {
+                return (self.left + other, self.right + 1u32);
+            }
+        }
+
+        fn apply_twice(f: fn(Felt) -> Felt, x: Felt) -> Felt {
+            return f(f(x));
+        }
+
+        fn add_three(x: Felt) -> Felt {
+            return x + 3;
+        }
+
+        fn sum_array<N: Felt>(arr: [Felt; N]) -> Felt {
+            let mut total: Felt = 0;
+            for i in 0..N {
+                total += arr[i];
+            }
+            return total;
+        }
+
+        fn dispatch_trait<T: Combine<Felt>>(value: T, rhs: Felt) -> T::Out {
+            return <T as Combine<Felt>>::combine(value, rhs);
+        }
+
+        fn main(flag: bool) -> Felt {
+            let mut c = Counter { count: 1, tag: 0u32 };
+            c = c.bump(4).bump(5);
+            assert_eq(c.count, 10, "mut self count");
+            assert_eq(c.tag, 2u32, "mut self tag");
+
+            let inc = |v: Felt| -> Felt { return v + 2; };
+            let fn_res = apply_twice(add_three, 1) + inc(10);
+            assert_eq(fn_res, 19, "first class and lambda");
+
+            let nested: ((Felt, u32), bool) = ((3, 4u32), true);
+            assert_eq(nested.0.0, 3, "nested tuple felt");
+            assert_eq(nested.0.1, 4u32, "nested tuple u32");
+
+            let mut arr: [Felt; 3] = [2; 3];
+            arr[1] = 5;
+            assert_eq(sum_array::<3>(arr), 9, "generic array sum");
+
+            let pair = Pair { left: 20, right: 7u32 };
+            let combined: (Felt, u32) = dispatch_trait::<Pair<Felt, u32>>(pair, 2);
+            assert_eq(combined.0, 22, "assoc type felt");
+            assert_eq(combined.1, 8u32, "assoc type u32");
+
+            let mut tier: Felt = if flag {
+                1
+            } else if combined.0 > 20 {
+                2
+            } else {
+                3
+            };
+            let matched: Felt = match combined.1 {
+                0u32 => 10,
+                8u32 => 20,
+                _ => 30,
+            };
+            let mut spins: u32 = 0u32;
+            while spins < 3u32 {
+                tier += 1;
+                spins += 1u32;
+            }
+            return fn_res + matched + tier;
+        }
+    "#;
+    let defs = match run_with(source, "feature_matrix", None, &["main"], true) {
+        Outcome::Executed(defs) => defs,
+        other => panic!("feature matrix failed: {other:?}"),
+    };
+    let mut exec = psy_vm::dpn::vm::exec::SimpleDPNExecutor::<plonky2::field::goldilocks_field::GoldilocksField>::new();
+    exec.inputs = vec![plonky2::field::types::Field::ZERO];
+    for def in &defs[0].definitions { exec.process_var_def(def); }
+    for assertion in &defs[0].assertions {
+        assert_eq!(exec.resolve_target(assertion.left), exec.resolve_target(assertion.right), "assertion failed");
+    }
+    let out: Vec<u64> = exec.resolve_targets(&defs[0].circuit_outputs).into_iter().map(|v| plonky2::field::types::PrimeField64::to_canonical_u64(&v)).collect();
+    assert_eq!(out, vec![19 + 20 + 5]);
+}
+
+#[test]
+fn short_circuit_logical_rhs_gates_wide_uint_and_side_effects() {
+    let source = r#"
+        use std::prelude::*;
+
+        #[derive(Event)]
+        pub struct Flagged {
+            pub amount: u64,
+        }
+
+        #[contract]
+        #[derive(Storage)]
+        pub struct GateVault {
+            pub value: u64,
+            pub list: [Felt; 3],
+            pub ledger: Map<Hash, Hash, 4u32>,
+        }
+
+        fn record_and_check(c: GateVaultRef, amount: u64) -> bool {
+            c.value = amount;
+            c.list[1] = amount as Felt;
+            c.ledger.insert([11, 0, 0, 0], [amount as Felt, 0, 0, 0]);
+            Flagged { amount: amount }.emit();
+            invoke_deferred::<Felt, [Felt; 1]>(9, 7, [amount as Felt]);
+            return (amount / 2u64) > 0u64;
+        }
+
+        #[contract::write_method]
+        pub fn run(gate: bool, amount: u64) -> (bool, bool, u64, Felt) {
+            let c = GateVaultRef::new(ContractMetadata::current());
+            c.value = 5u64;
+            let and_res = gate && record_and_check(c, amount);
+            let or_res = (!gate) || record_and_check(c, amount + 2u64);
+            let read_sum = c.list[1] + c.ledger.get([11, 0, 0, 0])[0];
+            return (and_res, or_res, c.value.get(), read_sum);
+        }
+    "#;
+    let defs = match run_with(source, "short_circuit_side_effects", Some("GateVault"), &["run"], true) {
+        Outcome::Executed(defs) => defs,
+        other => panic!("short-circuit side-effect compile failed: {other:?}"),
+    };
+    let make_ctx = || psy_vm::dpn::eval::executor::ExecutionContext {
+        user_id: 1, contract_id: 2, caller_contract_id: 0, checkpoint_id: 1, nonce: 0,
+        start_session_user_balance: 0, user_public_key_hash: [0; 4], session_proof_tree_root: [0; 4],
+        transaction_log: vec![], transaction_stack_hash: [0; 4],
+    };
+    let mut state = psy_vm::dpn::eval::executor::InMemoryStateBackend::new();
+    let mut leaf = vec![0u64; 17];
+    leaf[9] = 16;
+    state.set_contract_leaf(2, leaf);
+
+    let deferred_cmds = defs[0]
+        .state_commands
+        .iter()
+        .filter(|cmd| matches!(cmd, psy_vm::dpn::ops::state_cmd::data::DPNStateCmd::InvokeExternalContractFunctionDeferred(_)))
+        .count();
+    assert_eq!(deferred_cmds, 2, "expected two gated deferred calls in compiled state commands");
+
+    let mut vm_off = psy_vm::dpn::eval::executor::VmExecutor::new(state.clone());
+    let off = vm_off.execute(&defs[0], &make_ctx(), &[0, 4, 0]).unwrap();
+    assert!(off.success, "inactive short-circuit failed: {:?}", off.failure);
+    assert_eq!(off.outputs, vec![0, 1, 5, 0, 0]);
+    assert!(off.events.is_empty(), "short-circuited emit must not fire");
+    assert_eq!(off.state_writes.iter().filter(|w| w.condition).count(), 1, "only unconditional c.value write should fire");
+
+    let mut vm_on = psy_vm::dpn::eval::executor::VmExecutor::new(state);
+    let on = vm_on.execute(&defs[0], &make_ctx(), &[1, 4, 0]).unwrap();
+    assert!(on.success, "active short-circuit failed: {:?}", on.failure);
+    assert_eq!(on.outputs, vec![1, 1, 6, 0, 12]);
+    assert_eq!(on.events.len(), 2, "active path should emit twice");
+    assert_eq!(on.state_writes.iter().filter(|w| w.condition).count(), 7, "active path must perform all gated writes");
+}
+
+#[test]
+fn resolver_and_arithmetic_edge_paths_report_clean_diagnostics() {
+    let valid_mod_paths = r#"
+        pub mod inner {
+            pub struct Boxed<T> {
+                pub val: T,
+            }
+            pub fn unwrap_boxed(b: Boxed<Felt>) -> Felt {
+                return b.val;
+            }
+            pub mod deep {
+                use crate::inner::Boxed;
+                pub fn pick(x: Felt) -> Felt {
+                    return super::unwrap_boxed(Boxed { val: x });
+                }
+            }
+        }
+        fn main() -> Felt {
+            return self::inner::deep::pick(42);
+        }
+    "#;
+    expect_exec("resolver_valid_mod_paths", valid_mod_paths);
+
+    let storage_arith = r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct CounterBox {
+            pub a: Felt,
+            pub b: Felt,
+        }
+        #[contract::write_method]
+        pub fn add_slots() -> Felt {
+            let c = CounterBoxRef::new(ContractMetadata::current());
+            c.a = 3;
+            c.b = 4;
+            return (c.a + 1) + (2 + c.b) + (c.a + c.b);
+        }
+    "#;
+    match run_with(storage_arith, "storage_ref_arith", Some("CounterBox"), &["add_slots"], true) {
+        Outcome::Executed(_) => {}
+        other => panic!("StorageRef arithmetic failed: {other:?}"),
+    }
+
+    for (label, src, needle) in [
+        ("super_at_root", "use super::foo; fn main() -> Felt { return 1; }", "NoParentModule"),
+        ("missing_module", "use nope::foo; fn main() -> Felt { return 1; }", "ModuleNotFound"),
+        ("private_module", "pub mod outer { mod hidden { pub fn f() -> Felt { 1 } } } fn main() -> Felt { outer::hidden::f() }", "ModuleNotPublic"),
+        ("private_type", "pub mod inner { struct Secret {} pub fn f() -> Felt { 1 } } fn main() -> Felt { let x = inner::Secret {}; 1 }", "TypeNotPublic"),
+        ("bool_add", "fn main() -> bool { return true + false; }", "TypeMismatch"),
+        ("native_mismatch", "fn main() -> Felt { return 1 + 2u32; }", "TypeMismatch"),
+        ("missing_add", "pub struct Tag {} fn main() -> Tag { return Tag {} + Tag {}; }", "UnresolvedMember"),
+    ] {
+        expect_failure(label, src, needle);
     }
 }

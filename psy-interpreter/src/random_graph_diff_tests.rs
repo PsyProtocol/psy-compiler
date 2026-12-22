@@ -1173,13 +1173,14 @@ impl<'g> Mirror<'g> {
     fn u32_node(&self, node: &U32Node) -> Result<u32, MirrorErr> {
         match node {
             U32Node::Bin { op, lhs, rhs } => apply_op(*op, self.u32_ref(*lhs), self.u32_ref(*rhs)),
-            // Both match arms are evaluated eagerly; only u32 division gates
-            // its divisor with the branch condition, avoiding div-by-zero in untaken arms.
+            // Both match arms are evaluated eagerly; untaken arms gate div/mod
+            // divisors and constant u32 overflow checks with the branch condition.
             U32Node::Select { cond, then, els } => {
                 let cond_val = self.bool_ref(*cond);
                 let eval_arm = |expr: &U32Expr, active: bool| -> Result<u32, MirrorErr> {
                     match (expr, self.u32_expr(expr)) {
-                        (U32Expr::Bin { op: U32Op::Div, .. }, Err(MirrorErr::DivZero)) if !active => Ok(0),
+                        (U32Expr::Bin { op: U32Op::Div | U32Op::Mod, .. }, Err(MirrorErr::DivZero)) if !active => Ok(0),
+                        (U32Expr::Bin { op: U32Op::Add | U32Op::Sub | U32Op::Mul | U32Op::Pow, .. }, Err(MirrorErr::Overflow)) if !active => Ok(0),
                         (_, result) => result,
                     }
                 };
@@ -1195,9 +1196,16 @@ impl<'g> Mirror<'g> {
             FeltNode::Bin { op, lhs, rhs } => apply_felt_op(*op, self.felt_ref(*lhs), self.felt_ref(*rhs)),
             FeltNode::Neg(r) => Ok(f_neg(self.felt_ref(*r))),
             FeltNode::Select { cond, then, els } => {
-                let taken = self.felt_expr(then)?;
-                let untaken = self.felt_expr(els)?;
-                Ok(if self.bool_ref(*cond) { taken } else { untaken })
+                let cond_val = self.bool_ref(*cond);
+                let eval_arm = |expr: &FeltExpr, active: bool| -> Result<u64, MirrorErr> {
+                    match (expr, self.felt_expr(expr)) {
+                        (FeltExpr::Bin { op: FeltOp::Div | FeltOp::Mod, .. }, Err(MirrorErr::DivZero)) if !active => Ok(0),
+                        (_, result) => result,
+                    }
+                };
+                let taken = eval_arm(then, cond_val)?;
+                let untaken = eval_arm(els, !cond_val)?;
+                Ok(if cond_val { taken } else { untaken })
             }
         }
     }

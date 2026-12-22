@@ -1244,7 +1244,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                     let condition_type = self.context.get_op_type(condition.clone());
                     let condition_is_constant_false = condition_type == DPNOpType::ConstantFalse
                         || (condition_type == DPNOpType::Constant && self.context.get_constant_value(condition.clone()) == 0);
-                    if condition_is_constant_false && self.current_branch_definitely_executes() {
+                    if condition_is_constant_false && self.current_branch_activity() == Some(true) {
                         return Err(Error::AssertionFailure {
                             message: message.clone().unwrap_or_default(),
                             location: Some(*location),
@@ -1268,7 +1268,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                     let both_constant = self.is_constant(lhs.clone()) && self.is_constant(rhs.clone());
                     let constants_differ =
                         both_constant && self.context.get_constant_value(lhs.clone()) != self.context.get_constant_value(rhs.clone());
-                    if constants_differ && self.current_branch_definitely_executes() {
+                    if constants_differ && self.current_branch_activity() == Some(true) {
                         return Err(Error::AssertionFailure {
                             message: message.clone().unwrap_or_default(),
                             location: Some(*location),
@@ -1361,45 +1361,70 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         *limbs = std::array::from_fn(|i| if i < N { revalidated[i].clone() } else { zero.clone() });
     }
 
+    fn guard_divisor(&mut self, l: F, r: F, is_u32: bool, location: Option<Location>) -> Result<F> {
+        let divisor = if self.is_constant(r) && self.context.get_constant_value(r) != 0 {
+            r
+        } else {
+            let condition = self.context.get_current_condition();
+            let one = if is_u32 { self.context.op_const_u32(1) } else { self.context.op_const(1) };
+            self.context.op_select(condition, r, one)
+        };
+        if self.is_constant(l) && self.is_constant(divisor) && self.context.get_constant_value(divisor) == 0 {
+            return Err(Error::DivisionByZero { location });
+        }
+        Ok(divisor)
+    }
+
     /// The u32 lane lowers to the native single-limb opcodes directly: the VM
     /// folds its own constants, and inserting the wide-uint expansion here
     /// would change the op graph the u32 paths have always produced.
     fn u32_binop(&mut self, l: &F, r: &F, operator: BinaryOperator, location: Option<Location>) -> Result<F> {
         use BinaryOperator::*;
-        if matches!(operator, Add | Sub | Mul | Pow) && self.is_constant(*l) && self.is_constant(*r) {
-            let a = self.context.get_constant_value(*l);
-            let b = self.context.get_constant_value(*r);
-            let overflow = match operator {
-                Add => a + b > u32::MAX as u64,
-                Sub => a < b,
-                Mul => a * b > u32::MAX as u64,
-                // The VM checks the field residue of exponentiation.
-                Pow => u32_exp("u32 exp", a, b).is_err(),
-                _ => false,
+        if matches!(operator, Add | Sub | Mul | Pow) {
+            let is_both_const = self.is_constant(*l) && self.is_constant(*r);
+            let is_const_overflow = is_both_const && {
+                let a = self.context.get_constant_value(*l);
+                let b = self.context.get_constant_value(*r);
+                match operator {
+                    Add => a + b > u32::MAX as u64,
+                    Sub => a < b,
+                    Mul => a * b > u32::MAX as u64,
+                    // The VM checks the field residue of exponentiation.
+                    Pow => u32_exp("u32 exp", a, b).is_err(),
+                    _ => false,
+                }
             };
-            if overflow {
+            let branch = self.current_branch_activity();
+            if is_const_overflow && branch == Some(true) {
                 return Err(Error::ArithmeticOverflow { location });
+            }
+            if is_const_overflow || (!is_both_const && branch != Some(true)) {
+                let condition = self.context.get_current_condition();
+                let zero = self.context.op_const_u32(0);
+                let l = self.context.op_select(condition, *l, zero);
+                let r = self.context.op_select(condition, *r, zero);
+                return Ok(match operator {
+                    Add => self.context.op_u32_add(l, r),
+                    Sub => self.context.op_u32_sub(l, r),
+                    Mul => self.context.op_u32_mul(l, r),
+                    Pow => self.context.op_u32_exp(l, r),
+                    _ => unreachable!(),
+                });
             }
         }
         Ok(match operator {
             Add => self.context.op_u32_add(l.clone(), r.clone()),
             Sub => self.context.op_u32_sub(l.clone(), r.clone()),
             Mul => self.context.op_u32_mul(l.clone(), r.clone()),
-            Div => {
+            Div | Mod => {
                 // Both branches are evaluated before their results are selected.
-                let divisor = if self.is_constant(*r) && self.context.get_constant_value(*r) != 0 {
-                    *r
+                let divisor = self.guard_divisor(*l, *r, true, location)?;
+                if operator == Div {
+                    self.context.op_u32_div(*l, divisor)
                 } else {
-                    let condition = self.context.get_current_condition();
-                    let one = self.context.op_const_u32(1);
-                    self.context.op_select(condition, *r, one)
-                };
-                if self.is_constant(*l) && self.is_constant(divisor) && self.context.get_constant_value(divisor) == 0 {
-                    return Err(Error::DivisionByZero { location });
+                    self.context.op_u32_mod(*l, divisor)
                 }
-                self.context.op_u32_div(*l, divisor)
             },
-            Mod => self.context.op_u32_mod(l.clone(), r.clone()),
             Pow => self.context.op_u32_exp(l.clone(), r.clone()),
             BitAnd => self.context.op_u32_and(l.clone(), r.clone()),
             BitOr => self.context.op_u32_or(l.clone(), r.clone()),
@@ -1436,7 +1461,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
             if psy_vm::dpn::ops::semantics::felt_add(bits, 0) == bits {
                 return Ok(self.context.op_const(bits));
             }
-            if self.current_branch_definitely_executes() {
+            if self.current_branch_activity() == Some(true) {
                 return Err(Error::ArithmeticOverflow { location });
             }
         }
@@ -1521,6 +1546,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                 if *other_width == width && other[..active].iter().all(|limb| self.is_constant(*limb)) {
                     let a: [u32; N] = std::array::from_fn(|i| self.context.get_constant_value(lhs[i].clone()) as u32);
                     let b: [u32; N] = std::array::from_fn(|i| self.context.get_constant_value(other[i].clone()) as u32);
+                    let branch = self.current_branch_activity();
                     let folded = match operator {
                         Add => {
                             let mut carry = 0u64;
@@ -1529,8 +1555,12 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                                 carry = sum >> 32;
                                 sum as u32
                             });
-                            if carry != 0 { return Err(Error::ArithmeticOverflow { location }); }
-                            Some(limbs)
+                            if carry != 0 {
+                                if branch == Some(true) { return Err(Error::ArithmeticOverflow { location }); }
+                                None
+                            } else {
+                                Some(limbs)
+                            }
                         }
                         Sub => {
                             let mut borrow = 0i64;
@@ -1539,8 +1569,12 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                                 borrow = (difference < 0) as i64;
                                 difference as u32
                             });
-                            if borrow != 0 { return Err(Error::ArithmeticOverflow { location }); }
-                            Some(limbs)
+                            if borrow != 0 {
+                                if branch == Some(true) { return Err(Error::ArithmeticOverflow { location }); }
+                                None
+                            } else {
+                                Some(limbs)
+                            }
                         }
                         Mul => {
                             let mut product = vec![0u32; 2 * N];
@@ -1554,38 +1588,42 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                                 product[i + N] = carry as u32;
                             }
                             if product[N..].iter().any(|limb| *limb != 0) {
-                                return Err(Error::ArithmeticOverflow { location });
+                                if branch == Some(true) { return Err(Error::ArithmeticOverflow { location }); }
+                                None
+                            } else {
+                                Some(std::array::from_fn(|i| product[i]))
                             }
-                            Some(std::array::from_fn(|i| product[i]))
                         }
                         BitAnd => Some(std::array::from_fn(|i| a[i] & b[i])),
                         BitOr => Some(std::array::from_fn(|i| a[i] | b[i])),
                         BitXor => Some(std::array::from_fn(|i| a[i] ^ b[i])),
                         Div | Mod => {
                             if b.iter().all(|limb| *limb == 0) {
-                                return Err(Error::DivisionByZero { location });
-                            }
-                            let mut quotient = [0u32; N];
-                            let mut remainder = vec![0u32; N + 1];
-                            for bit in (0..32 * N).rev() {
-                                let mut carry = (a[bit / 32] >> (bit % 32)) & 1;
-                                for limb in remainder.iter_mut() {
-                                    let next = *limb >> 31;
-                                    *limb = (*limb << 1) | carry;
-                                    carry = next;
-                                }
-                                if remainder[N] != 0 || remainder[..N].iter().rev().cmp(b.iter().rev()).is_ge() {
-                                    let mut borrow = 0i64;
-                                    for i in 0..N {
-                                        let difference = remainder[i] as i64 - b[i] as i64 - borrow;
-                                        remainder[i] = difference as u32;
-                                        borrow = (difference < 0) as i64;
+                                if branch == Some(true) { return Err(Error::DivisionByZero { location }); }
+                                None
+                            } else {
+                                let mut quotient = [0u32; N];
+                                let mut remainder = vec![0u32; N + 1];
+                                for bit in (0..32 * N).rev() {
+                                    let mut carry = (a[bit / 32] >> (bit % 32)) & 1;
+                                    for limb in remainder.iter_mut() {
+                                        let next = *limb >> 31;
+                                        *limb = (*limb << 1) | carry;
+                                        carry = next;
                                     }
-                                    remainder[N] = remainder[N].wrapping_sub(borrow as u32);
-                                    quotient[bit / 32] |= 1 << (bit % 32);
+                                    if remainder[N] != 0 || remainder[..N].iter().rev().cmp(b.iter().rev()).is_ge() {
+                                        let mut borrow = 0i64;
+                                        for i in 0..N {
+                                            let difference = remainder[i] as i64 - b[i] as i64 - borrow;
+                                            remainder[i] = difference as u32;
+                                            borrow = (difference < 0) as i64;
+                                        }
+                                        remainder[N] = remainder[N].wrapping_sub(borrow as u32);
+                                        quotient[bit / 32] |= 1 << (bit % 32);
+                                    }
                                 }
+                                Some(if operator == Div { quotient } else { std::array::from_fn(|i| remainder[i]) })
                             }
-                            Some(if operator == Div { quotient } else { std::array::from_fn(|i| remainder[i]) })
                         }
                         Eq | Neq | Lt | Lte | Gt | Gte => {
                             let order = a.iter().rev().cmp(b.iter().rev());
@@ -1599,6 +1637,9 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                     };
                     if let Some(limbs) = folded {
                         return Ok(self.uint_constant(&limbs, width));
+                    }
+                    if branch == Some(false) && matches!(operator, Add | Sub | Mul | Div | Mod) {
+                        return Ok(self.uint_constant(&[0; N], width));
                     }
                 }
             }
@@ -1821,34 +1862,19 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
             }
         }
 
-        // Pre-check div/mod by zero on constant
-        // operands. The VM's constant-folding path panics (assert!/integer div)
-        // on these; surface them as clean compile/runtime errors instead.
-        match (&*lhs_value.borrow(), &*rhs_value.borrow(), binary_node.operator) {
-            (CheckedValue::Felt(l), CheckedValue::Felt(r), Div | Mod) => {
-                if self.is_constant(*l) && self.is_constant(*r) && self.context.get_constant_value(*r) == 0 {
-                    return Err(Error::DivisionByZero {
-                        location: Some(binary_node.location),
-                    });
-                }
-            }
-            (CheckedValue::Uint(l, UintWidth::U32), CheckedValue::Uint(r, UintWidth::U32), Mod) => {
-                if self.is_constant(l[0].clone()) && self.is_constant(r[0].clone()) && self.context.get_constant_value(r[0].clone()) == 0 {
-                    return Err(Error::DivisionByZero {
-                        location: Some(binary_node.location),
-                    });
-                }
-            }
-            _ => {}
-        }
-
         let value = match (&*lhs_value.borrow(), &*rhs_value.borrow(), binary_node.operator) {
             (CheckedValue::Felt(l), CheckedValue::Felt(r), Add) => self.context.op_add(*l, *r),
             (CheckedValue::Felt(l), CheckedValue::Felt(r), Sub) => self.context.op_sub(*l, *r),
             (CheckedValue::Felt(l), CheckedValue::Felt(r), Mul) => self.context.op_mul(*l, *r),
-            (CheckedValue::Felt(l), CheckedValue::Felt(r), Div) => self.context.op_div(*l, *r),
+            (CheckedValue::Felt(l), CheckedValue::Felt(r), Div) => {
+                let d = self.guard_divisor(*l, *r, false, Some(binary_node.location))?;
+                self.context.op_div(*l, d)
+            }
             (CheckedValue::Felt(l), CheckedValue::Felt(r), Pow) => self.context.op_exp(*l, *r),
-            (CheckedValue::Felt(l), CheckedValue::Felt(r), Mod) => self.context.op_mod(*l, *r),
+            (CheckedValue::Felt(l), CheckedValue::Felt(r), Mod) => {
+                let d = self.guard_divisor(*l, *r, false, Some(binary_node.location))?;
+                self.context.op_mod(*l, d)
+            }
             (CheckedValue::Felt(l), CheckedValue::Felt(r), op @ (BitAnd | BitOr | BitXor | BitShl | BitShr)) => self.felt_bitwise(*l, *r, op, Some(binary_node.location))?,
             (CheckedValue::Felt(l), CheckedValue::Felt(r), Eq) => self.context.op_eq(*l, *r),
             (CheckedValue::Felt(l), CheckedValue::Felt(r), Neq) => self.context.op_neq(*l, *r),
@@ -1899,21 +1925,6 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         } else {
             (old_value, value)
         };
-        // Guard div/mod-by-zero on constant operands (the VM constant-fold panics).
-        match (&*old_value.borrow(), &*value.borrow(), operator) {
-            (CheckedValue::Felt(l), CheckedValue::Felt(r), DivAssign | ModAssign) => {
-                if self.is_constant(*l) && self.is_constant(*r) && self.context.get_constant_value(*r) == 0 {
-                    return Err(Error::DivisionByZero { location: None });
-                }
-            }
-            (CheckedValue::Uint(l, UintWidth::U32), CheckedValue::Uint(r, UintWidth::U32), ModAssign) => {
-                if self.is_constant(l[0].clone()) && self.is_constant(r[0].clone()) && self.context.get_constant_value(r[0].clone()) == 0 {
-                    return Err(Error::DivisionByZero { location: None });
-                }
-            }
-            _ => {}
-        }
-
         let wide_lhs = match (&*old_value.borrow(), &*value.borrow()) {
             (CheckedValue::Uint(l, width), CheckedValue::Uint(_, _)) if *width != UintWidth::U32 && operator != Eq => Some((l.clone(), *width)),
             _ => None,
@@ -1938,8 +1949,14 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
             (CheckedValue::Felt(l), CheckedValue::Felt(r), AddAssign) => CheckedValueRef::from_felt(self.context.op_add(*l, *r)),
             (CheckedValue::Felt(l), CheckedValue::Felt(r), SubAssign) => CheckedValueRef::from_felt(self.context.op_sub(*l, *r)),
             (CheckedValue::Felt(l), CheckedValue::Felt(r), MulAssign) => CheckedValueRef::from_felt(self.context.op_mul(*l, *r)),
-            (CheckedValue::Felt(l), CheckedValue::Felt(r), DivAssign) => CheckedValueRef::from_felt(self.context.op_div(*l, *r)),
-            (CheckedValue::Felt(l), CheckedValue::Felt(r), ModAssign) => CheckedValueRef::from_felt(self.context.op_mod(*l, *r)),
+            (CheckedValue::Felt(l), CheckedValue::Felt(r), DivAssign) => {
+                let d = self.guard_divisor(*l, *r, false, None)?;
+                CheckedValueRef::from_felt(self.context.op_div(*l, d))
+            }
+            (CheckedValue::Felt(l), CheckedValue::Felt(r), ModAssign) => {
+                let d = self.guard_divisor(*l, *r, false, None)?;
+                CheckedValueRef::from_felt(self.context.op_mod(*l, d))
+            }
             (CheckedValue::Felt(l), CheckedValue::Felt(r), op @ (BitAndAssign | BitOrAssign | BitXorAssign | BitShlAssign | BitShrAssign)) => {
                 CheckedValueRef::from_felt(self.felt_bitwise(*l, *r, Self::compound_to_binary(op), None)?)
             }
@@ -3159,10 +3176,15 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
     /// counts. A symbolic condition (e.g. `if a > b` on entry inputs) makes
     /// the arm witness-dependent — its assertions stay gated and satisfiable,
     /// so they must not be treated as compile time failures.
-    fn current_branch_definitely_executes(&self) -> bool {
+    fn current_branch_activity(&self) -> Option<bool> {
         let condition = self.context.get_current_condition();
         let op_type = self.context.get_op_type(condition.clone());
-        op_type == DPNOpType::ConstantTrue || (op_type == DPNOpType::Constant && self.context.get_constant_value(condition) != 0)
+        match op_type {
+            DPNOpType::ConstantTrue => Some(true),
+            DPNOpType::ConstantFalse => Some(false),
+            DPNOpType::Constant => Some(self.context.get_constant_value(condition) != 0),
+            _ => None,
+        }
     }
 }
 

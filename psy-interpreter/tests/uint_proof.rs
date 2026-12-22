@@ -542,3 +542,115 @@ fn regression_533_bool_canonicality_constant_conditional_and_composite() {
         "composite bool=2 must fail: vm={vm_comp_bad:?}, circuit={circuit_comp_bad:?}"
     );
 }
+
+#[test]
+fn inactive_branch_div_mod_and_overflow_succeed_while_active_fail() {
+    std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(|| {
+        for (source, expected) in [
+            ("fn main() -> Felt { if false { 1 / 0 } else { 9 } }", vec![9u64]),
+            ("fn main() -> Felt { if false { 1 % 0 } else { 9 } }", vec![9]),
+            ("fn main() -> Felt { let mut x: Felt = 8; if false { x /= 0; }; x }", vec![8]),
+            ("fn main() -> Felt { let mut x: Felt = 8; if false { x %= 0; }; x }", vec![8]),
+            ("fn main() -> u32 { if false { 5u32 / 0u32 } else { 7u32 } }", vec![7]),
+            ("fn main() -> u32 { if false { 5u32 % 0u32 } else { 7u32 } }", vec![7]),
+            ("fn main() -> u32 { let mut x: u32 = 8u32; if false { x %= 0u32; }; x }", vec![8]),
+            ("fn main() -> u32 { if false { 4294967295u32 + 1u32 } else { 7u32 } }", vec![7]),
+            ("fn main() -> u32 { if false { 0u32 - 1u32 } else { 7u32 } }", vec![7]),
+            ("fn main() -> u32 { if false { 4294967295u32 * 2u32 } else { 7u32 } }", vec![7]),
+            ("fn main() -> u32 { if false { 2u32 ** 32u32 } else { 7u32 } }", vec![7]),
+            ("fn main() -> u64 { if false { 18446744073709551615u64 + 1u64 } else { 9u64 } }", vec![9, 0]),
+            ("fn main() -> u64 { if false { 0u64 - 1u64 } else { 9u64 } }", vec![9, 0]),
+            ("fn main() -> u64 { if false { 18446744073709551615u64 * 2u64 } else { 9u64 } }", vec![9, 0]),
+            ("fn main() -> u64 { if false { 1u64 / 0u64 } else { 9u64 } }", vec![9, 0]),
+            ("fn main() -> u64 { if false { 1u64 % 0u64 } else { 9u64 } }", vec![9, 0]),
+            ("fn main() -> u128 { if false { 0xffffffffffffffffffffffffffffffffu128 + 1u128 } else { 9u128 } }", vec![9, 0, 0, 0]),
+            ("fn main() -> u128 { if false { 0u128 - 1u128 } else { 9u128 } }", vec![9, 0, 0, 0]),
+            ("fn main() -> u128 { if false { 1u128 / 0u128 } else { 9u128 } }", vec![9, 0, 0, 0]),
+            ("fn main() -> u128 { if false { 1u128 % 0u128 } else { 9u128 } }", vec![9, 0, 0, 0]),
+            ("fn main() -> u256 { if false { 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffu256 + 1u256 } else { 9u256 } }", vec![9, 0, 0, 0, 0, 0, 0, 0]),
+            ("fn main() -> u256 { if false { 0u256 - 1u256 } else { 9u256 } }", vec![9, 0, 0, 0, 0, 0, 0, 0]),
+            ("fn main() -> u256 { if false { 1u256 / 0u256 } else { 9u256 } }", vec![9, 0, 0, 0, 0, 0, 0, 0]),
+            ("fn main() -> u256 { if false { 1u256 % 0u256 } else { 9u256 } }", vec![9, 0, 0, 0, 0, 0, 0, 0]),
+            ("fn main() -> Felt { match 0 { 0 => 9, _ => 1 / 0 } }", vec![9]),
+            ("fn main() -> bool { false && (1 / 0 == 0) }", vec![0]),
+            ("fn main() -> bool { false && (5u32 % 0u32 == 0u32) }", vec![0]),
+        ] {
+            let function = compile(source);
+            prove(&function, &[], Some(&expected));
+        }
+
+        for (source, expected_err) in [
+            ("fn main() -> Felt { if true { 1 / 0 } else { 9 } }", "DivisionByZero"),
+            ("fn main() -> Felt { if true { 1 % 0 } else { 9 } }", "DivisionByZero"),
+            ("fn main() -> Felt { let mut x: Felt = 8; if true { x %= 0; }; x }", "DivisionByZero"),
+            ("fn main() -> u32 { if true { 5u32 % 0u32 } else { 7u32 } }", "DivisionByZero"),
+            ("fn main() -> u32 { if true { 4294967295u32 + 1u32 } else { 7u32 } }", "ArithmeticOverflow"),
+            ("fn main() -> u32 { if true { 2u32 ** 32u32 } else { 7u32 } }", "ArithmeticOverflow"),
+            ("fn main() -> u64 { if true { 18446744073709551615u64 + 1u64 } else { 9u64 } }", "ArithmeticOverflow"),
+            ("fn main() -> u64 { if true { 0u64 - 1u64 } else { 9u64 } }", "ArithmeticOverflow"),
+            ("fn main() -> u64 { if true { 18446744073709551615u64 * 2u64 } else { 9u64 } }", "ArithmeticOverflow"),
+            ("fn main() -> u64 { if true { 1u64 / 0u64 } else { 9u64 } }", "DivisionByZero"),
+            ("fn main() -> u64 { if true { 1u64 % 0u64 } else { 9u64 } }", "DivisionByZero"),
+            ("fn main() -> u128 { if true { 1u128 % 0u128 } else { 9u128 } }", "DivisionByZero"),
+            ("fn main() -> u256 { if true { 1u256 / 0u256 } else { 9u256 } }", "DivisionByZero"),
+            ("fn main() -> u256 { if true { 1u256 % 0u256 } else { 9u256 } }", "DivisionByZero"),
+            ("fn main() -> u256 { if true { 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffu256 + 1u256 } else { 9u256 } }", "ArithmeticOverflow"),
+        ] {
+            let err = compile_result(source).expect_err(&format!("expected error for {source}"));
+            assert!(format!("{err:?}").contains(expected_err), "expected {expected_err} for {source}, got {err:?}");
+        }
+    }).unwrap().join().unwrap();
+}
+
+#[test]
+fn symbolic_inactive_branch_div_mod_and_overflow_gate_in_vm_and_proof() {
+    std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(|| {
+        let u32_max = u32::MAX as u64;
+        for (source, ok_inactive, ok_active, bad_active) in [
+            ("fn main(cond: bool, a: Felt, b: Felt) -> Felt { if cond { a / b } else { 9 } }", (vec![0, 10, 0], vec![9]), Some((vec![1, 10, 2], vec![5])), vec![1, 10, 0]),
+            ("fn main(cond: bool, a: Felt, b: Felt) -> Felt { if cond { a % b } else { 9 } }", (vec![0, 10, 0], vec![9]), Some((vec![1, 10, 3], vec![1])), vec![1, 10, 0]),
+            ("fn main(cond: bool, a: Felt, b: Felt) -> Felt { let mut x: Felt = a; if cond { x /= b; }; x }", (vec![0, 10, 0], vec![10]), Some((vec![1, 10, 2], vec![5])), vec![1, 10, 0]),
+            ("fn main(cond: bool, a: Felt, b: Felt) -> Felt { let mut x: Felt = a; if cond { x %= b; }; x }", (vec![0, 10, 0], vec![10]), Some((vec![1, 10, 3], vec![1])), vec![1, 10, 0]),
+            ("fn main(cond: bool, a: u32, b: u32) -> u32 { if cond { a % b } else { 7u32 } }", (vec![0, 10, 0], vec![7]), Some((vec![1, 10, 3], vec![1])), vec![1, 10, 0]),
+            ("fn main(cond: bool, a: u32, b: u32) -> u32 { if cond { a / b } else { 7u32 } }", (vec![0, 10, 0], vec![7]), Some((vec![1, 10, 3], vec![3])), vec![1, 10, 0]),
+            ("fn main(cond: bool, a: u32, b: u32) -> u32 { if cond { a + b } else { 7u32 } }", (vec![0, u32_max, 1], vec![7]), Some((vec![1, 10, 5], vec![15])), vec![1, u32_max, 1]),
+            ("fn main(cond: bool, a: u32, b: u32) -> u32 { if cond { a - b } else { 7u32 } }", (vec![0, 0, 1], vec![7]), Some((vec![1, 10, 5], vec![5])), vec![1, 0, 1]),
+            ("fn main(cond: bool, a: u32, b: u32) -> u32 { if cond { a * b } else { 7u32 } }", (vec![0, u32_max, 2], vec![7]), Some((vec![1, 6, 7], vec![42])), vec![1, u32_max, 2]),
+            ("fn main(cond: bool, a: u32, b: u32) -> u32 { if cond { a ** b } else { 7u32 } }", (vec![0, 2, 32], vec![7]), Some((vec![1, 2, 5], vec![32])), vec![1, 2, 32]),
+            ("fn main(cond: bool, a: u32, b: u32) -> u32 { let mut x: u32 = a; if cond { x += b; }; x }", (vec![0, u32_max, 1], vec![u32_max]), Some((vec![1, 10, 5], vec![15])), vec![1, u32_max, 1]),
+            ("fn main(cond: bool, a: u32, b: u32) -> u32 { let mut x: u32 = a; if cond { x -= b; }; x }", (vec![0, 0, 1], vec![0]), Some((vec![1, 10, 5], vec![5])), vec![1, 0, 1]),
+            ("fn main(cond: bool, a: u32, b: u32) -> u32 { let mut x: u32 = a; if cond { x *= b; }; x }", (vec![0, u32_max, 2], vec![u32_max]), Some((vec![1, 6, 7], vec![42])), vec![1, u32_max, 2]),
+            ("fn main(cond: bool, a: u32, b: u32) -> u32 { let mut x: u32 = a; if cond { x /= b; }; x }", (vec![0, 10, 0], vec![10]), Some((vec![1, 10, 2], vec![5])), vec![1, 10, 0]),
+            ("fn main(cond: bool, a: u32, b: u32) -> u32 { let mut x: u32 = a; if cond { x %= b; }; x }", (vec![0, 10, 0], vec![10]), Some((vec![1, 10, 3], vec![1])), vec![1, 10, 0]),
+            ("fn main(cond: bool, a: u64, b: u64) -> u64 { let mut x: u64 = a; if cond { x += b; }; x }", (vec![0, u32_max, u32_max, 1, 0], vec![u32_max, u32_max]), Some((vec![1, 10, 0, 5, 0], vec![15, 0])), vec![1, u32_max, u32_max, 1, 0]),
+            ("fn main(cond: bool, a: u64, b: u64) -> u64 { let mut x: u64 = a; if cond { x -= b; }; x }", (vec![0, 0, 0, 1, 0], vec![0, 0]), Some((vec![1, 10, 0, 5, 0], vec![5, 0])), vec![1, 0, 0, 1, 0]),
+            ("fn main(cond: bool, a: u64, b: u64) -> u64 { let mut x: u64 = a; if cond { x *= b; }; x }", (vec![0, u32_max, u32_max, 2, 0], vec![u32_max, u32_max]), Some((vec![1, 6, 0, 7, 0], vec![42, 0])), vec![1, u32_max, u32_max, 2, 0]),
+            ("fn main(cond: bool, a: u64, b: u64) -> u64 { let mut x: u64 = a; if cond { x /= b; }; x }", (vec![0, 10, 0, 0, 0], vec![10, 0]), Some((vec![1, 10, 0, 2, 0], vec![5, 0])), vec![1, 10, 0, 0, 0]),
+            ("fn main(cond: bool, a: u64, b: u64) -> u64 { let mut x: u64 = a; if cond { x %= b; }; x }", (vec![0, 10, 0, 0, 0], vec![10, 0]), Some((vec![1, 10, 0, 3, 0], vec![1, 0])), vec![1, 10, 0, 0, 0]),
+            ("fn main(cond: bool) -> Felt { if cond { 1 / 0 } else { 9 } }", (vec![0], vec![9]), None, vec![1]),
+            ("fn main(cond: bool) -> Felt { if cond { 1 % 0 } else { 9 } }", (vec![0], vec![9]), None, vec![1]),
+            ("fn main(cond: bool) -> u32 { if cond { 5u32 % 0u32 } else { 7u32 } }", (vec![0], vec![7]), None, vec![1]),
+            ("fn main(cond: bool) -> u32 { if cond { 4294967295u32 + 1u32 } else { 7u32 } }", (vec![0], vec![7]), None, vec![1]),
+            ("fn main(cond: bool) -> u32 { if cond { 2u32 ** 32u32 } else { 7u32 } }", (vec![0], vec![7]), None, vec![1]),
+            ("fn main(cond: bool) -> u64 { if cond { 18446744073709551615u64 + 1u64 } else { 9u64 } }", (vec![0], vec![9, 0]), None, vec![1]),
+            ("fn main(cond: bool) -> u64 { if cond { 0u64 - 1u64 } else { 9u64 } }", (vec![0], vec![9, 0]), None, vec![1]),
+            ("fn main(cond: bool) -> u64 { if cond { 1u64 / 0u64 } else { 9u64 } }", (vec![0], vec![9, 0]), None, vec![1]),
+            ("fn main(cond: bool) -> u64 { if cond { 1u64 % 0u64 } else { 9u64 } }", (vec![0], vec![9, 0]), None, vec![1]),
+            ("fn main(cond: bool) -> u128 { if cond { 1u128 % 0u128 } else { 9u128 } }", (vec![0], vec![9, 0, 0, 0]), None, vec![1]),
+            ("fn main(cond: bool) -> u256 { if cond { 1u256 / 0u256 } else { 9u256 } }", (vec![0], vec![9, 0, 0, 0, 0, 0, 0, 0]), None, vec![1]),
+            ("fn main(cond: bool) -> bool { cond && (1u64 / 0u64 == 0u64) }", (vec![0], vec![0]), None, vec![1]),
+        ] {
+            let function = compile(source);
+            let (vm_off, circ_off) = eval_vm_and_circuit(&function, &ok_inactive.0);
+            assert_eq!(vm_off.as_deref(), Ok(ok_inactive.1.as_slice()), "vm inactive failed for {source}");
+            assert_eq!(circ_off.as_deref(), Ok(ok_inactive.1.as_slice()), "circuit inactive failed for {source}");
+            if let Some((active_in, active_out)) = ok_active {
+                let (vm_on, circ_on) = eval_vm_and_circuit(&function, &active_in);
+                assert_eq!(vm_on.as_deref(), Ok(active_out.as_slice()), "vm active failed for {source}");
+                assert_eq!(circ_on.as_deref(), Ok(active_out.as_slice()), "circuit active failed for {source}");
+            }
+            let (vm_bad, circ_bad) = eval_vm_and_circuit(&function, &bad_active);
+            assert!(vm_bad.is_err() && circ_bad.is_err(), "active bad case must fail for {source}: vm={vm_bad:?} circ={circ_bad:?}");
+        }
+    }).unwrap().join().unwrap();
+}

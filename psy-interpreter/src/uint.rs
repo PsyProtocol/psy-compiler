@@ -380,3 +380,207 @@ impl<F: ContextFelt, C: DPNContext<F>> UintExt<F> for C {
     fn op_uint_to_felt<const N: usize>(&mut self, limbs: [F; N]) -> F { UintValue(limbs).to_felt(self) }
     fn op_uint_to_u32<const N: usize>(&mut self, limbs: [F; N]) -> F { UintValue(limbs).to_u32(self) }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use psy_vm::dpn::ops::exec_context::QExecContext;
+
+    fn is_const_felt(value: psy_vm::dpn::ops::sym_felt::SymFeltRef) -> bool {
+        matches!(value.get_op_type(), DPNOpType::Constant | DPNOpType::ConstantU32 | DPNOpType::ConstantTrue | DPNOpType::ConstantFalse)
+    }
+
+    fn has_failing_const_assertion(ctx: &QExecContext, expected_msg: &str) -> bool {
+        ctx.assertions.iter().any(|assertion| {
+            assertion.message == expected_msg
+                && is_const_felt(assertion.left)
+                && is_const_felt(assertion.right)
+                && assertion.left.get_constant_value() != assertion.right.get_constant_value()
+        })
+    }
+
+    fn all_assertions_hold(ctx: &QExecContext) -> bool {
+        ctx.assertions.iter().all(|assertion| {
+            is_const_felt(assertion.left)
+                && is_const_felt(assertion.right)
+                && assertion.left.get_constant_value() == assertion.right.get_constant_value()
+        })
+    }
+
+    #[test]
+    fn from_str_and_display_cover_edge_cases() {
+        assert!(U64::from_str("").unwrap_err().contains("empty"));
+        assert!(U64::from_str("0x").unwrap_err().contains("empty"));
+        assert!(U64::from_str("0X").unwrap_err().contains("empty"));
+        assert!(U128::from_str("0x").unwrap_err().contains("empty"));
+        assert!(U256::from_str("0X").unwrap_err().contains("empty"));
+        assert!(U64::from_str("12g").unwrap_err().contains("invalid"));
+        assert!(U64::from_str("0x1g").unwrap_err().contains("invalid"));
+        assert!(U64::from_str("18446744073709551616").unwrap_err().contains("overflow"));
+        assert!(U64::from_str("0x10000000000000000").unwrap_err().contains("overflow"));
+        assert!(U128::from_str("0x100000000000000000000000000000000").unwrap_err().contains("overflow"));
+        assert!(U256::from_str(&format!("0x1{}", "0".repeat(64))).unwrap_err().contains("overflow"));
+
+        assert_eq!(U64::from_str("0").unwrap().to_string(), "0");
+        assert_eq!(U64::from_str("0x0").unwrap().to_string(), "0");
+        assert_eq!(U64::from_str("0XFF").unwrap(), Uint([255, 0]));
+        assert_eq!(U64::from_str("0xdeadBEEF").unwrap(), Uint([0xdead_beef, 0]));
+        assert_eq!(U64::from_str("00042").unwrap(), Uint([42, 0]));
+
+        let u64_max: U64 = Uint([u32::MAX; 2]);
+        assert_eq!(U64::from_str(&u64_max.to_string()).unwrap(), u64_max);
+        assert_eq!(u64_max.to_string(), u64::MAX.to_string());
+        let u128_max: U128 = Uint([u32::MAX; 4]);
+        assert_eq!(U128::from_str(&u128_max.to_string()).unwrap(), u128_max);
+        assert_eq!(u128_max.to_string(), u128::MAX.to_string());
+        let u256_max: U256 = Uint([u32::MAX; 8]);
+        assert_eq!(U256::from_str(&u256_max.to_string()).unwrap(), u256_max);
+    }
+
+    #[test]
+    fn to_felt_and_to_u32_enforce_exact_boundaries() {
+        let mut ctx = QExecContext::new();
+        let u32_max = UintValue::<_, 1>::constant(&mut ctx, Uint([u32::MAX]));
+        let as_felt = u32_max.to_felt(&mut ctx);
+        assert_eq!(as_felt.get_constant_value(), u32::MAX as u64);
+        assert_eq!(u32_max.to_u32(&mut ctx).get_constant_value(), u32::MAX as u64);
+        assert!(all_assertions_hold(&ctx));
+
+        let p_minus_1 = UintValue::<_, 2>::constant(&mut ctx, Uint([0, u32::MAX]));
+        assert_eq!(p_minus_1.to_felt(&mut ctx).get_constant_value(), 0xffff_ffff_0000_0000);
+        assert!(all_assertions_hold(&ctx));
+
+        let mut ctx_p = QExecContext::new();
+        let p_val = UintValue::<_, 2>::constant(&mut ctx_p, Uint([1, u32::MAX]));
+        let _ = p_val.to_felt(&mut ctx_p);
+        assert!(has_failing_const_assertion(&ctx_p, "uint to felt overflow"));
+
+        let mut ctx_hi = QExecContext::new();
+        let hi_val = UintValue::<_, 4>::constant(&mut ctx_hi, Uint([0, 0, 1, 0]));
+        let _ = hi_val.to_felt(&mut ctx_hi);
+        assert!(has_failing_const_assertion(&ctx_hi, "uint to felt overflow"));
+
+        let mut ctx_hi256 = QExecContext::new();
+        let hi256_val = UintValue::<_, 8>::constant(&mut ctx_hi256, Uint([0, 0, 0, 0, 0, 0, 0, 1]));
+        let _ = hi256_val.to_felt(&mut ctx_hi256);
+        assert!(has_failing_const_assertion(&ctx_hi256, "uint to felt overflow"));
+
+        let mut ctx_u32_ok = QExecContext::new();
+        let max_u32_in_u64 = UintValue::<_, 2>::constant(&mut ctx_u32_ok, Uint([u32::MAX, 0]));
+        assert_eq!(max_u32_in_u64.to_u32(&mut ctx_u32_ok).get_constant_value(), u32::MAX as u64);
+        assert!(all_assertions_hold(&ctx_u32_ok));
+
+        let mut ctx_u32_ovf = QExecContext::new();
+        let over_u32 = UintValue::<_, 2>::constant(&mut ctx_u32_ovf, Uint([0, 1]));
+        let _ = over_u32.to_u32(&mut ctx_u32_ovf);
+        assert!(has_failing_const_assertion(&ctx_u32_ovf, "uint to u32 overflow"));
+    }
+
+    #[test]
+    fn from_felt_sub_underflow_add_mul_overflow_and_div_zero() {
+        let mut ctx = QExecContext::new();
+        let f_u32 = ctx.op_const(u32::MAX as u64);
+        let n1 = UintValue::<_, 1>::from_felt(&mut ctx, f_u32);
+        assert_eq!(n1.0[0].get_constant_value(), u32::MAX as u64);
+        let f_big = ctx.op_const(0xffff_ffff_0000_0000);
+        let n2 = UintValue::<_, 2>::from_felt(&mut ctx, f_big);
+        assert_eq!(n2.0.map(|v| v.get_constant_value()), [0, u32::MAX as u64]);
+        let n4 = UintValue::<_, 4>::from_felt(&mut ctx, f_big);
+        assert_eq!(n4.0.map(|v| v.get_constant_value()), [0, u32::MAX as u64, 0, 0]);
+        let n8 = UintValue::<_, 8>::from_felt(&mut ctx, f_big);
+        assert_eq!(n8.0.map(|v| v.get_constant_value()), [0, u32::MAX as u64, 0, 0, 0, 0, 0, 0]);
+        assert!(all_assertions_hold(&ctx));
+
+        let mut ctx_sub = QExecContext::new();
+        let zero = UintValue::<_, 2>::constant(&mut ctx_sub, Uint([0, 0]));
+        let one = UintValue::<_, 2>::constant(&mut ctx_sub, Uint([1, 0]));
+        let _ = zero.sub(&mut ctx_sub, one);
+        assert!(has_failing_const_assertion(&ctx_sub, "uint subtraction underflow"));
+
+        let mut ctx_add = QExecContext::new();
+        let max = UintValue::<_, 2>::constant(&mut ctx_add, Uint([u32::MAX, u32::MAX]));
+        let one = UintValue::<_, 2>::constant(&mut ctx_add, Uint([1, 0]));
+        let _ = max.add(&mut ctx_add, one);
+        assert!(has_failing_const_assertion(&ctx_add, "uint addition overflow"));
+
+        let mut ctx_mul = QExecContext::new();
+        let max = UintValue::<_, 2>::constant(&mut ctx_mul, Uint([u32::MAX, u32::MAX]));
+        let two = UintValue::<_, 2>::constant(&mut ctx_mul, Uint([2, 0]));
+        let _ = max.mul(&mut ctx_mul, two);
+        assert!(has_failing_const_assertion(&ctx_mul, "uint multiplication overflow"));
+
+        let mut ctx_div = QExecContext::new();
+        let one = UintValue::<_, 2>::constant(&mut ctx_div, Uint([1, 0]));
+        let zero = UintValue::<_, 2>::constant(&mut ctx_div, Uint([0, 0]));
+        let _ = one.div_rem(&mut ctx_div, zero);
+        assert!(has_failing_const_assertion(&ctx_div, "uint division by zero"));
+    }
+
+    #[test]
+    fn native_u32_and_wide_uint_bitwise_eq_lt_pow_and_shift_edges() {
+        let mut ctx = QExecContext::new();
+        let a = UintValue::<_, 1>::constant(&mut ctx, Uint([6]));
+        let b = UintValue::<_, 1>::constant(&mut ctx, Uint([3]));
+        assert_eq!(a.add(&mut ctx, b).0[0].get_constant_value(), 9);
+        assert_eq!(a.sub(&mut ctx, b).0[0].get_constant_value(), 3);
+        assert_eq!(a.mul(&mut ctx, b).0[0].get_constant_value(), 18);
+        assert_eq!(a.div_rem(&mut ctx, b).0.0[0].get_constant_value(), 2);
+        assert_eq!(a.div_rem(&mut ctx, b).1.0[0].get_constant_value(), 0);
+        assert_eq!(a.eq(&mut ctx, a).get_constant_value(), 1);
+        assert_eq!(b.lt(&mut ctx, a).get_constant_value(), 1);
+        assert_eq!(b.pow(&mut ctx, b).0[0].get_constant_value(), 27);
+        assert_eq!(a.bitand(&mut ctx, b).0[0].get_constant_value(), 2);
+        assert_eq!(a.bitor(&mut ctx, b).0[0].get_constant_value(), 7);
+        assert_eq!(a.bitxor(&mut ctx, b).0[0].get_constant_value(), 5);
+        assert_eq!(b.not(&mut ctx).0[0].get_constant_value(), (!3u32) as u64);
+
+        for distance in [0u32, 1, 31, 32, 33, u32::MAX] {
+            let d = ctx.op_const_u32(distance);
+            let shifted_l = a.shl(&mut ctx, d).0[0].get_constant_value();
+            let shifted_r = a.shr(&mut ctx, d).0[0].get_constant_value();
+            assert_eq!(shifted_l, if distance >= 32 { 0 } else { (6u32 << distance) as u64 });
+            assert_eq!(shifted_r, if distance >= 32 { 0 } else { (6u32 >> distance) as u64 });
+        }
+
+        let wide = UintValue::<_, 2>::constant(&mut ctx, Uint([1, 0]));
+        for distance in [0u32, 1, 31, 32, 33, 63, 64, 65, u32::MAX] {
+            let d = ctx.op_const_u32(distance);
+            let expected = if distance >= 64 { 0u64 } else { 1u64 << distance };
+            let got_l = wide.shl(&mut ctx, d).0.map(|v| v.get_constant_value());
+            assert_eq!(got_l, [expected as u32 as u64, (expected >> 32) as u64], "u64 shl {distance}");
+            let hi = UintValue::<_, 2>::constant(&mut ctx, Uint([0, 1u32 << 31]));
+            let expected_r = if distance >= 64 { 0u64 } else { (1u64 << 63) >> distance };
+            let got_r = hi.shr(&mut ctx, d).0.map(|v| v.get_constant_value());
+            assert_eq!(got_r, [expected_r as u32 as u64, (expected_r >> 32) as u64], "u64 shr {distance}");
+        }
+
+        let w128 = UintValue::<_, 4>::constant(&mut ctx, Uint([1, 0, 0, 0]));
+        let d127 = ctx.op_const_u32(127);
+        let d128 = ctx.op_const_u32(128);
+        assert_eq!(w128.shl(&mut ctx, d127).0.map(|v| v.get_constant_value()), [0, 0, 0, (1u32 << 31) as u64]);
+        assert_eq!(w128.shl(&mut ctx, d128).0.map(|v| v.get_constant_value()), [0; 4]);
+        assert_eq!(w128.shr(&mut ctx, d128).0.map(|v| v.get_constant_value()), [0; 4]);
+        assert_eq!(w128.not(&mut ctx).0.map(|v| v.get_constant_value()), [(!1u32) as u64, u32::MAX as u64, u32::MAX as u64, u32::MAX as u64]);
+
+        let w256 = UintValue::<_, 8>::constant(&mut ctx, Uint([1, 0, 0, 0, 0, 0, 0, 0]));
+        let d255 = ctx.op_const_u32(255);
+        let d256 = ctx.op_const_u32(256);
+        assert_eq!(w256.shl(&mut ctx, d255).0[7].get_constant_value(), (1u32 << 31) as u64);
+        assert_eq!(w256.shl(&mut ctx, d256).0.map(|v| v.get_constant_value()), [0; 8]);
+        assert!(all_assertions_hold(&ctx));
+
+        let mut sym = QExecContext::new();
+        let sym_in = sym.add_u32_input();
+        let sym_zero = sym.op_const_u32(0);
+        let sym_val = UintValue::<_, 2>([sym_in, sym_zero]);
+        let sym_d = sym.add_u32_input();
+        let _ = sym_val.shl(&mut sym, sym_d);
+        let _ = sym_val.shr(&mut sym, sym_d);
+        let _ = sym_val.lt(&mut sym, sym_val);
+        let _ = sym_val.eq(&mut sym, sym_val);
+        let _ = UintExt::op_uint_from_limbs(&mut sym, [sym_in, sym_zero]);
+        let _ = UintExt::op_uint_to_u32(&mut sym, [sym_in, sym_zero]);
+        let _ = UintExt::op_uint_to_felt(&mut sym, [sym_in, sym_zero]);
+        let _ = UintExt::op_uint_from_felt::<2>(&mut sym, sym_in);
+    }
+}
