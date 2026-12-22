@@ -44,6 +44,10 @@ pub fn hash_to_u32x8(x: [Felt; 4]) -> [u32; 8] {
 
 // Pair eight u32 words as low-word-first Felt lanes: [(w0 + w1*2^32), ...].
 pub fn u32x8_to_hash(x: [u32; 8]) -> [Felt; 4] {
+    assert(!(x[1] == 4294967295u32 && x[0] != 0u32), "u32x8_to_hash lane 0 exceeds Goldilocks modulus");
+    assert(!(x[3] == 4294967295u32 && x[2] != 0u32), "u32x8_to_hash lane 1 exceeds Goldilocks modulus");
+    assert(!(x[5] == 4294967295u32 && x[4] != 0u32), "u32x8_to_hash lane 2 exceeds Goldilocks modulus");
+    assert(!(x[7] == 4294967295u32 && x[6] != 0u32), "u32x8_to_hash lane 3 exceeds Goldilocks modulus");
     [
         (x[0] as Felt) + (x[1] as Felt) * 4294967296,
         (x[2] as Felt) + (x[3] as Felt) * 4294967296,
