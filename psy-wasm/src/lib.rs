@@ -1,14 +1,16 @@
 use std::{
     collections::HashMap,
-    path::PathBuf,
-    sync::{Arc, Mutex, Once},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, Once},
 };
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use psy_abi::{Abi, AbiExtractor};
 use psy_common::Graph;
 use psy_package::{resolve_source_workspace, MemoryResolver, PackageId, PackageSources, RelativeFilePath, VfsPath};
-use psy_config::network_constants::VM_TYPE_STANRDARD_DAPEN_V1;
+use psy_config::network_constants::{
+    DEFAULT_CALLER_CONTRACT_ID_U64, MAX_CONTRACT_STATE_TREE_HEIGHT, VM_TYPE_STANRDARD_DAPEN_V1,
+};
 use psy_vm::dpn::{
     eval::executor::{ExecutionContext, ExecutionResult, InMemoryStateBackend, StateBackend, VmExecutor},
     vm::def::DPNFunctionCircuitDefinition,
@@ -177,11 +179,31 @@ pub fn init_psy_ide() {
     main();
 }
 
+fn lock_chain() -> MutexGuard<'static, Option<InMemoryChain>> {
+    match CHAIN.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            CHAIN.clear_poison();
+            poisoned.into_inner()
+        }
+    }
+}
+
+fn lock_last_compile() -> MutexGuard<'static, Option<CachedCompile>> {
+    match LAST_COMPILE.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            LAST_COMPILE.clear_poison();
+            poisoned.into_inner()
+        }
+    }
+}
+
 #[wasm_bindgen]
 pub fn init_chain() {
-    if let Ok(mut guard) = CHAIN.lock() {
-        *guard = Some(InMemoryChain::new());
-    }
+    *lock_last_compile() = None;
+    let mut guard = lock_chain();
+    *guard = Some(InMemoryChain::new());
 }
 
 #[wasm_bindgen]
@@ -198,6 +220,7 @@ pub fn compile_source(source: &str) -> String {
 
 #[wasm_bindgen]
 pub fn compile_project(files_json: &str) -> String {
+    *lock_last_compile() = None;
     match parse_project_input(files_json) {
         Ok(project_input) => {
             match build_vfs_files(project_input) {
@@ -258,6 +281,7 @@ pub fn interpret_project(files_json: &str, request_json: &str) -> String {
 
 #[wasm_bindgen]
 pub fn compile_dargo_project(project_json: &str) -> String {
+    *lock_last_compile() = None;
     let input: DargoProjectInput = match serde_json::from_str(project_json) {
         Ok(input) => input,
         Err(error) => {
@@ -276,11 +300,21 @@ pub fn compile_dargo_project(project_json: &str) -> String {
     let root_package = PackageId::Virtual(input.root.clone());
     let mut resolver = MemoryResolver::default();
     for package in &input.packages {
-        let files = package
-            .files
-            .iter()
-            .map(|(path, source)| (RelativeFilePath::new(path.clone()), Arc::<str>::from(source.as_str())))
-            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut files = std::collections::BTreeMap::new();
+        for (path, source) in &package.files {
+            if let Err(error) = validate_relative_vfs_path(path) {
+                return serialize_result(JsCompileResult {
+                    success: false,
+                    error: Some(error),
+                    error_offset: None,
+                    entry_path: None,
+                    compile_results: None,
+                    contract_code: None,
+                    abi: None,
+                });
+            }
+            files.insert(RelativeFilePath::new(path.clone()), Arc::<str>::from(source.as_str()));
+        }
         resolver.insert_package(
             PackageId::Virtual(package.id.clone()),
             PackageSources {
@@ -326,7 +360,7 @@ pub fn compile_dargo_project(project_json: &str) -> String {
         }
         method_names
     } else {
-        vec!["main".to_string()]
+        Vec::new()
     };
     let mut crate_path_graph: Graph<PathBuf> = Graph::new();
     let package_entries = workspace
@@ -379,6 +413,7 @@ pub fn compile_dargo_project(project_json: &str) -> String {
         .map(|(path, content)| (path.display().to_string(), Arc::<str>::from(content.as_ref())))
         .collect::<HashMap<_, _>>();
 
+    let abi_contract_name = input.contract_name.clone();
     match psy_interpreter::interpret_vfs_files(input.contract_name, method_names, crate_path_graph, vfs_shared_files) {
         Ok(mut result) => {
             let compile_results = match serde_json::to_value(&result.compile_results) {
@@ -397,7 +432,19 @@ pub fn compile_dargo_project(project_json: &str) -> String {
             };
 
             let compile_results_for_metadata = result.compile_results.clone();
-            let state_tree_height = compute_state_tree_height(&mut result);
+            let (state_tree_height, abi_result) =
+                extract_abi_and_height(&mut result, &compile_results_for_metadata, abi_contract_name.as_deref());
+            if let Err(error) = validate_state_tree_height(state_tree_height) {
+                return serialize_result(JsCompileResult {
+                    success: false,
+                    error: Some(error),
+                    error_offset: None,
+                    entry_path: Some(root_entry_path.display().to_string()),
+                    compile_results: None,
+                    contract_code: None,
+                    abi: None,
+                });
+            }
             let contract_code = match extract_contract_code(&compile_results_for_metadata, state_tree_height) {
                 Ok(value) => Some(value),
                 Err(error) => {
@@ -405,7 +452,7 @@ pub fn compile_dargo_project(project_json: &str) -> String {
                     None
                 }
             };
-            let abi_value = extract_abi(&mut result, state_tree_height, &compile_results_for_metadata)
+            let abi_value = abi_result
                 .ok()
                 .and_then(|abi| {
                     serde_json::to_value(&abi)
@@ -481,8 +528,9 @@ pub fn get_accounts() -> String {
 
 #[wasm_bindgen]
 pub fn deploy_contract(deployer_id: u64) -> String {
-    let compile_output = match LAST_COMPILE.lock() {
-        Ok(guard) => match guard.as_ref() {
+    let compile_output = {
+        let guard = lock_last_compile();
+        match guard.as_ref() {
             Some(output) => CachedCompile {
                 state_tree_height: output.state_tree_height,
                 abi: output.abi.clone(),
@@ -495,13 +543,6 @@ pub fn deploy_contract(deployer_id: u64) -> String {
                     contract_id: None,
                 });
             }
-        },
-        Err(error) => {
-            return serialize_json(&JsDeployResult {
-                success: false,
-                error: Some(error.to_string()),
-                contract_id: None,
-            });
         }
     };
 
@@ -509,9 +550,27 @@ pub fn deploy_contract(deployer_id: u64) -> String {
         if chain.find_account(deployer_id).is_none() {
             return Err(format!("Account with ID {deployer_id} not found"));
         }
+        validate_state_tree_height(compile_output.state_tree_height)?;
 
         let contract_id = chain.next_contract_id;
         chain.next_contract_id += 1;
+        let mut contract_leaf = chain.state.get_contract_leaf(contract_id).unwrap_or_default();
+        if let Some(slot) = contract_leaf.get_mut(0) {
+            *slot = deployer_id;
+        }
+        if let Some(slot) = contract_leaf.get_mut(9) {
+            *slot = compile_output.state_tree_height as u64;
+        }
+        if let Some(slot) = contract_leaf.get_mut(14) {
+            *slot = compile_output.abi.contract.state_layout.field_count as u64;
+        }
+        if let Some(slot) = contract_leaf.get_mut(15) {
+            *slot = compile_output.abi.contract.state_layout.slot_count as u64;
+        }
+        chain.state.set_deployer(contract_id, deployer_id);
+        if !contract_leaf.is_empty() {
+            chain.state.set_contract_leaf(contract_id, contract_leaf);
+        }
         chain.contracts.push(DeployedContract {
             contract_id,
             name: compile_output.abi.contract.name.clone(),
@@ -599,7 +658,7 @@ pub fn call_contract(caller_id: u64, contract_id: u64, method_name: &str, args_j
         let context = ExecutionContext {
             user_id: caller_id,
             contract_id,
-            caller_contract_id: 0,
+            caller_contract_id: DEFAULT_CALLER_CONTRACT_ID_U64,
             checkpoint_id: chain.checkpoint_id,
             nonce: chain.transaction_log.len() as u64,
             start_session_user_balance: 0,
@@ -665,7 +724,7 @@ pub fn read_contract_state(contract_id: u64, user_id: u64) -> String {
             .find_contract(contract_id)
             .ok_or_else(|| format!("Contract {contract_id} not found"))?;
         let mut entries = Vec::new();
-        let total_slots = 1u64 << contract.state_tree_height;
+        let total_slots = 1u64.checked_shl(u32::from(contract.state_tree_height)).unwrap_or(u64::MAX);
         for slot in 0..total_slots.min(256) {
             let value = chain
                 .state
@@ -876,7 +935,7 @@ fn with_chain<F, R>(f: F) -> Result<R, String>
 where
     F: FnOnce(&mut InMemoryChain) -> Result<R, String>,
 {
-    let mut guard = CHAIN.lock().map_err(|error| error.to_string())?;
+    let mut guard = lock_chain();
     let chain = guard
         .as_mut()
         .ok_or_else(|| "Chain not initialized. Call init_chain() first.".to_string())?;
@@ -892,9 +951,8 @@ fn parse_interpret_request(request_json: &str) -> Result<InterpretRequest, serde
 }
 
 fn cache_compile(cached: CachedCompile) {
-    if let Ok(mut guard) = LAST_COMPILE.lock() {
-        *guard = Some(cached);
-    }
+    let mut guard = lock_last_compile();
+    *guard = Some(cached);
 }
 
 fn compile_vfs_project(files: Vec<(PathBuf, String)>, entry_path: PathBuf) -> String {
@@ -925,9 +983,9 @@ fn interpret_vfs_project(files: Vec<(PathBuf, String)>, entry_path: PathBuf, req
             };
 
             let compile_results_for_metadata = result.compile_results.clone();
-            let state_tree_height = compute_state_tree_height(&mut result);
+            let (state_tree_height, abi_result) = extract_abi_and_height(&mut result, &compile_results_for_metadata, None);
             let contract_code = extract_contract_code(&compile_results_for_metadata, state_tree_height).ok();
-            let abi_value = extract_abi(&mut result, state_tree_height, &compile_results_for_metadata)
+            let abi_value = abi_result
                 .ok()
                 .and_then(|abi| {
                     serde_json::to_value(&abi)
@@ -947,6 +1005,8 @@ fn interpret_vfs_project(files: Vec<(PathBuf, String)>, entry_path: PathBuf, req
 
             match execute_circuit(circuit, request) {
                 Ok(execution_result) => {
+                    let exec_success = execution_result.success;
+                    let exec_error = execution_result.failure.as_ref().map(|failure| failure.message.clone());
                     let execution_value = match serde_json::to_value(execution_result) {
                         Ok(value) => value,
                         Err(error) => {
@@ -961,8 +1021,8 @@ fn interpret_vfs_project(files: Vec<(PathBuf, String)>, entry_path: PathBuf, req
                     };
 
                     serialize_interpret_result(JsInterpretResult {
-                        success: true,
-                        error: None,
+                        success: exec_success,
+                        error: exec_error,
                         error_offset: None,
                         entry_path: Some(entry_path.display().to_string()),
                         execution_result: Some(execution_value),
@@ -1006,11 +1066,13 @@ fn compile_vfs_project_with_contract(
     method_names: Vec<String>,
     contract_name: Option<String>,
 ) -> String {
+    *lock_last_compile() = None;
     let mut crate_path_graph = Graph::new();
     crate_path_graph.add_node(entry_path.clone());
     let source_index = build_source_index(&files);
     let vfs_shared_files = files.into_iter().map(|(path, content)| (path, Arc::<str>::from(content))).collect();
 
+    let abi_contract_name = contract_name.clone();
     match psy_interpreter::interpret_vfs_files(contract_name, method_names, crate_path_graph, vfs_shared_files) {
         Ok(mut result) => {
             let compile_results = match serde_json::to_value(&result.compile_results) {
@@ -1029,7 +1091,19 @@ fn compile_vfs_project_with_contract(
             };
 
             let compile_results_for_metadata = result.compile_results.clone();
-            let state_tree_height = compute_state_tree_height(&mut result);
+            let (state_tree_height, abi_result) =
+                extract_abi_and_height(&mut result, &compile_results_for_metadata, abi_contract_name.as_deref());
+            if let Err(error) = validate_state_tree_height(state_tree_height) {
+                return serialize_result(JsCompileResult {
+                    success: false,
+                    error: Some(error),
+                    error_offset: None,
+                    entry_path: Some(entry_path.display().to_string()),
+                    compile_results: None,
+                    contract_code: None,
+                    abi: None,
+                });
+            }
             let contract_code = match extract_contract_code(&compile_results_for_metadata, state_tree_height) {
                 Ok(value) => Some(value),
                 Err(error) => {
@@ -1038,7 +1112,7 @@ fn compile_vfs_project_with_contract(
                 }
             };
 
-            let abi_value = extract_abi(&mut result, state_tree_height, &compile_results_for_metadata)
+            let abi_value = abi_result
                 .ok()
                 .and_then(|abi| {
                     serde_json::to_value(&abi)
@@ -1100,16 +1174,15 @@ fn build_vfs_files(input: ProjectInput) -> Result<(PathBuf, Vec<String>, Vec<(Pa
         return Err("Project must contain at least one file".to_string());
     }
 
-    let explicit_entry_path = input
-        .entry
-        .as_ref()
-        .map(|parts| module_parts_to_path(parts))
-        .unwrap_or_else(|| module_parts_to_path(&[]));
+    let explicit_entry_path = match input.entry.as_ref() {
+        Some(parts) => module_parts_to_path(parts)?,
+        None => module_parts_to_path(&[])?,
+    };
     let mut saw_explicit_entry = false;
     let mut vfs_files = Vec::with_capacity(input.files.len());
 
     for (parts, content) in input.files {
-        let path = module_parts_to_path(&parts);
+        let path = module_parts_to_path(&parts)?;
         if explicit_entry_path == path {
             saw_explicit_entry = true;
         }
@@ -1127,26 +1200,38 @@ fn build_vfs_files(input: ProjectInput) -> Result<(PathBuf, Vec<String>, Vec<(Pa
     Ok((entry_path, method_names, vfs_files))
 }
 
-fn ide_module_parts_to_path(parts: &[String]) -> PathBuf {
-    let mut path = PathBuf::from(VFS_ROOT).join("src");
-    if parts.is_empty() {
-        path.push("main.psy");
-        return path;
+fn validate_vfs_segment(part: &str) -> Result<(), String> {
+    if part.is_empty() || part.contains(['/', '\\', '\0']) {
+        return Err(format!("Invalid VFS path segment: '{part}'"));
     }
+    let mut components = Path::new(part).components();
+    let valid = matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
+    if !valid {
+        return Err(format!("Invalid VFS path segment: '{part}'"));
+    }
+    Ok(())
+}
 
-    for (index, part) in parts.iter().enumerate() {
-        let is_last = index + 1 == parts.len();
-        if is_last {
-            if part.ends_with(".psy") {
-                path.push(part);
-            } else {
-                path.push(format!("{part}.psy"));
-            }
-        } else {
-            path.push(part);
+fn validate_relative_vfs_path(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.contains(['\\', '\0']) {
+        return Err(format!("Invalid relative VFS path: '{path}'"));
+    }
+    let mut saw_component = false;
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(_) => saw_component = true,
+            _ => return Err(format!("Invalid relative VFS path: '{path}'")),
         }
     }
-    path
+    if !saw_component {
+        return Err(format!("Invalid relative VFS path: '{path}'"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn ide_module_parts_to_path(parts: &[String]) -> PathBuf {
+    module_parts_to_path(parts).expect("valid test module path")
 }
 
 fn resolve_method_names(entry_path: &PathBuf, method_names: Option<Vec<String>>, _vfs_files: &[(PathBuf, String)]) -> Result<Vec<String>, String> {
@@ -1169,14 +1254,15 @@ fn resolve_method_names(entry_path: &PathBuf, method_names: Option<Vec<String>>,
     Ok(Vec::new())
 }
 
-fn module_parts_to_path(parts: &[String]) -> PathBuf {
+fn module_parts_to_path(parts: &[String]) -> Result<PathBuf, String> {
     let mut path = PathBuf::from(VFS_ROOT).join("src");
     if parts.is_empty() {
         path.push("main.psy");
-        return path;
+        return Ok(path);
     }
 
     for (index, part) in parts.iter().enumerate() {
+        validate_vfs_segment(part)?;
         let is_last = index + 1 == parts.len();
         if is_last {
             if part.ends_with(".psy") {
@@ -1188,7 +1274,7 @@ fn module_parts_to_path(parts: &[String]) -> PathBuf {
             path.push(part);
         }
     }
-    path
+    Ok(path)
 }
 
 fn execute_circuit(circuit: &DPNFunctionCircuitDefinition, request: InterpretRequest) -> Result<ExecutionResult, String> {
@@ -1238,7 +1324,7 @@ fn default_execution_context() -> ExecutionContext {
     ExecutionContext {
         user_id: 0,
         contract_id: 0,
-        caller_contract_id: 0,
+        caller_contract_id: DEFAULT_CALLER_CONTRACT_ID_U64,
         checkpoint_id: 0,
         nonce: 0,
         start_session_user_balance: 0,
@@ -1254,7 +1340,7 @@ impl From<ExecutionContextInput> for ExecutionContext {
         ExecutionContext {
             user_id: value.user_id.unwrap_or(0),
             contract_id: value.contract_id.unwrap_or(0),
-            caller_contract_id: value.caller_contract_id.unwrap_or(0),
+            caller_contract_id: value.caller_contract_id.unwrap_or(DEFAULT_CALLER_CONTRACT_ID_U64),
             checkpoint_id: value.checkpoint_id.unwrap_or(0),
             nonce: value.nonce.unwrap_or(0),
             start_session_user_balance: value.start_session_user_balance.unwrap_or_default(),
@@ -1266,24 +1352,34 @@ impl From<ExecutionContextInput> for ExecutionContext {
     }
 }
 
-fn extract_abi(
+fn validate_state_tree_height(height: u16) -> Result<(), String> {
+    if (1..=u16::from(MAX_CONTRACT_STATE_TREE_HEIGHT)).contains(&height) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Contract state_tree_height {height} is outside 1..={MAX_CONTRACT_STATE_TREE_HEIGHT}"
+        ))
+    }
+}
+
+fn extract_abi_and_height(
     result: &mut psy_interpreter::InterpretResult,
-    state_tree_height: u16,
     compile_results: &[DPNFunctionCircuitDefinition],
-) -> Result<Abi, String> {
-    let program = &mut result.ctx.program;
-    let method_metadata = compile_results
-        .iter()
-        .map(|function| {
-            (
-                function.name.clone(),
-                (function.method_id, function.is_view_function()),
-            )
-        })
-        .collect::<HashMap<_, _>>();
-    AbiExtractor::new("contract".to_string())
-        .extract_abi(program, state_tree_height, &method_metadata)
-        .map_err(|error| error.to_string())
+    contract_name: Option<&str>,
+) -> (u16, Result<Abi, String>) {
+    let extractor = AbiExtractor::new(contract_name.unwrap_or("contract").to_string());
+    match extractor.extract_contract_abi(
+        &mut result.ctx.program,
+        compile_results
+            .iter()
+            .map(|function| (function.name.as_str(), function.method_id, function.is_view_function())),
+    ) {
+        Ok(abi) => (abi.contract.state_tree_height, Ok(abi)),
+        Err(error) => {
+            let height = extractor.compute_state_tree_height(&mut result.ctx.program);
+            (height, Err(error.to_string()))
+        }
+    }
 }
 
 fn extract_contract_code(compile_results: &[DPNFunctionCircuitDefinition], state_tree_height: u16) -> Result<serde_json::Value, String> {
@@ -1306,10 +1402,6 @@ fn extract_contract_code(compile_results: &[DPNFunctionCircuitDefinition], state
         functions,
     })
     .map_err(|error| error.to_string())
-}
-
-fn compute_state_tree_height(result: &mut psy_interpreter::InterpretResult) -> u16 {
-    AbiExtractor::new("contract".to_string()).compute_state_tree_height(&mut result.ctx.program)
 }
 
 fn extract_error_offset(error_msg: &str, sources: &HashMap<String, Arc<str>>) -> Option<usize> {
@@ -2511,7 +2603,7 @@ mod tests {
                     "id": "root",
                     "manifest": "[package]\nname = \"root\"\ntype = \"bin\"\n",
                     "files": {
-                        "src/main.psy": "#[contract]\npub struct C {}\n#[contract::write_method]\nfn main() { assert_eq(1, 1, \"ok\"); }"
+                        "src/main.psy": "#[contract]\npub struct C {}\n#[contract::write_method]\npub fn main() { assert_eq(1, 1, \"ok\"); }"
                     },
                     "dependencies": {}
                 }
@@ -2567,6 +2659,154 @@ mod tests {
     }
 
     #[test]
+    fn vfs_path_builders_reject_parent_traversal_and_absolute_paths() {
+        for bad in [
+            vec!["..".to_string(), "escape".to_string()],
+            vec!["mods".to_string(), "..".to_string(), "escape".to_string()],
+            vec!["/etc/passwd".to_string()],
+            vec![r"mods\escape".to_string()],
+            vec![".".to_string()],
+            vec!["".to_string()],
+        ] {
+            assert!(module_parts_to_path(&bad).is_err(), "must reject {bad:?}");
+        }
+        for bad_rel in ["", "../escape.psy", "src/../../escape.psy", "/abs.psy", r"src\win.psy", "./src/main.psy"] {
+            assert!(validate_relative_vfs_path(bad_rel).is_err(), "must reject {bad_rel:?}");
+        }
+        assert!(validate_relative_vfs_path("src/main.psy").is_ok());
+
+        let traversal_json = r#"{"files":[[["..","..","etc","passwd"],"fn main() {}"]]}"#;
+        let result = parse_result(&compile_project(traversal_json));
+        assert!(!result.success);
+        assert!(result.error.unwrap_or_default().contains("Invalid VFS path segment"));
+    }
+
+    #[test]
+    #[serial]
+    fn read_contract_state_handles_large_state_tree_height_without_shift_overflow() {
+        init_chain();
+        let account: serde_json::Value = serde_json::from_str(&create_account("alice")).unwrap();
+        let user_id = account["user_id"].as_u64().unwrap();
+        with_chain(|chain| {
+            chain.contracts.push(DeployedContract {
+                contract_id: 99,
+                name: "Huge".to_string(),
+                deployer_id: user_id,
+                abi: Abi {
+                    schema_version: "2.0.0".to_string(),
+                    contract: psy_abi::AbiContract {
+                        name: "Huge".to_string(),
+                        state_tree_height: 64,
+                        state: vec![],
+                        state_layout: psy_abi::AbiStateLayout::empty(),
+                        methods: vec![],
+                    },
+                    types: vec![],
+                },
+                circuit_definitions: vec![],
+                state_tree_height: 64,
+            });
+            chain.state.set_slot(user_id, 99, 7, 42);
+            Ok(())
+        })
+        .unwrap();
+        let entries: serde_json::Value = serde_json::from_str(&read_contract_state(99, user_id)).unwrap();
+        let arr = entries.as_array().expect("entries array");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["slot_index"].as_u64(), Some(7));
+        assert_eq!(arr[0]["value"].as_u64(), Some(42));
+    }
+
+    #[test]
+    #[serial]
+    fn chain_and_last_compile_recover_from_mutex_poisoning() {
+        *lock_last_compile() = None;
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = lock_chain();
+            panic!("poison chain");
+        });
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = lock_last_compile();
+            panic!("poison last_compile");
+        });
+        init_chain();
+        let account: serde_json::Value = serde_json::from_str(&create_account("recovered")).unwrap();
+        assert_eq!(account["name"].as_str(), Some("recovered"));
+        let deploy: serde_json::Value = serde_json::from_str(&deploy_contract(account["user_id"].as_u64().unwrap())).unwrap();
+        assert!(!deploy["success"].as_bool().unwrap());
+    }
+
+    #[test]
+    #[serial]
+    fn failed_compile_and_reset_clear_cache_and_deploy_populates_contract_leaf() {
+        let valid_contract = r#"
+            use std::prelude::*;
+
+            #[contract]
+            #[derive(Storage)]
+            pub struct MetaContract {
+                pub value: Felt,
+            }
+
+            #[contract::view_method]
+            pub fn read_deployer() -> Felt {
+                get_contract_deployer(get_contract_id())
+            }
+
+            #[contract::view_method]
+            pub fn read_height() -> Felt {
+                get_contract_state_tree_height(get_contract_id())
+            }
+        "#;
+        init_chain();
+        let account: serde_json::Value = serde_json::from_str(&create_account("alice")).unwrap();
+        let alice_id = account["user_id"].as_u64().unwrap();
+
+        let compiled = parse_result(&compile_source(valid_contract));
+        assert!(compiled.success, "valid compile failed: {:?}", compiled.error);
+
+        let failed = parse_result(&compile_source("fn broken( {"));
+        assert!(!failed.success);
+        let stale_deploy: serde_json::Value = serde_json::from_str(&deploy_contract(alice_id)).unwrap();
+        assert_eq!(stale_deploy["success"], false);
+
+        assert!(parse_result(&compile_source(valid_contract)).success);
+        reset_chain();
+        let account: serde_json::Value = serde_json::from_str(&create_account("alice")).unwrap();
+        let alice_id = account["user_id"].as_u64().unwrap();
+        let reset_deploy: serde_json::Value = serde_json::from_str(&deploy_contract(alice_id)).unwrap();
+        assert_eq!(reset_deploy["success"], false);
+
+        assert!(parse_result(&compile_source(valid_contract)).success);
+        let deployed: serde_json::Value = serde_json::from_str(&deploy_contract(alice_id)).unwrap();
+        assert_eq!(deployed["success"], true);
+        let contract_id = deployed["contract_id"].as_u64().unwrap();
+
+        let deployer_call: serde_json::Value =
+            serde_json::from_str(&call_contract(alice_id, contract_id, "read_deployer", "[]")).unwrap();
+        assert_eq!(deployer_call["success"], true);
+        assert_eq!(deployer_call["outputs"][0].as_u64(), Some(alice_id));
+
+        let height_call: serde_json::Value =
+            serde_json::from_str(&call_contract(alice_id, contract_id, "read_height", "[]")).unwrap();
+        assert_eq!(height_call["success"], true);
+        assert_eq!(height_call["outputs"][0].as_u64(), Some(4));
+    }
+
+    #[test]
+    #[serial]
+    fn interpret_source_propagates_runtime_assertion_failure() {
+        let result: serde_json::Value = serde_json::from_str(&interpret_source(
+            r#"fn main(q: Felt) { assert(q == 0, "expected zero"); }"#,
+            r#"{"inputs":[5]}"#,
+        ))
+        .unwrap();
+        assert_eq!(result["success"], false);
+        assert_eq!(result["error"].as_str(), Some("expected zero"));
+        assert_eq!(result["execution_result"]["success"], false);
+    }
+
+    #[test]
     fn execution_context_input_defaults_missing_fields_to_zero() {
         let context = ExecutionContext::from(ExecutionContextInput {
             user_id: None,
@@ -2580,7 +2820,7 @@ mod tests {
         });
         assert_eq!(context.user_id, 0);
         assert_eq!(context.contract_id, 0);
-        assert_eq!(context.caller_contract_id, 0);
+        assert_eq!(context.caller_contract_id, DEFAULT_CALLER_CONTRACT_ID_U64);
         assert_eq!(context.checkpoint_id, 0);
         assert_eq!(context.nonce, 0);
         assert_eq!(context.start_session_user_balance, 0);
@@ -2607,7 +2847,63 @@ mod tests {
 
         let default = default_execution_context();
         assert_eq!(default.user_id, 0);
+        assert_eq!(default.caller_contract_id, DEFAULT_CALLER_CONTRACT_ID_U64);
         assert_eq!(default.checkpoint_id, 0);
+    }
+
+    #[test]
+    #[serial]
+    fn default_caller_contract_id_returns_sentinel_in_call_and_interpret() {
+        let contract_src = r#"
+            use std::prelude::*;
+
+            #[contract]
+            #[derive(Storage)]
+            pub struct CallerProbe {
+                pub value: Felt,
+            }
+
+            #[contract::view_method]
+            pub fn who_called() -> Felt {
+                get_caller_contract_id()
+            }
+        "#;
+        init_chain();
+        let account: serde_json::Value = serde_json::from_str(&create_account("alice")).unwrap();
+        let alice_id = account["user_id"].as_u64().unwrap();
+        assert!(parse_result(&compile_source(contract_src)).success);
+        let deployed: serde_json::Value = serde_json::from_str(&deploy_contract(alice_id)).unwrap();
+        assert_eq!(deployed["success"], true);
+        let contract_id = deployed["contract_id"].as_u64().unwrap();
+
+        let call_res: serde_json::Value =
+            serde_json::from_str(&call_contract(alice_id, contract_id, "who_called", "[]")).unwrap();
+        assert_eq!(call_res["success"], true);
+        assert_eq!(call_res["outputs"][0].as_u64(), Some(4_294_967_296));
+
+        let fn_src = "use std::prelude::*; fn main() -> Felt { get_caller_contract_id() }";
+        let default_interp: serde_json::Value = serde_json::from_str(&interpret_source(fn_src, "{}")).unwrap();
+        assert_eq!(default_interp["success"], true);
+        assert_eq!(
+            default_interp["execution_result"]["outputs"][0].as_u64(),
+            Some(4_294_967_296)
+        );
+
+        let zero_caller: serde_json::Value = serde_json::from_str(&interpret_source(
+            fn_src,
+            r#"{"execution_context":{"caller_contract_id":0}}"#,
+        ))
+        .unwrap();
+        assert_eq!(zero_caller["success"], true);
+        assert_eq!(zero_caller["execution_result"]["outputs"][0].as_u64(), Some(0));
+
+        let custom_caller: serde_json::Value = serde_json::from_str(&interpret_source(
+            fn_src,
+            r#"{"execution_context":{"caller_contract_id":11}}"#,
+        ))
+        .unwrap();
+        assert_eq!(custom_caller["success"], true);
+        assert_eq!(custom_caller["execution_result"]["outputs"][0].as_u64(), Some(11));
     }
 
     #[derive(serde::Deserialize)]
@@ -2935,7 +3231,7 @@ mod tests {
                     "id": "root",
                     "manifest": "[package]\nname = \"root\"\ntype = \"bin\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
                     "files": {
-                        "src/main.psy": "#[contract]\npub struct C {}\n#[contract::write_method]\nfn main() { assert_eq(1, 1, \"ok\"); }"
+                        "src/main.psy": "#[contract]\npub struct C {}\n#[contract::write_method]\npub fn main() { assert_eq(1, 1, \"ok\"); }"
                     },
                     "dependencies": { "dep": "dep" }
                 },
@@ -3015,11 +3311,6 @@ mod tests {
         let result: TestInterpretResult =
             serde_json::from_str(&interpret_project(&failing.to_string(), r#"{"inputs": []}"#)).unwrap();
         assert!(!result.success, "a failing assert must fail execution: {:?}", result.error);
-
-        // NOTE: a *runtime* assertion failure (e.g. `assert(q == 0)` with
-        // input 5) executes to Ok with a `failure` record inside
-        // execution_result — it does NOT take the executor error path, so it
-        // is deliberately not asserted as `success == false` here.
     }
 
     #[test]
@@ -3319,6 +3610,95 @@ mod tests {
             result.error.as_deref().unwrap_or_default().contains("generic arguments"),
             "unexpected error: {:?}",
             result.error
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn compile_dargo_project_auto_discovers_methods_and_preserves_contract_name() {
+        let project = serde_json::json!({
+            "root": "root",
+            "contract_name": "Vault",
+            "packages": [
+                {
+                    "id": "root",
+                    "manifest": "[package]\nname = \"root\"\ntype = \"bin\"\n",
+                    "files": {
+                        "src/main.psy": r#"
+#[contract]
+#[derive(Storage)]
+pub struct Vault {
+    pub balance: Felt,
+}
+
+impl VaultRef {
+    #[contract_method]
+    pub fn ping() -> Felt {
+        return 7;
+    }
+
+    #[contract_method]
+    pub fn pong() -> Felt {
+        return 9;
+    }
+}
+"#
+                    },
+                    "dependencies": {}
+                }
+            ]
+        });
+
+        let result = parse_result(&compile_dargo_project(&project.to_string()));
+        assert!(result.success, "expected auto-discovered dargo compile success, got {:?}", result.error);
+        let abi = result.abi.expect("ABI should be present");
+        assert_eq!(abi["contract"]["name"].as_str(), Some("Vault"));
+        let mut names: Vec<&str> = abi["contract"]["methods"]
+            .as_array()
+            .expect("methods array")
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["ping", "pong"]);
+    }
+
+    #[test]
+    #[serial]
+    fn deploy_contract_rejects_state_tree_height_above_protocol_limit() {
+        init_chain();
+        let alice: serde_json::Value = serde_json::from_str(&create_account("Alice")).unwrap();
+        let alice_id = alice["user_id"].as_u64().unwrap();
+
+        let source = r#"
+#[contract]
+#[derive(Storage)]
+pub struct Small {
+    pub x: Felt,
+}
+impl SmallRef {
+    #[contract_method]
+    pub fn get() -> Felt {
+        return 1;
+    }
+}
+"#;
+        let compiled = parse_result(&compile_source(source));
+        assert!(compiled.success, "expected compile success, got {:?}", compiled.error);
+
+        {
+            let mut guard = lock_last_compile();
+            let cached = guard.as_mut().expect("cached compile");
+            cached.state_tree_height = u16::from(MAX_CONTRACT_STATE_TREE_HEIGHT) + 1;
+        }
+
+        let deploy: serde_json::Value = serde_json::from_str(&deploy_contract(alice_id)).unwrap();
+        assert_eq!(deploy["success"].as_bool(), Some(false));
+        assert!(
+            deploy["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("state_tree_height") && msg.contains("32")),
+            "unexpected deploy error: {deploy}"
         );
     }
 }
