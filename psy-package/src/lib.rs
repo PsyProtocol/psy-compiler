@@ -29,6 +29,7 @@ pub mod manifest {
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use serde::Deserialize;
@@ -60,12 +61,7 @@ impl PackageConfig {
             });
         };
 
-        if std::env::var("DARGO_STD_PATH").is_err() {
-            let std_path = resolve_std_path()?;
-            unsafe {
-                std::env::set_var("DARGO_STD_PATH", std_path);
-            }
-        }
+        let _ = resolve_std_path()?;
 
         let mut dependencies: BTreeMap<crate::package::CrateName, crate::package::Dependency> = BTreeMap::new();
         for (name, dep_config) in self.dependencies.iter() {
@@ -89,8 +85,7 @@ impl PackageConfig {
         };
 
         let entry_path = if let Some(entry_path) = &self.package.entry {
-            let custom_entry_path = root_dir.join(entry_path);
-            custom_entry_path
+            resolve_contained_path(root_dir, entry_path, root_dir.join("Dargo.toml"))?
         } else {
             let default_entry_path = match package_type {
                 crate::package::PackageType::Library => root_dir.join("src").join("lib").with_extension(FILE_EXTENSION),
@@ -124,13 +119,19 @@ impl PackageConfig {
 /// 2. Search relative paths from current file location (using file!() macro)
 /// 3. Search relative paths from CARGO_MANIFEST_DIR
 /// 4. As a last resort, try to clone from git
-fn resolve_std_path() -> Result<PathBuf, ManifestError> {
+pub fn resolve_std_path() -> Result<PathBuf, ManifestError> {
+    static RESOLVED_STD_PATH: OnceLock<PathBuf> = OnceLock::new();
+
     // 1. Check environment variable first
     if let Ok(std_path) = std::env::var("DARGO_STD_PATH") {
         let path = PathBuf::from(std_path);
         if path.exists() {
             return Ok(path);
         }
+    }
+
+    if let Some(cached) = RESOLVED_STD_PATH.get() {
+        return Ok(cached.clone());
     }
 
     // 2. Try to find std.psy relative to current source file
@@ -140,6 +141,7 @@ fn resolve_std_path() -> Result<PathBuf, ManifestError> {
         let std_path = package_dir.join("psy-std/std.psy");
         if std_path.exists() {
             if let Ok(canonical) = std_path.canonicalize() {
+                let _ = RESOLVED_STD_PATH.set(canonical.clone());
                 return Ok(canonical);
             }
         }
@@ -159,6 +161,7 @@ fn resolve_std_path() -> Result<PathBuf, ManifestError> {
             let std_path = PathBuf::from(&cargo_dir).join(candidate);
             if std_path.exists() {
                 if let Ok(canonical) = std_path.canonicalize() {
+                    let _ = RESOLVED_STD_PATH.set(canonical.clone());
                     return Ok(canonical);
                 }
             }
@@ -167,7 +170,9 @@ fn resolve_std_path() -> Result<PathBuf, ManifestError> {
 
     // 4. Last resort: try to clone from git
     eprintln!("[Psy] Could not find psy-std locally, attempting to clone from git...");
-    try_clone_std("main")
+    let cloned = try_clone_std("main")?;
+    let _ = RESOLVED_STD_PATH.set(cloned.clone());
+    Ok(cloned)
 }
 
 pub fn try_clone_std(tag: &str) -> Result<PathBuf, ManifestError> {
@@ -208,20 +213,51 @@ enum DependencyConfig {
     Path { path: String },
 }
 
+fn resolve_contained_path(root_dir: &Path, candidate: &Path, toml: PathBuf) -> Result<PathBuf, ManifestError> {
+    if candidate.is_absolute() {
+        return Err(ManifestError::InvalidDirectory {
+            toml,
+            directory: candidate.to_path_buf(),
+        });
+    }
+    let canon_root = root_dir.canonicalize().unwrap_or_else(|_| root_dir.normalize());
+    let lexical = canon_root.join(candidate).normalize();
+    if !lexical.starts_with(&canon_root) {
+        return Err(ManifestError::InvalidDirectory {
+            toml,
+            directory: candidate.to_path_buf(),
+        });
+    }
+    let mut existing = lexical.as_path();
+    while existing.symlink_metadata().is_err() {
+        let Some(parent) = existing.parent() else {
+            return Err(ManifestError::InvalidDirectory {
+                toml,
+                directory: candidate.to_path_buf(),
+            });
+        };
+        existing = parent;
+    }
+    let canon_existing = existing.canonicalize().map_err(|_| ManifestError::InvalidDirectory {
+        toml: toml.clone(),
+        directory: candidate.to_path_buf(),
+    })?;
+    if !canon_existing.starts_with(&canon_root) {
+        return Err(ManifestError::InvalidDirectory {
+            toml,
+            directory: candidate.to_path_buf(),
+        });
+    }
+    Ok(lexical)
+}
+
 impl DependencyConfig {
     fn resolve_to_dependency(&self, pkg_root: &Path, processed: &mut Vec<PathBuf>) -> Result<crate::package::Dependency, ManifestError> {
         let dep = match self {
             Self::Github { git, tag, directory } => {
                 let dir_path = clone_git_repo(git, tag).map_err(ManifestError::GitError)?;
                 let project_path = if let Some(directory) = directory {
-                    let internal_path = dir_path.join(directory).normalize();
-                    if !internal_path.starts_with(&dir_path) {
-                        return Err(ManifestError::InvalidDirectory {
-                            toml: pkg_root.join("Dargo.toml"),
-                            directory: directory.into(),
-                        });
-                    }
-                    internal_path
+                    resolve_contained_path(&dir_path, Path::new(directory), pkg_root.join("Dargo.toml"))?
                 } else {
                     dir_path
                 };
@@ -423,6 +459,7 @@ mod dependency_cycle_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn std_path_falls_back_to_workspace_checkout_when_env_missing_or_stale() {
         let saved = std::env::var("DARGO_STD_PATH").ok();
 
@@ -436,10 +473,11 @@ mod dependency_cycle_tests {
         let resolved = resolve_std_path().expect("workspace checkout contains psy-std");
         assert!(resolved.is_file());
 
-        // Manifest resolution seeds the env var from the same fallback.
+        // Manifest resolution uses the cached fallback without mutating process env.
         let temp = tempfile::tempdir().unwrap();
         let manifest = write_plain_manifest(temp.path(), "[package]\nname = \"root\"\ntype = \"lib\"\n");
         resolve_workspace_from_toml(&manifest).expect("manifest resolves without the env var");
+        assert!(std::env::var_os("DARGO_STD_PATH").is_none());
 
         match saved {
             Some(value) => unsafe { std::env::set_var("DARGO_STD_PATH", value) },
@@ -557,6 +595,87 @@ mod dependency_cycle_tests {
             resolve_workspace_from_toml(&missing_dependency).unwrap_err(),
             ManifestError::ReadFailed(path) if path.ends_with("missing/Dargo.toml")
         ));
+    }
+
+    #[test]
+    fn rejects_entry_escaping_package_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let pkg = temp.path().join("pkg");
+        for bad_entry in ["../outside.psy", "/etc/passwd"] {
+            let manifest = write_plain_manifest(
+                &pkg,
+                &format!("[package]\nname = \"pkg\"\ntype = \"lib\"\nentry = \"{bad_entry}\"\n"),
+            );
+            assert!(
+                matches!(resolve_workspace_from_toml(&manifest), Err(ManifestError::InvalidDirectory { .. })),
+                "entry {bad_entry} must be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_escape_for_entry_and_remote_directory() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        let pkg = temp.path().join("pkg");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(outside.join("secret.psy"), "").unwrap();
+        symlink(&outside, pkg.join("escape_link")).unwrap();
+
+        let manifest = write_plain_manifest(
+            &pkg,
+            "[package]\nname = \"pkg\"\ntype = \"lib\"\nentry = \"escape_link/secret.psy\"\n",
+        );
+        assert!(matches!(
+            resolve_workspace_from_toml(&manifest),
+            Err(ManifestError::InvalidDirectory { .. })
+        ));
+
+        let escaped = resolve_contained_path(&pkg, Path::new("escape_link"), pkg.join("Dargo.toml"));
+        assert!(matches!(escaped, Err(ManifestError::InvalidDirectory { .. })));
+
+        symlink(temp.path().join("dangling_target"), pkg.join("dangling_link")).unwrap();
+        let dangling = resolve_contained_path(&pkg, Path::new("dangling_link/main.psy"), pkg.join("Dargo.toml"));
+        assert!(matches!(dangling, Err(ManifestError::InvalidDirectory { .. })));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn rejects_symlink_escape_through_remote_dependency_directory() {
+        use std::os::unix::fs::symlink;
+
+        let saved_home = std::env::var("HOME").ok();
+        let temp = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("HOME", temp.path()) };
+
+        let outside = temp.path().join("outside_dep");
+        let _ = write_plain_manifest(&outside, "[package]\nname = \"outside_dep\"\ntype = \"lib\"\n");
+
+        let cached_repo = temp.path().join("dargo/github.com/PsyProtocol/demo-repo.git/v1");
+        std::fs::create_dir_all(&cached_repo).unwrap();
+        symlink(&outside, cached_repo.join("escape_dir")).unwrap();
+
+        let root = temp.path().join("root");
+        let manifest = write_plain_manifest(
+            &root,
+            "[package]\nname = \"root\"\ntype = \"lib\"\n[dependencies]\ndep = { git = \"https://github.com/PsyProtocol/demo-repo.git\", tag = \"v1\", directory = \"escape_dir\" }\n",
+        );
+        let result = resolve_workspace_from_toml(&manifest);
+
+        match saved_home {
+            Some(home) => unsafe { std::env::set_var("HOME", home) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+
+        assert!(
+            matches!(result, Err(ManifestError::InvalidDirectory { .. })),
+            "symlinked remote dependency directory must be rejected: {result:?}"
+        );
     }
 }
 

@@ -1,23 +1,34 @@
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use crate::TAG_LATEST;
 
 pub(crate) fn clone_git_repo(url: &str, tag: &str) -> Result<PathBuf, String> {
     use std::process::Command;
 
-    let loc = git_dep_location_from_url(url, tag);
+    let loc = git_dep_location_from_url(url, tag)?;
     if loc.exists() {
         return Ok(loc);
     }
 
     let mut cmd = Command::new("git");
-    cmd.arg("-c").arg("advice.detachedHead=false").arg("clone").arg("--depth").arg("1");
+    cmd.arg("-c")
+        .arg("advice.detachedHead=false")
+        .arg("-c")
+        .arg("protocol.ext.allow=never")
+        .arg("clone")
+        .arg("--depth")
+        .arg("1");
 
     if tag != TAG_LATEST {
         cmd.arg("--branch").arg(tag);
     }
 
-    let status = cmd.arg(url).arg(&loc).status().map_err(|e| format!("Failed to run git: {}", e))?;
+    let status = cmd
+        .arg("--")
+        .arg(url)
+        .arg(&loc)
+        .status()
+        .map_err(|e| format!("Failed to run git: {}", e))?;
 
     if !status.success() {
         return Err(format!("Git clone failed with status: {:?}", status));
@@ -26,47 +37,101 @@ pub(crate) fn clone_git_repo(url: &str, tag: &str) -> Result<PathBuf, String> {
     Ok(loc)
 }
 
-/// Target directory to download dependencies into, e.g.
-/// `$HOME/dargo/github.com/PsyProtocol/psy-bigint/v0.1.17`
-fn git_dep_location(base: &url::Url, tag: &str) -> PathBuf {
-    let folder_name = resolve_folder_name(base, tag);
-
-    dargo_crates().join(folder_name)
+fn validate_git_tag(tag: &str) -> Result<(), String> {
+    if tag.is_empty()
+        || tag.starts_with('-')
+        || tag.contains('\\')
+        || tag.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("Invalid git tag: {tag:?}"));
+    }
+    Ok(())
 }
 
-fn git_dep_location_from_url(url: &str, tag: &str) -> PathBuf {
-    match url::Url::parse(url) {
-        Ok(base_url) => {
-            // Directly parse https Git address, construct url::Url
-            git_dep_location(&base_url, tag)
+fn parse_safe_git_url(url: &str) -> Result<url::Url, String> {
+    if url.is_empty()
+        || url.starts_with('-')
+        || url.contains('\\')
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("Invalid git URL: {url:?}"));
+    }
+    if let Ok(parsed) = url::Url::parse(url) {
+        if !matches!(parsed.scheme(), "https" | "http" | "ssh" | "git") {
+            return Err(format!("Unsupported git URL scheme: {}", parsed.scheme()));
         }
-        Err(_) => {
-            let ssh_placeholder_url = format!("ssh://{}", url.replace(':', "/")); // -> ssh://git@github.com/user/repo.git
+        if parsed.host_str().is_none_or(|h| h.is_empty() || h.starts_with('-')) {
+            return Err(format!("Git URL missing valid host: {url:?}"));
+        }
+        return Ok(parsed);
+    }
+    if url.contains("://") {
+        return Err(format!("Invalid git URL: {url:?}"));
+    }
+    let Some((authority, repo_path)) = url.split_once(':') else {
+        return Err(format!("Invalid git URL: {url:?}"));
+    };
+    if authority.is_empty()
+        || repo_path.is_empty()
+        || repo_path.contains(':')
+        || repo_path.starts_with('/')
+        || repo_path.starts_with('-')
+    {
+        return Err(format!("Invalid git SSH URL: {url:?}"));
+    }
+    let parsed = url::Url::parse(&format!("ssh://{authority}/{repo_path}"))
+        .map_err(|err| format!("Invalid git SSH URL {url:?}: {err}"))?;
+    if parsed.host_str().is_none_or(|h| h.is_empty() || h.starts_with('-')) {
+        return Err(format!("Git URL missing valid host: {url:?}"));
+    }
+    Ok(parsed)
+}
 
-            match url::Url::parse(&ssh_placeholder_url) {
-                Ok(base_url) => git_dep_location(&base_url, tag),
-                Err(err) => {
-                    eprintln!("Failed to parse URL: url = {:?}, err = {:?}", url, err);
-                    let hash = format!("{:x}", md5::compute(url));
-                    dargo_crates().join(format!("ssh-{}-{}", hash, tag))
-                }
-            }
+fn git_dep_location_from_url(url: &str, tag: &str) -> Result<PathBuf, String> {
+    let base_url = parse_safe_git_url(url)?;
+    Ok(dargo_crates()?.join(resolve_folder_name(&base_url, tag)?))
+}
+
+fn push_safe_segment(folder: &mut PathBuf, segment: &str, label: &str) -> Result<(), String> {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.contains('/')
+        || segment.contains('\\')
+        || segment.chars().any(char::is_control)
+    {
+        return Err(format!("Invalid {label} segment: {segment:?}"));
+    }
+    let mut components = Path::new(segment).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(part)), None) => {
+            folder.push(part);
+            Ok(())
         }
+        _ => Err(format!("Invalid {label} segment: {segment:?}")),
     }
 }
-/// Creates a unique folder name for a GitHub repo
-/// by using its URL and tag
-fn resolve_folder_name(base: &url::Url, tag: &str) -> String {
-    let mut folder = PathBuf::from("");
-    for part in [base.domain().unwrap(), base.path(), tag] {
-        folder.push(part.trim_start_matches('/'));
+
+fn resolve_folder_name(base: &url::Url, tag: &str) -> Result<String, String> {
+    validate_git_tag(tag)?;
+    let host = base
+        .host_str()
+        .ok_or_else(|| format!("Git URL missing host: {base}"))?;
+    let mut folder = PathBuf::new();
+    push_safe_segment(&mut folder, host, "host")?;
+    for segment in base.path().split('/').filter(|s| !s.is_empty()) {
+        push_safe_segment(&mut folder, segment, "path")?;
     }
-    folder.to_string_lossy().into_owned()
+    for segment in tag.split('/') {
+        push_safe_segment(&mut folder, segment, "tag")?;
+    }
+    Ok(folder.to_string_lossy().into_owned())
 }
 
-/// Path to the `dargo` directory under `$HOME`.
-fn dargo_crates() -> PathBuf {
-    dirs::home_dir().unwrap().join("dargo")
+fn dargo_crates() -> Result<PathBuf, String> {
+    dirs::home_dir()
+        .map(|home| home.join("dargo"))
+        .ok_or_else(|| "HOME directory is not set".to_string())
 }
 
 #[cfg(test)]
@@ -75,7 +140,7 @@ mod tests {
 
     use url::Url;
 
-    use super::{clone_git_repo, dargo_crates, git_dep_location, git_dep_location_from_url, resolve_folder_name};
+    use super::{clone_git_repo, dargo_crates, git_dep_location_from_url, resolve_folder_name};
 
     #[test]
     #[serial_test::serial]
@@ -89,7 +154,7 @@ mod tests {
         unsafe { std::env::set_var("PATH", "") };
 
         let url = "https://github.com/PsyProtocol/psy-bigint.git";
-        let loc = git_dep_location_from_url(url, "v0.1.17");
+        let loc = git_dep_location_from_url(url, "v0.1.17").unwrap();
         std::fs::create_dir_all(&loc).unwrap();
         assert_eq!(clone_git_repo(url, "v0.1.17"), Ok(loc));
 
@@ -110,39 +175,72 @@ mod tests {
     fn test_resolve_folder_name() {
         let test_fixture = |url: &str| {
             let tag = "v0.1.17";
-            let dir = resolve_folder_name(&Url::parse(url).unwrap(), tag);
+            let dir = resolve_folder_name(&Url::parse(url).unwrap(), tag).unwrap();
             assert_eq!(dir, "github.com/PsyProtocol/psy-bigint/v0.1.17");
         };
         test_fixture("https://github.com/PsyProtocol/psy-bigint/");
         test_fixture("https://github.com/PsyProtocol/psy-bigint");
+        let ip_dir = resolve_folder_name(&Url::parse("http://127.0.0.1/org/repo.git").unwrap(), "main").unwrap();
+        assert_eq!(ip_dir, "127.0.0.1/org/repo.git/main");
     }
 
     #[test]
     fn dependency_locations_support_https_ssh_and_malformed_urls() {
-        let https = git_dep_location_from_url("https://github.com/PsyProtocol/psy-bigint.git", "main");
+        let https = git_dep_location_from_url("https://github.com/PsyProtocol/psy-bigint.git", "main").unwrap();
         assert_eq!(
             https,
-            dargo_crates().join("github.com/PsyProtocol/psy-bigint.git/main")
+            dargo_crates().unwrap().join("github.com/PsyProtocol/psy-bigint.git/main")
         );
 
-        let ssh = git_dep_location_from_url("git@github.com:PsyProtocol/psy-bigint.git", "v1");
+        let ssh = git_dep_location_from_url("git@github.com:PsyProtocol/psy-bigint.git", "v1").unwrap();
         assert_eq!(
             ssh,
-            dargo_crates().join("github.com/PsyProtocol/psy-bigint.git/v1")
+            dargo_crates().unwrap().join("github.com/PsyProtocol/psy-bigint.git/v1")
         );
 
         let malformed = git_dep_location_from_url("not a valid url %", "tag");
-        assert_eq!(malformed.parent(), Some(dargo_crates().as_path()));
-        assert!(malformed.file_name().unwrap().to_string_lossy().starts_with("ssh-"));
-        assert!(malformed.file_name().unwrap().to_string_lossy().ends_with("-tag"));
+        assert!(malformed.is_err(), "malformed git URL must be rejected: {malformed:?}");
+    }
+
+    #[test]
+    fn rejects_flag_injection_unsafe_schemes_and_path_traversal() {
+        for bad_url in [
+            "--upload-pack=touch /tmp/pwned",
+            "-c core.sshCommand=id",
+            "file:///etc/passwd",
+            "ext::sh -c id",
+            "https://-evil.example/org/repo.git",
+            "git@github.com:-org/repo.git",
+        ] {
+            assert!(
+                git_dep_location_from_url(bad_url, "main").is_err(),
+                "unsafe git URL must be rejected by URL validation before spawn: {bad_url}"
+            );
+            assert!(
+                clone_git_repo(bad_url, "main").is_err(),
+                "unsafe git URL must be rejected before spawn: {bad_url}"
+            );
+        }
+
+        for bad_tag in ["", "-main", "--upload-pack=id", "../escape", "v1/../../escape", "a\\b", "v1 bad"] {
+            assert!(
+                git_dep_location_from_url("https://github.com/PsyProtocol/psy-bigint.git", bad_tag).is_err(),
+                "unsafe git tag must be rejected: {bad_tag:?}"
+            );
+        }
+
+        let nested_tag = git_dep_location_from_url("https://github.com/PsyProtocol/psy-bigint.git", "release/v1").unwrap();
+        assert_eq!(
+            nested_tag,
+            dargo_crates().unwrap().join("github.com/PsyProtocol/psy-bigint.git/release/v1")
+        );
     }
 
     #[test]
     fn dependency_location_uses_domain_path_and_tag() {
-        let url = Url::parse("https://example.test/org/repository").unwrap();
         assert_eq!(
-            git_dep_location(&url, "release"),
-            dargo_crates().join(PathBuf::from("example.test/org/repository/release"))
+            git_dep_location_from_url("https://example.test/org/repository", "release").unwrap(),
+            dargo_crates().unwrap().join(PathBuf::from("example.test/org/repository/release"))
         );
     }
 }
