@@ -104,10 +104,8 @@ struct ShieldClaimPublicInputsPreimage {
 #[derive(Storage)]
 pub struct ETHTokenContract {
     pub balance: Felt,
-    // Slot 1 was `reserved_1`; it now records `checkpoint_id + 1` of the user's
-    // most recent withdrawal (`0` = never withdrew) for the per-user cooldown.
-    // Offset must stay 1.
-    pub last_withdrawal_checkpoint: Felt,
+    // Reserved to preserve the deployed storage layout. Offset must stay 1.
+    pub reserved_1: Felt,
     // Reserved to preserve the deployed storage layout.
     pub reserved_2: Felt,
     pub other_user_info: [OtherUserInfo; 4294967296],
@@ -130,8 +128,6 @@ impl ETHTokenContractRef {
     fn felt_to_be_wire_u256(x: Felt) -> u256 {
         u256_from_le_words(u256_to_be_words(x as u256))
     }
-    fn psy_token_contract_id() -> Felt { 0 }
-    fn usdt_token_contract_id() -> Felt { 4 }
     fn protocol_config_contract_id() -> Felt { 1 }
     // Dense registration 17 under UserIdBitsStrategy5 (heights 12/20/1).
     fn governance_user_id() -> Felt { 1114112 }
@@ -182,12 +178,11 @@ impl ETHTokenContractRef {
             Self::protocol_config_contract_id(),
             Self::governance_user_id(),
         ));
-        let current_checkpoint = get_checkpoint_id();
         let asset_id = get_contract_id();
+        assert(config.read_global_pause() == 0, "withdrawals are globally paused");
         let asset = config.read_asset(asset_id);
         assert(asset[1] == 1, "asset is not configured or withdrawals are paused");
         let withdrawal_limit = asset[2];
-        let cooldown = asset[3];
         assert(amount_felt <= withdrawal_limit, "amount exceeds per-withdrawal limit");
 
         // The approved route both enables the chain and fixes the L1 token
@@ -199,37 +194,6 @@ impl ETHTokenContractRef {
         );
         assert(token_address == approved_token, "l1 token address does not match governance mapping");
 
-        // The cooldown spans all bridgeable tokens (PSY/USDT/ETH) so alternating
-        // withdrawals across assets cannot bypass it.
-        let own_last_withdrawal = c.last_withdrawal_checkpoint.get();
-        let psy_last_withdrawal: Felt = Felt::read(
-            get_contract_state_tree_height(Self::psy_token_contract_id()),
-            get_user_id(),
-            Self::psy_token_contract_id(),
-            1
-        );
-        let usdt_last_withdrawal: Felt = Felt::read(
-            get_contract_state_tree_height(Self::usdt_token_contract_id()),
-            get_user_id(),
-            Self::usdt_token_contract_id(),
-            1
-        );
-        let mut last_withdrawal = own_last_withdrawal;
-        if psy_last_withdrawal > last_withdrawal {
-            last_withdrawal = psy_last_withdrawal;
-        };
-        if usdt_last_withdrawal > last_withdrawal {
-            last_withdrawal = usdt_last_withdrawal;
-        };
-        // Stored as `checkpoint + 1` so `0` unambiguously means "never withdrew"
-        // and checkpoint `0` withdrawals still enforce cooldown (#557).
-        if last_withdrawal != 0 {
-            assert(
-                current_checkpoint + 1 >= last_withdrawal + cooldown,
-                "withdrawal cooldown active",
-            );
-        };
-
         let current_balance = c.balance.get();
         assert(current_balance >= amount_felt, "insufficient balance");
 
@@ -237,7 +201,6 @@ impl ETHTokenContractRef {
         assert(!c.state_map.contains_ns(6, record_key), "nonce already used for withdrawal");
 
         c.balance = current_balance - amount_felt;
-        c.last_withdrawal_checkpoint = current_checkpoint + 1;
 
         let sender_user_id = get_user_id();
         let amount_limbs = u256_to_le_words(amount);

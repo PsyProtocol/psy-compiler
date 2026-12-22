@@ -28,11 +28,13 @@
         "get_asset",
         "get_route",
         "get_schedule",
+        "get_global_pause",
         "schedule",
         "cancel",
         "set_multisig",
         "set_asset",
-        "set_route"
+        "set_route",
+        "set_global_pause"
       ]
     },
     {
@@ -42,7 +44,6 @@
       "method_names": [
         "get_root",
         "get_chain_root",
-        "is_known_root_hash",
         "is_known_root",
         "set_chain_root",
         "append_leaf",

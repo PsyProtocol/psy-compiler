@@ -137,15 +137,21 @@ mod tests {
                 1 => "set_multisig",
                 2 => "set_asset",
                 3 => "set_route",
+                4 => "set_global_pause",
                 _ => unreachable!(),
             };
             let preimage = [&[0x50535943, GOVERNANCE_USER_ID, 1][..], &GOVERNANCE_KEY, &[tag, slot], ids, old, new, &SALT].concat();
             Self { method, args: [&[slot][..], ids, params, &SALT].concat(), hash: poseidon(&preimage) }
         }
 
+        fn global_pause(slot: u64, old_paused: bool, new_paused: bool) -> Self {
+            Self::new(slot, 4, &[], &[u64::from(old_paused)], &[u64::from(new_paused)], &[u64::from(new_paused)])
+        }
+
         fn asset(slot: u64, id: u64, old: [u64; 4], new: [u64; 4]) -> Self {
-            let [authority, status, limit, cooldown] = new;
-            Self::new(slot, 2, &[id], &old, &new, &[authority, status - 1, limit, cooldown])
+            let [authority, status, limit, tail] = new;
+            assert_eq!(tail, 0);
+            Self::new(slot, 2, &[id], &old, &new, &[authority, status - 1, limit])
         }
 
         fn route(slot: u64, id: u64, chain: u64, old_enabled: bool, old: [u64; 8], new_enabled: bool, new: [u64; 8]) -> Self {
@@ -183,14 +189,16 @@ mod tests {
     #[test]
     fn protocol_config_independent_slots_cancel_overwrite_reuse_and_height_zero() {
         let mut state = InMemoryStateBackend::new();
-        let first = Change::asset(0, 0, [0; 4], [1, 1, 100, 5]);
-        let second = Change::asset(63, 4, [0; 4], [0, 1, 200, 3]);
+        let first = Change::asset(0, 0, [0; 4], [1, 1, 100, 0]);
+        let second = Change::asset(63, 4, [0; 4], [0, 1, 200, 0]);
         rejected(&state, 0, "schedule", &[64, 1, 2, 3, 4, 0]);
         rejected(&state, 0, "get_schedule", &[64]);
-        let replacement = Change::asset(0, 0, [0; 4], [1, 1, 300, 6]);
+        let replacement = Change::asset(0, 0, [0; 4], [1, 1, 300, 0]);
         rejected(&state, 0, "schedule", &[0; 6]);
         rejected(&state, 1, "schedule", &first.schedule_args(0));
-        assert!(!exec_protocol_config(&state, 42, 0, "schedule", &first.schedule_args(0)).0);
+        assert!(!exec_protocol_config(&state, 42, 0, "get_asset", &[0]).0);
+        assert!(!exec_protocol_config(&state, 42, 0, "set_asset", &first.args).0);
+        assert!(!exec_protocol_config(&state, 42, 0, "get_global_pause", &[]).0);
         first.schedule(&mut state, 0, 0);
         second.schedule(&mut state, 0, 10);
         rejected(&state, 0, "schedule", &replacement.schedule_args(1));
@@ -199,20 +207,20 @@ mod tests {
         assert_eq!(config(&mut state, 0, "get_schedule", &[0]), [0; 8]);
         rejected(&state, 0, first.method, &first.args);
         replacement.apply(&mut state, 0);
-        assert_eq!(config(&mut state, 0, "get_asset", &[0]), [1, 1, 300, 6]);
+        assert_eq!(config(&mut state, 0, "get_asset", &[0]), [1, 1, 300, 0]);
         rejected(&state, 9, second.method, &second.args);
         assert_eq!(config(&mut state, 10, "get_asset", &[4]), [0; 4]);
         second.execute(&mut state, 10);
-        assert_eq!(config(&mut state, 10, "get_asset", &[4]), [0, 1, 200, 3]);
+        assert_eq!(config(&mut state, 10, "get_asset", &[4]), [0, 1, 200, 0]);
         rejected(&state, 10, second.method, &second.args);
-        Change::asset(63, 4, [0, 1, 200, 3], [0, 2, 200, 3]).apply(&mut state, 10);
+        Change::asset(63, 4, [0, 1, 200, 0], [0, 2, 200, 0]).apply(&mut state, 10);
     }
 
     #[test]
     fn protocol_config_binds_salt_params_and_old_storage() {
         let mut state = InMemoryStateBackend::new();
-        let a = Change::asset(2, 4, [0; 4], [1, 1, 100, 2]);
-        let b = Change::asset(3, 4, [0; 4], [1, 1, 200, 2]);
+        let a = Change::asset(2, 4, [0; 4], [1, 1, 100, 0]);
+        let b = Change::asset(3, 4, [0; 4], [1, 1, 200, 0]);
         a.schedule(&mut state, 1, 2);
         b.schedule(&mut state, 1, 2);
         for i in 1..a.args.len() {
@@ -222,7 +230,7 @@ mod tests {
         }
         a.execute(&mut state, 2);
         rejected(&state, 2, b.method, &b.args);
-        assert_eq!(config(&mut state, 2, "get_asset", &[4]), [1, 1, 100, 2]);
+        assert_eq!(config(&mut state, 2, "get_asset", &[4]), [1, 1, 100, 0]);
         config(&mut state, 2, "cancel", &b.schedule_args(2)[..5]);
     }
 
@@ -266,6 +274,35 @@ mod tests {
         rejected(&fork, 1, conflict.method, &conflict.args);
         change(&policy, &smaller).apply(&mut state, 1);
         assert_eq!(config(&mut state, 1, "get_multisig", &[1]), smaller);
+
+        // Non-governance multisig accounts manage their own group policy without touching governance storage.
+        let bridge_user_id = 524_288u64;
+        let mut bridge_policy = [0u64; 36];
+        bridge_policy[..4].copy_from_slice(&[1, 1, 0, 0]);
+        bridge_policy[4..8].copy_from_slice(&[9, 8, 7, 6]);
+        let bridge_fields = [
+            &[0x50535943, bridge_user_id, 1][..],
+            &GOVERNANCE_KEY,
+            &[1, 0, 1],
+            &[0; 36],
+            &bridge_policy,
+            &SALT,
+        ].concat();
+        let bridge_op = poseidon(&bridge_fields);
+        let bridge_schedule_args = [&[0u64][..], &bridge_op[..], &[2u64][..]].concat();
+        let (ok, _, _, next) = exec_protocol_config(&state, bridge_user_id, 2, "schedule", &bridge_schedule_args);
+        assert!(ok);
+        state = next;
+        let mut bridge_set_args = vec![0u64, 1, 1, 1];
+        bridge_set_args.extend_from_slice(&bridge_policy[4..]);
+        bridge_set_args.extend_from_slice(&SALT);
+        let (ok, _, _, next) = exec_protocol_config(&state, bridge_user_id, 2, "set_multisig", &bridge_set_args);
+        assert!(ok);
+        state = next;
+        let (ok, out, _, _) = exec_protocol_config(&state, bridge_user_id, 2, "get_multisig", &[1]);
+        assert!(ok && out == bridge_policy);
+        assert_eq!(config(&mut state, 2, "get_multisig", &[1]), smaller);
+        assert!(!exec_protocol_config(&state, bridge_user_id, 2, "set_global_pause", &[0, 1, 0, 0, 0, 0]).0);
     }
 
     const MAX_ADDRESS: [u64; 8] = [0, 0, 0, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff];
@@ -313,15 +350,18 @@ mod tests {
             [
                 "cancel",
                 "get_asset",
+                "get_global_pause",
                 "get_multisig",
                 "get_route",
                 "get_schedule",
                 "schedule",
                 "set_asset",
+                "set_global_pause",
                 "set_multisig",
                 "set_route",
             ]
         );
+        assert_eq!(abi["contract"]["state"].as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -468,27 +508,28 @@ mod tests {
     }
 
     #[test]
-    fn token_and_usdt_cp0_withdrawal_enforces_cooldown_and_usdt_omits_mint() {
+    fn consecutive_withdrawals_succeed_without_cooldown_while_limit_and_nonce_enforce() {
         assert!(get_precompiled_contract_function_by_name("usdt_token", "mint").is_none());
 
         const WITHDRAWER_ID: u64 = 42;
         const TOKEN_CID: u64 = 0;
         const USDT_CID: u64 = 4;
+        const ETH_CID: u64 = 6;
         const PSY_L1_ADDR: [u64; 8] = [0, 0, 0, 1, 2, 3, 4, 5];
         const USDT_L1_ADDR: [u64; 8] = [0, 0, 0, 6, 7, 8, 9, 10];
+        const NATIVE_ETH_ADDR: [u64; 8] = [0; 8];
         const RECIPIENT: [u64; 8] = [0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
 
         let mut state = InMemoryStateBackend::new();
-        state.set_slot(WITHDRAWER_ID, TOKEN_CID, 0, 500);
-        state.set_slot(WITHDRAWER_ID, USDT_CID, 0, 500);
-
-        for (id, address) in [(TOKEN_CID, PSY_L1_ADDR), (USDT_CID, USDT_L1_ADDR)] {
-            Change::asset(0, id, [0; 4], [1, 1, 1_000, 5]).apply(&mut state, 0);
+        const SENTINEL_SLOT_1: u64 = 999;
+        for (id, address) in [(TOKEN_CID, PSY_L1_ADDR), (USDT_CID, USDT_L1_ADDR), (ETH_CID, NATIVE_ETH_ADDR)] {
+            state.set_slot(WITHDRAWER_ID, id, 0, 500);
+            state.set_slot(WITHDRAWER_ID, id, 1, SENTINEL_SLOT_1);
+            Change::asset(0, id, [0; 4], [1, 1, 100, 0]).apply(&mut state, 0);
             Change::route(0, id, 0, false, [0; 8], true, address).apply(&mut state, 0);
         }
-        let mut zero_cd = state.clone();
 
-        let run_withdraw = |state: &InMemoryStateBackend, contract: &str, cid: u64, l1_addr: [u64; 8], cp: u64, nonce_lo: u64| -> (bool, Option<String>, InMemoryStateBackend) {
+        let run_withdraw = |state: &InMemoryStateBackend, contract: &str, cid: u64, l1_addr: [u64; 8], amount: u64, cp: u64, nonce_lo: u64| -> (bool, Option<String>, InMemoryStateBackend) {
             let ctx = ExecutionContext {
                 user_id: WITHDRAWER_ID,
                 contract_id: cid,
@@ -501,9 +542,9 @@ mod tests {
                 transaction_log: Vec::new(),
                 transaction_stack_hash: [0; 4],
             };
-            let mut inputs = vec![0]; // destination_chain_index = 0
+            let mut inputs = vec![0];
             inputs.extend_from_slice(&l1_addr);
-            inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 10]); // amount = 10
+            inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, amount]);
             inputs.extend_from_slice(&RECIPIENT);
             inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, nonce_lo]);
             let mut exec = VmExecutor::new(state.clone());
@@ -517,26 +558,29 @@ mod tests {
             (res.success, res.failure.map(|f| f.message), next)
         };
 
-        // First withdrawal at checkpoint 0 succeeds and records `0 + 1 = 1`.
-        let (ok0, err0, state) = run_withdraw(&state, "token", TOKEN_CID, PSY_L1_ADDR, 0, 1);
-        assert!(ok0, "first withdrawal at cp=0 must succeed: {err0:?}");
+        let mut nonce = 1u64;
+        for (contract, cid, addr) in [
+            ("token", TOKEN_CID, PSY_L1_ADDR),
+            ("usdt_token", USDT_CID, USDT_L1_ADDR),
+            ("eth_token", ETH_CID, NATIVE_ETH_ADDR),
+        ] {
+            let (ok1, err1, next) = run_withdraw(&state, contract, cid, addr, 40, 0, nonce);
+            assert!(ok1, "first {contract} withdrawal at cp=0 must succeed: {err1:?}");
+            let (ok2, err2, next) = run_withdraw(&next, contract, cid, addr, 60, 0, nonce + 1);
+            assert!(ok2, "second consecutive {contract} withdrawal with new nonce must succeed: {err2:?}");
+            assert_eq!(next.get_contract_slot(WITHDRAWER_ID, cid, 0).unwrap(), 400);
+            assert_eq!(next.get_contract_slot(WITHDRAWER_ID, cid, 1).unwrap(), SENTINEL_SLOT_1);
+            state = next;
+            nonce += 2;
+        }
 
-        // Second withdrawal at cp=0 or cp=4 must fail cooldown on both PSY and USDT (#557).
-        assert!(!run_withdraw(&state, "token", TOKEN_CID, PSY_L1_ADDR, 0, 2).0, "repeat cp=0 PSY withdraw must fail cooldown");
-        assert!(!run_withdraw(&state, "usdt_token", USDT_CID, USDT_L1_ADDR, 0, 3).0, "cross-token cp=0 USDT withdraw must fail cooldown");
-        assert!(!run_withdraw(&state, "usdt_token", USDT_CID, USDT_L1_ADDR, 4, 4).0, "cp=4 USDT withdraw before cooldown=5 must fail");
+        let (ok_limit, err_limit, _) = run_withdraw(&state, "token", TOKEN_CID, PSY_L1_ADDR, 101, 0, nonce);
+        assert!(!ok_limit);
+        assert_eq!(err_limit.as_deref(), Some("amount exceeds per-withdrawal limit"));
 
-        // At cp=5 (`5 + 1 >= 1 + 5`), USDT withdrawal succeeds and records `5 + 1 = 6`.
-        let (ok5, err5, state) = run_withdraw(&state, "usdt_token", USDT_CID, USDT_L1_ADDR, 5, 5);
-        assert!(ok5, "cp=5 USDT withdraw at cooldown boundary must succeed: {err5:?}");
-        assert!(!run_withdraw(&state, "token", TOKEN_CID, PSY_L1_ADDR, 9, 6).0, "cp=9 PSY withdraw before cp=10 must fail");
-        assert!(run_withdraw(&state, "token", TOKEN_CID, PSY_L1_ADDR, 10, 7).0, "cp=10 PSY withdraw must succeed");
-
-        // Zero cooldown allows immediate repeat even at checkpoint 0 (`0 + 1 >= 1 + 0`).
-        Change::asset(0, TOKEN_CID, [1, 1, 1_000, 5], [1, 1, 1_000, 0]).apply(&mut zero_cd, 0);
-        let (ok_z1, err_z1, zero_cd) = run_withdraw(&zero_cd, "token", TOKEN_CID, PSY_L1_ADDR, 0, 8);
-        assert!(ok_z1, "first cp=0 withdraw with cooldown=0 must succeed: {err_z1:?}");
-        assert!(run_withdraw(&zero_cd, "token", TOKEN_CID, PSY_L1_ADDR, 0, 9).0, "repeat cp=0 withdraw with cooldown=0 must succeed");
+        let (ok_replay, err_replay, _) = run_withdraw(&state, "token", TOKEN_CID, PSY_L1_ADDR, 10, 0, 1);
+        assert!(!ok_replay);
+        assert_eq!(err_replay.as_deref(), Some("nonce already used for withdrawal"));
     }
 
     #[test]
@@ -707,6 +751,30 @@ mod tests {
         assert!(!zero_res.success);
         assert_eq!(zero_res.failure.unwrap().message, "chain root cannot be zero");
 
+        // Non-canonical u256 roots (>= Goldilocks p in 64-bit limbs) remain accepted by set_chain_root.
+        let noncanonical_root = [1u64, u32::MAX as u64, u32::MAX as u64, u32::MAX as u64, 0, 0, 0, 0];
+        let mut noncanonical_inputs = vec![1u64, 41u64];
+        noncanonical_inputs.extend_from_slice(&noncanonical_root);
+        let mut vm = VmExecutor::new(state.clone());
+        let noncanonical_res = vm.execute(set_chain_root_fn, &bridge_ctx, &noncanonical_inputs).unwrap();
+        assert!(noncanonical_res.success, "set_chain_root must accept non-canonical u256 roots: {:?}", noncanonical_res.failure);
+
+        // append_leaf must reject non-canonical Goldilocks limbs that would alias mod p to zero.
+        let append_leaf_fn = get_precompiled_contract_function_by_name("deposit_tree", "append_leaf").unwrap();
+        let aliased_zero_leaf = [1u64, u32::MAX as u64, 0, 0, 0, 0, 0, 0];
+        let mut vm = VmExecutor::new(state.clone());
+        let aliased_res = vm.execute(append_leaf_fn, &bridge_ctx, &aliased_zero_leaf).unwrap();
+        assert!(!aliased_res.success, "append_leaf must reject non-canonical Goldilocks limb");
+        assert!(
+            aliased_res.failure.unwrap().message.contains("Goldilocks modulus"),
+            "expected Goldilocks modulus assertion"
+        );
+
+        let canonical_max_leaf = [0u64, u32::MAX as u64, 0, u32::MAX as u64, 0, u32::MAX as u64, 0, u32::MAX as u64];
+        let mut vm = VmExecutor::new(state.clone());
+        let max_res = vm.execute(append_leaf_fn, &bridge_ctx, &canonical_max_leaf).unwrap();
+        assert!(max_res.success, "append_leaf must accept canonical p-1 lanes: {:?}", max_res.failure);
+
         // batch_append_deposits_2 on chain 2 records only the final batch root (head advances by 1, not 2).
         let leaf1 = [0u64, 0, 0, 0, 0, 0, 2, 1];
         let leaf2 = [0u64, 0, 0, 0, 0, 0, 2, 2];
@@ -801,6 +869,283 @@ mod tests {
             assert_eq!(claim_error(name, cid, root_for(1)), "deposit root is not known");
             let known_msg = claim_error(name, cid, root_for(9));
             assert_ne!(known_msg, "deposit root is not known", "{name} must accept ring root #9");
+        }
+    }
+
+    #[test]
+    fn deposit_tree_set_chain_root_enforces_count_upper_bound_and_global_count_overflow() {
+        const BRIDGE_USER_ID: u64 = 524_288;
+        const DEPOSIT_CID: u64 = 2;
+        const GLOBAL_COUNT_SLOT: u64 = 65_800;
+        const MODULUS: u64 = 0xffff_ffff_0000_0001;
+        const MAX_CHAIN_COUNT: u64 = 1u64 << 32;
+
+        let bridge_ctx = ExecutionContext {
+            user_id: BRIDGE_USER_ID,
+            contract_id: DEPOSIT_CID,
+            caller_contract_id: DEPOSIT_CID,
+            checkpoint_id: 10,
+            nonce: 1,
+            start_session_user_balance: 0,
+            user_public_key_hash: [0; 4],
+            session_proof_tree_root: [0; 4],
+            transaction_log: vec![],
+            transaction_stack_hash: [0; 4],
+        };
+        let set_chain_root_fn = get_precompiled_contract_function_by_name("deposit_tree", "set_chain_root").unwrap();
+        let root_a: [u64; 8] = [0, 0, 0, 0, 0, 0, 7, 1];
+        let root_b: [u64; 8] = [0, 0, 0, 0, 0, 0, 7, 2];
+
+        let run_set = |state: &InMemoryStateBackend, chain: u64, total_count: u64, root: [u64; 8]| {
+            let mut inputs = vec![chain, total_count];
+            inputs.extend_from_slice(&root);
+            let mut vm = VmExecutor::new(state.clone());
+            let res = vm.execute(set_chain_root_fn, &bridge_ctx, &inputs).unwrap();
+            let next = if res.success { vm.apply_writes_to_state() } else { state.clone() };
+            (res.success, res.failure.map(|f| f.message), next)
+        };
+
+        let state = InMemoryStateBackend::new();
+        let (ok_full, err_full, _) = run_set(&state, 4, MAX_CHAIN_COUNT, root_a);
+        assert!(!ok_full, "total_count = 2^32 must be rejected");
+        assert_eq!(err_full.as_deref(), Some("deposit tree is full"));
+
+        let (ok_max, err_max, state) = run_set(&state, 4, MAX_CHAIN_COUNT - 1, root_a);
+        assert!(ok_max, "total_count = 2^32 - 1 must succeed: {err_max:?}");
+        assert_eq!(state.get_contract_slot(BRIDGE_USER_ID, DEPOSIT_CID, GLOBAL_COUNT_SLOT).unwrap(), MAX_CHAIN_COUNT - 1);
+
+        let (ok_retry, err_retry, _) = run_set(&state, 4, MAX_CHAIN_COUNT - 1, root_a);
+        assert!(ok_retry, "idempotent replay at 2^32 - 1 must succeed: {err_retry:?}");
+
+        let mut near_p = InMemoryStateBackend::new();
+        near_p.set_slot(BRIDGE_USER_ID, DEPOSIT_CID, GLOBAL_COUNT_SLOT, MODULUS - 3);
+        let (ok_wrap_zero, err_wrap_zero, _) = run_set(&near_p, 5, 3, root_b);
+        assert!(!ok_wrap_zero, "global_count wrap to 0 must be rejected");
+        assert_eq!(err_wrap_zero.as_deref(), Some("global count overflow"));
+
+        let (ok_wrap_past, err_wrap_past, _) = run_set(&near_p, 5, 5, root_b);
+        assert!(!ok_wrap_past, "global_count wrap past p must be rejected");
+        assert_eq!(err_wrap_past.as_deref(), Some("global count overflow"));
+
+        let (ok_fit, err_fit, near_p) = run_set(&near_p, 5, 2, root_b);
+        assert!(ok_fit, "global_count reaching p - 1 must succeed: {err_fit:?}");
+        assert_eq!(near_p.get_contract_slot(BRIDGE_USER_ID, DEPOSIT_CID, GLOBAL_COUNT_SLOT).unwrap(), MODULUS - 1);
+
+        let (ok_idempotent_at_max, err_idempotent_at_max, _) = run_set(&near_p, 5, 2, root_b);
+        assert!(ok_idempotent_at_max, "idempotent replay at global_count = p - 1 must succeed: {err_idempotent_at_max:?}");
+
+        const CHAIN_COUNT_0_SLOT: u64 = 65_544;
+        let append_leaf_fn = get_precompiled_contract_function_by_name("deposit_tree", "append_leaf").unwrap();
+        let get_chain_root_fn = get_precompiled_contract_function_by_name("deposit_tree", "get_chain_root").unwrap();
+        let mut at_last = InMemoryStateBackend::new();
+        at_last.set_slot(BRIDGE_USER_ID, DEPOSIT_CID, CHAIN_COUNT_0_SLOT, MAX_CHAIN_COUNT - 2);
+        let mut vm = VmExecutor::new(at_last);
+        let last_append = vm.execute(append_leaf_fn, &bridge_ctx, &root_a).unwrap();
+        assert!(last_append.success, "append at index 2^32 - 2 must succeed: {:?}", last_append.failure);
+        let at_cap = vm.apply_writes_to_state();
+        assert_eq!(at_cap.get_contract_slot(BRIDGE_USER_ID, DEPOSIT_CID, CHAIN_COUNT_0_SLOT).unwrap(), MAX_CHAIN_COUNT - 1);
+
+        let mut vm = VmExecutor::new(at_cap.clone());
+        let over_cap = vm.execute(append_leaf_fn, &bridge_ctx, &root_b).unwrap();
+        assert!(!over_cap.success, "append at count 2^32 - 1 must be rejected");
+        assert_eq!(over_cap.failure.unwrap().message, "deposit tree is full");
+
+        let mut vm = VmExecutor::new(at_cap.clone());
+        let cap_root_res = vm.execute(get_chain_root_fn, &bridge_ctx, &[0u64]).unwrap();
+        assert!(cap_root_res.success);
+        let cap_root: [u64; 8] = cap_root_res.outputs.try_into().unwrap();
+        let (ok_cap_replay, err_cap_replay, _) = run_set(&at_cap, 0, MAX_CHAIN_COUNT - 1, cap_root);
+        assert!(ok_cap_replay, "set_chain_root replay after last append must succeed: {err_cap_replay:?}");
+    }
+
+    #[test]
+    fn deposit_tree_append_rejects_zero_leaf_and_batch_emits_events() {
+        const BRIDGE_USER_ID: u64 = 524_288;
+        const DEPOSIT_CID: u64 = 2;
+
+        let bridge_ctx = ExecutionContext {
+            user_id: BRIDGE_USER_ID,
+            contract_id: DEPOSIT_CID,
+            caller_contract_id: DEPOSIT_CID,
+            checkpoint_id: 10,
+            nonce: 1,
+            start_session_user_balance: 0,
+            user_public_key_hash: [0; 4],
+            session_proof_tree_root: [0; 4],
+            transaction_log: vec![],
+            transaction_stack_hash: [0; 4],
+        };
+        let append_leaf_fn = get_precompiled_contract_function_by_name("deposit_tree", "append_leaf").unwrap();
+        let append_deposit_fn = get_precompiled_contract_function_by_name("deposit_tree", "append_deposit").unwrap();
+        let batch_2_fn = get_precompiled_contract_function_by_name("deposit_tree", "batch_append_deposits_2").unwrap();
+        let batch_5_fn = get_precompiled_contract_function_by_name("deposit_tree", "batch_append_deposits_5").unwrap();
+
+        let zero_leaf = [0u64; 8];
+        let leaf_a = [0u64, 0, 0, 0, 0, 0, 3, 1];
+        let leaf_b = [0u64, 0, 0, 0, 0, 0, 3, 2];
+        let leaf_c = [0u64, 0, 0, 0, 0, 0, 3, 3];
+
+        // All four append entry points reject an active all-zero leaf.
+        let mut vm = VmExecutor::new(InMemoryStateBackend::new());
+        let res = vm.execute(append_leaf_fn, &bridge_ctx, &zero_leaf).unwrap();
+        assert!(!res.success);
+        assert_eq!(res.failure.unwrap().message, "deposit leaf is zero");
+
+        let mut deposit_zero = vec![1u64];
+        deposit_zero.extend_from_slice(&zero_leaf);
+        let mut vm = VmExecutor::new(InMemoryStateBackend::new());
+        let res = vm.execute(append_deposit_fn, &bridge_ctx, &deposit_zero).unwrap();
+        assert!(!res.success);
+        assert_eq!(res.failure.unwrap().message, "deposit leaf is zero");
+
+        let mut batch2_zero = vec![1u64, 2u64];
+        batch2_zero.extend_from_slice(&leaf_a);
+        batch2_zero.extend_from_slice(&zero_leaf);
+        let mut vm = VmExecutor::new(InMemoryStateBackend::new());
+        let res = vm.execute(batch_2_fn, &bridge_ctx, &batch2_zero).unwrap();
+        assert!(!res.success);
+        assert_eq!(res.failure.unwrap().message, "deposit leaf is zero");
+
+        let mut batch5_zero = vec![1u64, 2u64];
+        batch5_zero.extend_from_slice(&zero_leaf);
+        batch5_zero.extend_from_slice(&leaf_a);
+        for _ in 0..3 {
+            batch5_zero.extend_from_slice(&zero_leaf);
+        }
+        let mut vm = VmExecutor::new(InMemoryStateBackend::new());
+        let res = vm.execute(batch_5_fn, &bridge_ctx, &batch5_zero).unwrap();
+        assert!(!res.success);
+        assert_eq!(res.failure.unwrap().message, "deposit leaf is zero");
+
+        // Reference sequential append_deposit events for [leaf_a, leaf_b, leaf_c] on chain 1.
+        let mut seq_state = InMemoryStateBackend::new();
+        let mut expected_events = Vec::new();
+        for leaf in [leaf_a, leaf_b, leaf_c] {
+            let mut inputs = vec![1u64];
+            inputs.extend_from_slice(&leaf);
+            let mut vm = VmExecutor::new(seq_state);
+            let res = vm.execute(append_deposit_fn, &bridge_ctx, &inputs).unwrap();
+            assert!(res.success, "append_deposit failed: {:?}", res.failure);
+            assert_eq!(res.events.len(), 1);
+            expected_events.push(res.events[0].data.clone());
+            seq_state = vm.apply_writes_to_state();
+        }
+
+        // batch_append_deposits_2 with count = 1 emits only 1 event (dummy zero slot emits nothing).
+        let mut batch2_partial = vec![1u64, 1u64];
+        batch2_partial.extend_from_slice(&leaf_a);
+        batch2_partial.extend_from_slice(&zero_leaf);
+        let mut vm = VmExecutor::new(InMemoryStateBackend::new());
+        let res = vm.execute(batch_2_fn, &bridge_ctx, &batch2_partial).unwrap();
+        assert!(res.success, "batch_append_deposits_2(count=1) failed: {:?}", res.failure);
+        assert_eq!(res.events.len(), 1);
+        assert_eq!(res.events[0].data, expected_events[0]);
+        let batch_state = vm.apply_writes_to_state();
+
+        // batch_append_deposits_5 with count = 2 emits 2 matching events (3 dummy zero slots emit nothing).
+        let mut batch5_partial = vec![1u64, 2u64];
+        batch5_partial.extend_from_slice(&leaf_b);
+        batch5_partial.extend_from_slice(&leaf_c);
+        for _ in 0..3 {
+            batch5_partial.extend_from_slice(&zero_leaf);
+        }
+        let mut vm = VmExecutor::new(batch_state);
+        let res = vm.execute(batch_5_fn, &bridge_ctx, &batch5_partial).unwrap();
+        assert!(res.success, "batch_append_deposits_5(count=2) failed: {:?}", res.failure);
+        assert_eq!(res.events.len(), 2);
+        assert_eq!(res.events[0].data, expected_events[1]);
+        assert_eq!(res.events[1].data, expected_events[2]);
+    }
+
+    #[test]
+    fn protocol_config_global_pause_blocks_all_assets_and_recovers_on_unpause() {
+        const WITHDRAWER_ID: u64 = 88;
+        const TOKEN_CID: u64 = 0;
+        const USDT_CID: u64 = 4;
+        const ETH_CID: u64 = 6;
+        const PSY_ADDR: [u64; 8] = [0, 0, 0, 1, 2, 3, 4, 5];
+        const USDT_ADDR: [u64; 8] = [0, 0, 0, 6, 7, 8, 9, 10];
+        const NATIVE_ETH: [u64; 8] = [0; 8];
+        const RECIPIENT: [u64; 8] = [0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+
+        let mut state = InMemoryStateBackend::new();
+        for (cid, addr) in [(TOKEN_CID, PSY_ADDR), (USDT_CID, USDT_ADDR), (ETH_CID, NATIVE_ETH)] {
+            state.set_slot(WITHDRAWER_ID, cid, 0, 10_000);
+            Change::asset(0, cid, [0; 4], [1, 1, 1_000, 0]).apply(&mut state, 1);
+            Change::route(0, cid, 0, false, [0; 8], true, addr).apply(&mut state, 1);
+        }
+        assert_eq!(config(&mut state, 1, "get_global_pause", &[]), [0]);
+
+        let run_withdraw = |state: &InMemoryStateBackend, contract: &str, cid: u64, addr: [u64; 8], nonce: u64| {
+            let ctx = ExecutionContext {
+                user_id: WITHDRAWER_ID,
+                contract_id: cid,
+                caller_contract_id: cid,
+                checkpoint_id: 5,
+                nonce,
+                start_session_user_balance: 0,
+                user_public_key_hash: [0; 4],
+                session_proof_tree_root: [0; 4],
+                transaction_log: Vec::new(),
+                transaction_stack_hash: [0; 4],
+            };
+            let mut inputs = vec![0];
+            inputs.extend_from_slice(&addr);
+            inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 10]);
+            inputs.extend_from_slice(&RECIPIENT);
+            inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, nonce]);
+            let mut exec = VmExecutor::new(state.clone());
+            let func = get_precompiled_contract_function_by_name(contract, "withdraw").unwrap();
+            let res = exec.execute(func, &ctx, &inputs).unwrap();
+            (res.success, res.failure.map(|f| f.message))
+        };
+
+        let pause_op = Change::global_pause(0, false, true);
+        rejected(&state, 5, pause_op.method, &pause_op.args);
+        let (ok, _, _, scheduled_by_other) = exec_protocol_config(&state, WITHDRAWER_ID, 5, "schedule", &pause_op.schedule_args(5));
+        assert!(ok);
+        assert!(!exec_protocol_config(&scheduled_by_other, WITHDRAWER_ID, 5, pause_op.method, &pause_op.args).0);
+        let bad_flag = Change::new(0, 4, &[], &[0], &[2], &[2]);
+        let mut fork = state.clone();
+        bad_flag.schedule(&mut fork, 5, 5);
+        rejected(&fork, 5, bad_flag.method, &bad_flag.args);
+
+        // Pausing a single asset (PSY) must not affect USDT or ETH.
+        Change::asset(0, TOKEN_CID, [1, 1, 1_000, 0], [1, 2, 1_000, 0]).apply(&mut state, 5);
+        assert_eq!(
+            run_withdraw(&state, "token", TOKEN_CID, PSY_ADDR, 1).1.as_deref(),
+            Some("asset is not configured or withdrawals are paused"),
+        );
+        assert!(run_withdraw(&state, "usdt_token", USDT_CID, USDT_ADDR, 2).0);
+        assert!(run_withdraw(&state, "eth_token", ETH_CID, NATIVE_ETH, 3).0);
+        Change::asset(0, TOKEN_CID, [1, 2, 1_000, 0], [1, 1, 1_000, 0]).apply(&mut state, 5);
+
+        // Scheduling without execution must not pause; executing global pause blocks PSY, USDT, and ETH.
+        pause_op.schedule(&mut state, 5, 6);
+        rejected(&state, 5, pause_op.method, &pause_op.args);
+        assert!(run_withdraw(&state, "token", TOKEN_CID, PSY_ADDR, 4).0);
+        pause_op.execute(&mut state, 6);
+        assert_eq!(config(&mut state, 6, "get_global_pause", &[]), [1]);
+        for (contract, cid, addr, nonce) in [
+            ("token", TOKEN_CID, PSY_ADDR, 5),
+            ("usdt_token", USDT_CID, USDT_ADDR, 6),
+            ("eth_token", ETH_CID, NATIVE_ETH, 7),
+        ] {
+            let (ok, err) = run_withdraw(&state, contract, cid, addr, nonce);
+            assert!(!ok, "{contract} withdraw must fail during global pause");
+            assert_eq!(err.as_deref(), Some("withdrawals are globally paused"));
+        }
+
+        // Clearing global pause restores all three assets.
+        Change::global_pause(0, true, false).apply(&mut state, 6);
+        assert_eq!(config(&mut state, 6, "get_global_pause", &[]), [0]);
+        for (contract, cid, addr, nonce) in [
+            ("token", TOKEN_CID, PSY_ADDR, 8),
+            ("usdt_token", USDT_CID, USDT_ADDR, 9),
+            ("eth_token", ETH_CID, NATIVE_ETH, 10),
+        ] {
+            let (ok, err) = run_withdraw(&state, contract, cid, addr, nonce);
+            assert!(ok, "{contract} withdraw must recover after unpause: {err:?}");
         }
     }
 
@@ -929,7 +1274,7 @@ mod tests {
     }
 
     #[test]
-    fn eth_token_id_6_native_zero_route_withdrawal_and_cross_token_cooldown() {
+    fn eth_token_id_6_native_zero_route_withdrawal_and_immediate_cross_token_withdraw() {
         const ETH_CID: u64 = 6;
         const TOKEN_CID: u64 = 0;
         const WITHDRAWAL_TREE_CID: u64 = 3;
@@ -944,10 +1289,8 @@ mod tests {
         let psy_l1: [u64; 8] = [0, 0, 0, 0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444, 0x5555_5555];
         let recipient: [u64; 8] = [0, 0, 0, 0xaaaa_bbbb, 0xcccc_dddd, 0xeeee_ffff, 0x1234_5678, 0x9abc_def0];
 
-        // Configure PSY (0) and ETH (6) assets with cooldown=10, and enable native address(0)
-        // for ETH on Ethereum (0) and Base (2) while leaving BSC (1) disabled.
-        Change::asset(0, TOKEN_CID, zero4, [0, 1, 10_000_000_000_000, 10]).apply(&mut state, 1);
-        Change::asset(1, ETH_CID, zero4, [0, 1, 10_000_000_000_000, 10]).apply(&mut state, 1);
+        Change::asset(0, TOKEN_CID, zero4, [0, 1, 10_000_000_000_000, 0]).apply(&mut state, 1);
+        Change::asset(1, ETH_CID, zero4, [0, 1, 10_000_000_000_000, 0]).apply(&mut state, 1);
         Change::route(2, TOKEN_CID, ETHEREUM_CHAIN_IDX, false, zero8, true, psy_l1).apply(&mut state, 1);
         Change::route(3, ETH_CID, ETHEREUM_CHAIN_IDX, false, zero8, true, zero8).apply(&mut state, 1);
         Change::route(4, ETH_CID, BASE_CHAIN_IDX, false, zero8, true, zero8).apply(&mut state, 1);
@@ -1006,21 +1349,15 @@ mod tests {
         let wt_res = wt_vm.execute(append_withdrawal, &make_ctx(GOVERNANCE_USER_ID, WITHDRAWAL_TREE_CID, 5), &append_inputs).unwrap();
         assert!(wt_res.success, "withdrawal_tree::append_withdrawal for ETH ID 6 failed: {:?}", wt_res.failure);
 
-        // 3) Cross-token cooldown: PSY withdrawal at checkpoint 10 (< 5 + 10) must be rejected;
-        // at checkpoint 15 (== 5 + 10) it succeeds.
+        // 3) Immediate PSY withdrawal at the same checkpoint succeeds without cooldown.
         let mut psy_inputs = vec![ETHEREUM_CHAIN_IDX];
         psy_inputs.extend_from_slice(&psy_l1);
         psy_inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 100]);
         psy_inputs.extend_from_slice(&recipient);
         psy_inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 78]);
         let mut vm = VmExecutor::new(state.clone());
-        let res = vm.execute(psy_withdraw, &make_ctx(USER_ID, TOKEN_CID, 10), &psy_inputs).unwrap();
-        assert!(!res.success);
-        assert_eq!(res.failure.unwrap().message, "withdrawal cooldown active");
-
-        let mut vm = VmExecutor::new(state.clone());
-        let res = vm.execute(psy_withdraw, &make_ctx(USER_ID, TOKEN_CID, 15), &psy_inputs).unwrap();
-        assert!(res.success, "PSY withdraw after ETH cooldown elapsed failed: {:?}", res.failure);
+        let res = vm.execute(psy_withdraw, &make_ctx(USER_ID, TOKEN_CID, 5), &psy_inputs).unwrap();
+        assert!(res.success, "immediate PSY withdraw after ETH withdraw failed: {:?}", res.failure);
     }
 
     #[test]
@@ -1093,5 +1430,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn genesis_token_mint_requires_governance_multisig_and_rejects_user_zero() {
+        let mint = get_precompiled_contract_function_by_name("token", "mint")
+            .expect("missing token::mint");
+
+        let make_ctx = |user_id: u64, contract_id: u64| ExecutionContext {
+            user_id,
+            contract_id,
+            caller_contract_id: contract_id,
+            checkpoint_id: 1,
+            nonce: 0,
+            start_session_user_balance: 0,
+            user_public_key_hash: GOVERNANCE_KEY,
+            session_proof_tree_root: [0; 4],
+            transaction_log: Vec::new(),
+            transaction_stack_hash: [0; 4],
+        };
+
+        let set_contract_deployer = |state: &mut InMemoryStateBackend, cid: u64, deployer: u64| {
+            state.set_deployer(cid, deployer);
+            let mut leaf = vec![0u64; 17];
+            leaf[0] = deployer;
+            state.set_contract_leaf(cid, leaf);
+        };
+
+        let mut state = InMemoryStateBackend::new();
+        set_contract_deployer(&mut state, 0, 0);
+        let mut vm = VmExecutor::new(state.clone());
+        let user_zero = vm.execute(mint, &make_ctx(0, 0), &[100]).unwrap();
+        assert!(!user_zero.success, "user 0 must not be able to mint genesis PSY");
+
+        let mut vm = VmExecutor::new(state);
+        let gov = vm.execute(mint, &make_ctx(GOVERNANCE_USER_ID, 0), &[100]).unwrap();
+        assert!(gov.success, "governance multisig must be able to mint genesis PSY: {:?}", gov.failure);
+        assert_eq!(vm.apply_writes_to_state().get_contract_slot(GOVERNANCE_USER_ID, 0, 0).unwrap(), 100);
+
+        let custom_cid = 77;
+        let custom_deployer = 55;
+        let mut state = InMemoryStateBackend::new();
+        set_contract_deployer(&mut state, custom_cid, custom_deployer);
+        let mut vm = VmExecutor::new(state.clone());
+        assert!(!vm.execute(mint, &make_ctx(GOVERNANCE_USER_ID, custom_cid), &[50]).unwrap().success);
+        let mut vm = VmExecutor::new(state);
+        let ok = vm.execute(mint, &make_ctx(custom_deployer, custom_cid), &[50]).unwrap();
+        assert!(ok.success, "custom token deployer must still be able to mint: {:?}", ok.failure);
+        assert_eq!(vm.apply_writes_to_state().get_contract_slot(custom_deployer, custom_cid, 0).unwrap(), 50);
     }
 }

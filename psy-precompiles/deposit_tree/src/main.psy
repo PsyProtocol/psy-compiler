@@ -92,7 +92,7 @@ impl PsyDepositTreeContractRef {
     fn append_to_chain_hash(chain_index: Felt, leaf_hash: Hash) -> Hash {
         let c = PsyDepositTreeContractRef::new(ContractMetadata::current());
         let idx = Self::get_chain_count_value(chain_index);
-        assert(idx < 4294967296, "deposit tree is full");
+        assert(idx < 4294967295, "deposit tree is full");
 
         let mut current = leaf_hash;
         let mut zero: Hash = [0, 0, 0, 0];
@@ -113,8 +113,11 @@ impl PsyDepositTreeContractRef {
             path_index = path_index >> 1u32;
         }
 
+        let old_global = Self::get_global_count_value();
+        let next_global = old_global + 1;
+        assert(next_global > old_global, "global count overflow");
         c.chain_counts[chain_index] = idx + 1;
-        c.global_count = Self::get_global_count_value() + 1;
+        c.global_count = next_global;
         c.chain_roots[chain_index] = Self::hash_to_wire_u256(current);
 
         current
@@ -164,6 +167,7 @@ impl PsyDepositTreeContractRef {
         let c = PsyDepositTreeContractRef::new(ContractMetadata::current());
         assert(chain_index < 256, "chain index out of range");
         assert(total_count > 0, "total count must be positive");
+        assert(total_count < 4294967296, "deposit tree is full");
         assert(new_chain_root != 0u256, "chain root cannot be zero");
 
         // total_count is an ABSOLUTE count (not a delta). This makes set_chain_root
@@ -179,9 +183,13 @@ impl PsyDepositTreeContractRef {
             assert(new_chain_root == old_root, "root mismatch for unchanged count");
         };
 
+        let old_global = Self::get_global_count_value();
+        let next_global = old_global + count_delta;
+        assert(next_global >= old_global, "global count overflow");
+
         // Set chain state to absolute values; count_delta is 0 on idempotent re-call
         c.chain_counts[chain_index] = total_count;
-        c.global_count = Self::get_global_count_value() + count_delta;
+        c.global_count = next_global;
         c.chain_roots[chain_index] = new_chain_root;
 
         // Record the newly finalized root in this chain's ring buffer without
@@ -211,6 +219,26 @@ impl PsyDepositTreeContractRef {
         Self::append_deposit(chain_index, leaf)
     }
 
+    fn append_deposit_leaf(chain_index: Felt, leaf: u256) -> u256 {
+        assert(leaf != 0u256, "deposit leaf is zero");
+        let idx = Self::get_chain_count_value(chain_index);
+        let leaf_hash = Self::wire_u256_to_hash(leaf);
+        let new_chain_root_hash = Self::append_to_chain_hash(chain_index, leaf_hash);
+        let new_chain_root = Self::hash_to_wire_u256(new_chain_root_hash);
+        let new_global_root = Self::update_global_root_for_chain_root(chain_index, new_chain_root);
+
+        let event_data = DepositLeafAppended {
+            chain_index,
+            index: idx,
+            leaf,
+            new_chain_root,
+            new_global_root,
+        };
+        event_data.emit();
+
+        new_chain_root
+    }
+
     #[contract_method]
     pub fn batch_append_deposits_2(chain_index: Felt, count: Felt, leaf_data: [u256; 2]) {
         assert(chain_index < 256, "chain index out of range");
@@ -220,8 +248,7 @@ impl PsyDepositTreeContractRef {
         while i < 2 {
             let leaf = leaf_data[i];
             if i < count {
-                let leaf_hash = Self::wire_u256_to_hash(leaf);
-                let _new_chain_root_hash = Self::append_to_chain_hash(chain_index, leaf_hash);
+                let _new_chain_root = Self::append_deposit_leaf(chain_index, leaf);
             } else {
                 assert(leaf == 0u256, "non-zero dummy deposit leaf");
             };
@@ -230,7 +257,6 @@ impl PsyDepositTreeContractRef {
 
         let final_chain_root = Self::get_chain_root_value(chain_index);
         Self::record_known_root(chain_index, final_chain_root);
-        let _new_global_root = Self::update_global_root_for_chain_root(chain_index, final_chain_root);
     }
 
     #[contract_method]
@@ -242,8 +268,7 @@ impl PsyDepositTreeContractRef {
         while i < 5 {
             let leaf = leaf_data[i];
             if i < count {
-                let leaf_hash = Self::wire_u256_to_hash(leaf);
-                let _new_chain_root_hash = Self::append_to_chain_hash(chain_index, leaf_hash);
+                let _new_chain_root = Self::append_deposit_leaf(chain_index, leaf);
             } else {
                 assert(leaf == 0u256, "non-zero dummy deposit leaf");
             };
@@ -252,28 +277,13 @@ impl PsyDepositTreeContractRef {
 
         let final_chain_root = Self::get_chain_root_value(chain_index);
         Self::record_known_root(chain_index, final_chain_root);
-        let _new_global_root = Self::update_global_root_for_chain_root(chain_index, final_chain_root);
     }
 
     #[contract_method]
     pub fn append_deposit(chain_index: Felt, leaf: u256) {
         assert(chain_index < 256, "chain index out of range");
-        let idx = Self::get_chain_count_value(chain_index);
-
-        let leaf_hash = Self::wire_u256_to_hash(leaf);
-        let new_chain_root_hash = Self::append_to_chain_hash(chain_index, leaf_hash);
-        let new_chain_root = Self::hash_to_wire_u256(new_chain_root_hash);
+        let new_chain_root = Self::append_deposit_leaf(chain_index, leaf);
         Self::record_known_root(chain_index, new_chain_root);
-        let new_global_root = Self::update_global_root_for_chain_root(chain_index, new_chain_root);
-
-        let event_data = DepositLeafAppended {
-            chain_index,
-            index: idx,
-            leaf,
-            new_chain_root,
-            new_global_root,
-        };
-        event_data.emit();
     }
 
     #[contract_method]
@@ -294,12 +304,6 @@ impl PsyDepositTreeContractRef {
             }
         };
         if known { 1 } else { 0 }
-    }
-
-    #[contract_method]
-    pub fn is_known_root_hash(chain_index: Felt, root_lo: Hash, root_hi: Hash) -> Felt {
-        let root = Self::hash_to_wire_u256([root_lo[0], root_lo[1], root_hi[0], root_hi[1]]);
-        Self::is_known_root(chain_index, root)
     }
 
 }

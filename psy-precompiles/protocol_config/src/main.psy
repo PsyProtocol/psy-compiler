@@ -12,6 +12,11 @@ impl ProtocolConfigRef {
         ProtocolConfigRef::new(ContractMetadata::current())
     }
 
+    fn config_contract() -> Self {
+        assert(get_contract_id() == 1, "invalid protocol config context");
+        ProtocolConfigRef::new(ContractMetadata::current())
+    }
+
     fn zero() -> Hash { [0, 0, 0, 0] }
 
     fn policy(self: Self, id: Felt) -> [Hash; 9] {
@@ -27,8 +32,17 @@ impl ProtocolConfigRef {
     pub fn read_asset(self: Self, asset_id: Felt) -> Hash {
         assert(asset_id < 16, "asset id out of range");
         let asset = self.config.get(2, [asset_id, 0, 0, 0]);
-        assert(asset == Self::zero() || (asset[0] < 16 && (asset[1] == 1 || asset[1] == 2)), "invalid asset");
+        assert(asset == Self::zero() || (asset[0] < 16 && (asset[1] == 1 || asset[1] == 2) && asset[3] == 0), "invalid asset");
         asset
+    }
+
+    pub fn read_global_pause(self: Self) -> Felt {
+        let entry = self.config.get(5, Self::zero());
+        assert(
+            (entry[0] == 0 || entry[0] == 1) && entry[1] == 0 && entry[2] == 0 && entry[3] == 0,
+            "invalid global pause"
+        );
+        entry[0]
     }
 
     fn route(self: Self, asset_id: Felt, chain_index: Felt) -> Hash {
@@ -78,7 +92,7 @@ impl ProtocolConfigRef {
 
     #[contract_method]
     pub fn get_multisig(id: Felt) -> [Hash; 9] {
-        Self::governance().policy(id)
+        Self::config_contract().policy(id)
     }
 
     #[contract_method]
@@ -93,12 +107,17 @@ impl ProtocolConfigRef {
 
     #[contract_method]
     pub fn get_schedule(schedule_id: Felt) -> [Hash; 2] {
-        Self::governance().pending(schedule_id)
+        Self::config_contract().pending(schedule_id)
+    }
+
+    #[contract_method]
+    pub fn get_global_pause() -> Felt {
+        Self::governance().read_global_pause()
     }
 
     #[contract_method]
     pub fn schedule(schedule_id: Felt, op_hash: Hash, activate_at: Felt) {
-        let c = Self::governance();
+        let c = Self::config_contract();
         assert(schedule_id < 64, "schedule id out of range");
         assert(op_hash != Self::zero(), "empty operation hash");
         assert(activate_at >= get_checkpoint_id(), "activation in the past");
@@ -110,7 +129,7 @@ impl ProtocolConfigRef {
 
     #[contract_method]
     pub fn cancel(schedule_id: Felt, expected_hash: Hash) {
-        let c = Self::governance();
+        let c = Self::config_contract();
         c.clear(schedule_id, expected_hash, false);
     }
 
@@ -132,7 +151,7 @@ impl ProtocolConfigRef {
 
     #[contract_method]
     pub fn set_multisig(schedule_id: Felt, multisig_id: Felt, count: Felt, threshold: Felt, members: [Hash; 8], salt: Hash) {
-        let c = Self::governance();
+        let c = Self::config_contract();
         let old = c.policy(multisig_id);
         assert(threshold >= 1 && threshold <= count && count <= 8, "invalid quorum");
         for i in 0..8 {
@@ -173,11 +192,11 @@ impl ProtocolConfigRef {
     }
 
     #[contract_method]
-    pub fn set_asset(schedule_id: Felt, asset_id: Felt, multisig_id: Felt, paused: Felt, limit: Felt, cooldown: Felt, salt: Hash) {
+    pub fn set_asset(schedule_id: Felt, asset_id: Felt, multisig_id: Felt, paused: Felt, limit: Felt, salt: Hash) {
         let c = Self::governance();
         let old = c.read_asset(asset_id);
         assert(multisig_id < 16 && (paused == 0 || paused == 1), "invalid asset configuration");
-        let next: Hash = [multisig_id, 1 + paused, limit, cooldown];
+        let next: Hash = [multisig_id, 1 + paused, limit, 0];
         let pk = get_user_public_key_hash();
         let op = hash([
             0x50535943, get_user_id(), get_contract_id(), pk[0], pk[1], pk[2], pk[3], 2, schedule_id, asset_id,
@@ -217,5 +236,19 @@ impl ProtocolConfigRef {
         ]);
         c.clear(schedule_id, op, true);
         c.config.set(3, [asset_id, chain_index, 0, 0], next);
+    }
+
+    #[contract_method]
+    pub fn set_global_pause(schedule_id: Felt, paused: Felt, salt: Hash) {
+        let c = Self::governance();
+        let old_paused = c.read_global_pause();
+        assert(paused == 0 || paused == 1, "invalid global pause flag");
+        let pk = get_user_public_key_hash();
+        let op = hash([
+            0x50535943, get_user_id(), get_contract_id(), pk[0], pk[1], pk[2], pk[3], 4, schedule_id,
+            old_paused, paused, salt[0], salt[1], salt[2], salt[3]
+        ]);
+        c.clear(schedule_id, op, true);
+        c.config.set(5, Self::zero(), [paused, 0, 0, 0]);
     }
 }
