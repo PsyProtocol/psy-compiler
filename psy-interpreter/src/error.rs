@@ -20,6 +20,8 @@ pub enum Error {
     UndefinedFunction,
     #[error("uncertain loop condition")]
     UncertainLoopCondition { loop_location: Location },
+    #[error("LoopIterationLimitExceeded: loop exceeded maximum iteration count of {limit} (got {iterations})")]
+    LoopIterationLimitExceeded { iterations: u64, limit: u64, location: Location },
     #[error("assertion failure: {message}")]
     AssertionFailure { message: String, location: Option<Location> },
     #[error("DivisionByZero: division or remainder by zero")]
@@ -113,6 +115,12 @@ pub fn lowering_parse_error<F: Clone + From<u32> + ContextFelt>(error: &psy_pars
             format!("Unsupported syntax: {}.", feature),
             program,
         )),
+        ParseError::DuplicateField { name, location } => report_or_fallback(build_report(
+            *location,
+            "DuplicateField",
+            format!("Duplicate field `{}`.", name),
+            program,
+        )),
         ParseError::LexicalError { location } => report_or_fallback(build_report(*location, "LexError", "Lexical error.", program)),
     }
 }
@@ -156,6 +164,7 @@ pub fn parse_error_to_diagnostic<F: Clone + From<u32> + ContextFelt>(error: &Par
             format!("Unexpected token '{}', expected one of: {}", found, format_expected_pretty(expected)),
         )),
         UnsupportedSyntax { feature, location } => Some((location, format!("Unsupported syntax: {}", feature))),
+        DuplicateField { name, location } => Some((location, format!("Duplicate field `{}`", name))),
         LexicalError { location } => Some((location, "Lexical error".to_string())),
         _ => None,
     };
@@ -240,6 +249,12 @@ pub fn lowering_sema_error<F: Clone + From<u32> + ContextFelt, C>(error: &psy_se
             location.clone(),
             "ImmutableVariable",
             format!("Variable {} is immutable.", ctx.ident(variable.clone())),
+            &ctx.program,
+        )),
+        SemaError::InvalidAssignmentTarget { location } => report_or_fallback(build_report(
+            location.clone(),
+            "InvalidAssignmentTarget",
+            "Invalid assignment target.".to_string(),
             &ctx.program,
         )),
         SemaError::UnresolvedMember { location, member_name } => report_or_fallback(build_report(
@@ -474,6 +489,15 @@ pub fn typecheck_error_to_diagnostic<F: Clone + From<u32> + ContextFelt, C>(
             format!("Variable {} is immutable", ctx.ident(*variable)),
         ),
 
+        SemaError::InvalidAssignmentTarget { location } => (
+            Some(span_to_range(
+                location,
+                ctx.program.file_resolver.resolve_content(&location.file_id).unwrap_or_default(),
+            )),
+            ctx.program.file_resolver.resolve_path(&location.file_id),
+            "Invalid assignment target".to_string(),
+        ),
+
         SemaError::InvalidReturn { location, message } => (
             Some(span_to_range(
                 location,
@@ -547,6 +571,13 @@ pub fn lowering_interpreter_error<F: Clone + From<u32> + ContextFelt, C>(error: 
             "Uncertain Loop Condition",
             &ctx.program,
         )),
+        Error::LoopIterationLimitExceeded { iterations, limit, location } => {
+            let msg = format!(
+                "Loop exceeded maximum iteration count of {} (got {}).",
+                limit, iterations
+            );
+            report_or_fallback(build_report(*location, "LoopIterationLimitExceeded", msg, &ctx.program))
+        }
         Error::AssertionFailure { message, location } => {
             if let Some(location) = location {
                 report_or_fallback(build_report(location.clone(), "AssertionFailure", message, &ctx.program))
@@ -754,6 +785,14 @@ mod tests {
         let cases = [
             (Error::UncertainLoopCondition { loop_location: location }, "UncertainLoopCondition"),
             (
+                Error::LoopIterationLimitExceeded {
+                    iterations: 100_000,
+                    limit: 65_536,
+                    location,
+                },
+                "LoopIterationLimitExceeded",
+            ),
+            (
                 Error::AssertionFailure {
                     message: "failed".into(),
                     location: Some(location),
@@ -951,6 +990,7 @@ mod tests {
                 "VariableAlreadyDefined",
             ),
             (psy_sema::Error::ImmutableVariable { location, variable: ident }, "ImmutableVariable"),
+            (psy_sema::Error::InvalidAssignmentTarget { location }, "InvalidAssignmentTarget"),
             (
                 psy_sema::Error::UnresolvedMember {
                     location,
@@ -1112,6 +1152,7 @@ mod tests {
                 psy_sema::Error::ImmutableVariable { location, variable: ident },
                 "Variable counter is immutable",
             ),
+            (psy_sema::Error::InvalidAssignmentTarget { location }, "Invalid assignment target"),
             (
                 psy_sema::Error::InvalidReturn {
                     location,

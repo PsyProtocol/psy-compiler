@@ -605,9 +605,8 @@ fn main() -> Felt {{
         ),
     );
 
-    // Private inherent methods are reachable across modules: the fast path
-    // grants access whenever the program declares any impl method.
-    accepts(
+    // Private inherent methods are rejected across modules even on call-result receivers.
+    rejects(
         "private method called on a call-result receiver",
         &format!(
             "{PRELUDE}pub mod m {{
@@ -628,6 +627,7 @@ fn main() -> Felt {{
     return make().secret();
 }}"
         ),
+        "not a public member",
     );
 }
 
@@ -1448,8 +1448,8 @@ fn main() -> Felt {{
 }}"
         ),
     );
-    accepts(
-        "private method stays callable from a sibling module in the crate",
+    rejects(
+        "private method is rejected from a sibling module in the crate",
         &format!(
             "{PRELUDE}
 pub mod m {{
@@ -1465,6 +1465,7 @@ fn main() -> Felt {{
     return v;
 }}"
         ),
+        "not a public member",
     );
 }
 
@@ -1674,7 +1675,7 @@ fn non_callable_operator_members_from_constraints_reject() {
             "add_assign associated type",
             "pub trait BadAdd { pub type add_assign; }
              pub trait Other {}
-             pub fn bump<T: BadAdd, U: Other>(t: T, u: U) { t += u; }
+             pub fn bump<T: BadAdd, U: Other>(mut t: T, u: U) { t += u; }
              fn main() {}",
             "unresolved member",
         ),

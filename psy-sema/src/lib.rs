@@ -38,12 +38,170 @@ pub use error::*;
 pub use expr::*;
 pub use generic::*;
 pub use implementer::*;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 pub use infer::*;
 use itertools::Itertools;
 pub use program::*;
 use psy_ast::*;
 use psy_vm::dpn::ops::context_trait::ContextFelt;
+
+fn is_unsuffixed_int_literal<F, C>(mut expr_id: ExprId, ctx: &TypeCheckerVisitorContext<F, C>) -> bool
+where
+    F: Clone + From<u32> + ContextFelt,
+{
+    while let ExprNode::Parentheses(inner) = ctx.expression(expr_id) {
+        expr_id = *inner;
+    }
+    matches!(ctx.expression(expr_id), ExprNode::Value(ValueNode::IntLiteral(..)))
+}
+
+pub(crate) fn validate_invoke_inputs_type<F, C>(
+    ty: TypeId,
+    location: Location,
+    ctx: &TypeCheckerVisitorContext<F, C>,
+) -> Result<()>
+where
+    F: Clone + From<u32> + ContextFelt,
+{
+    match &ctx.symbols[ty] {
+        Type::TypeVariable(_) => Ok(()),
+        Type::Array(array) => match &ctx.symbols[array.inner_ty] {
+            Type::Felt | Type::TypeVariable(_) => Ok(()),
+            _ => Err(Error::TypeMismatch {
+                location,
+                expected: vec![FELT_TYPE],
+                found: array.inner_ty,
+            }),
+        },
+        _ => Err(Error::InvalidGenericArguments {
+            location,
+            expected: "[Felt; N]".to_string(),
+            found: ctx.debug_type(ty),
+        }),
+    }
+}
+
+pub(crate) fn validate_sized_type<F, C>(
+    ty: TypeId,
+    location: Location,
+    allow_type_var: bool,
+    allow_unknown: bool,
+    ctx: &TypeCheckerVisitorContext<F, C>,
+) -> Result<()>
+where
+    F: Clone + From<u32> + ContextFelt,
+{
+    fn measure<F, C>(
+        ty: TypeId,
+        allow_type_var: bool,
+        allow_unknown: bool,
+        ctx: &TypeCheckerVisitorContext<F, C>,
+        active: &mut HashSet<TypeId>,
+    ) -> std::result::Result<Option<usize>, ()>
+    where
+        F: Clone + From<u32> + ContextFelt,
+    {
+        if !active.insert(ty) {
+            return Err(());
+        }
+        let size = match &ctx.symbols[ty] {
+            Type::Unknown if allow_unknown => Ok(None),
+            Type::TypeVariable(_) if allow_type_var => Ok(None),
+            Type::VOID => Ok(Some(0)),
+            Type::Felt | Type::Bool => Ok(Some(1)),
+            Type::Uint(width) => Ok(Some(width.limb_count())),
+            Type::Struct(s) => s.fields.values().try_fold(Some(0usize), |acc, field| {
+                match (acc, measure(field.ty, allow_type_var, false, ctx, active)?) {
+                    (Some(sum), Some(width)) => sum.checked_add(width).map(Some).ok_or(()),
+                    _ => Ok(None),
+                }
+            }),
+            Type::Tuple(items) => items.iter().try_fold(Some(0usize), |acc, item| {
+                match (acc, measure(*item, allow_type_var, false, ctx, active)?) {
+                    (Some(sum), Some(width)) => sum.checked_add(width).map(Some).ok_or(()),
+                    _ => Ok(None),
+                }
+            }),
+            Type::Array(array) => match &ctx.symbols[array.size_ty] {
+                Type::TypeVariable(_) if allow_type_var => {
+                    let _ = measure(array.inner_ty, allow_type_var, false, ctx, active)?;
+                    Ok(None)
+                }
+                Type::Const(length) => {
+                    let count = match &*ctx.symbols[length.value].borrow() {
+                        CheckedValue::Felt(f) => ContextFelt::get_u64(f),
+                        CheckedValue::Uint(f, UintWidth::U32) => ContextFelt::get_u64(&f[0]),
+                        _ => {
+                            active.remove(&ty);
+                            return Err(());
+                        }
+                    };
+                    let count = usize::try_from(count).map_err(|_| ())?;
+                    match measure(array.inner_ty, allow_type_var, false, ctx, active)? {
+                        Some(inner) => inner.checked_mul(count).map(Some).ok_or(()),
+                        None => Ok(None),
+                    }
+                }
+                _ => Err(()),
+            },
+            _ => Err(()),
+        };
+        active.remove(&ty);
+        size
+    }
+
+    measure(ty, allow_type_var, allow_unknown, ctx, &mut HashSet::new())
+        .map(|_| ())
+        .map_err(|()| Error::InvalidGenericArguments {
+            location,
+            expected: "a sized type".to_string(),
+            found: ctx.debug_type(ty),
+        })
+}
+
+pub(crate) fn validate_secp256k1_verify_types<F, C>(
+    pub_key: &CheckedExprNode<F>,
+    msg: &CheckedExprNode<F>,
+    sig: &CheckedExprNode<F>,
+    ctx: &TypeCheckerVisitorContext<F, C>,
+) -> Result<()>
+where
+    F: Clone + From<u32> + ContextFelt,
+{
+    let is_u32x16 = |ty: TypeId| match &ctx.symbols[ty] {
+        Type::Array(array) => match (&ctx.symbols[array.inner_ty], &ctx.symbols[array.size_ty]) {
+            (Type::Uint(UintWidth::U32), Type::Const(length)) => match &*ctx.symbols[length.value].borrow() {
+                CheckedValue::Felt(f) => ContextFelt::get_u64(f) == 16,
+                CheckedValue::Uint(f, UintWidth::U32) => ContextFelt::get_u64(&f[0]) == 16,
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    };
+    if !matches!(ctx.symbols[pub_key.ty()], Type::TypeVariable(_)) && !is_u32x16(pub_key.ty()) {
+        return Err(Error::InvalidGenericArguments {
+            location: pub_key.location(),
+            expected: "[u32; 16]".to_string(),
+            found: ctx.debug_type(pub_key.ty()),
+        });
+    }
+    if !matches!(ctx.symbols[msg.ty()], Type::TypeVariable(_)) && msg.ty() != HASH_TYPE {
+        return Err(Error::TypeMismatch {
+            location: msg.location(),
+            expected: vec![HASH_TYPE],
+            found: msg.ty(),
+        });
+    }
+    if !matches!(ctx.symbols[sig.ty()], Type::TypeVariable(_)) && !is_u32x16(sig.ty()) {
+        return Err(Error::InvalidGenericArguments {
+            location: sig.location(),
+            expected: "[u32; 16]".to_string(),
+            found: ctx.debug_type(sig.ty()),
+        });
+    }
+    Ok(())
+}
 
 const GOLDILOCKS_PRIME: u64 = 0xFFFF_FFFF_0000_0001;
 pub use r#type::*;
@@ -82,6 +240,7 @@ pub struct TypeChecker<F: Clone + From<u32> + ContextFelt, C> {
     pub active_trait_impl_tys: Vec<ActiveTraitImplContext>,
     pub prelude_imported_keys: HashSet<(ScopeId, TypeKey)>,
     pub rewritten_var_tys: Vec<HashMap<VarId, TypeId>>,
+    promoted_literal_widths: HashMap<ExprId, UintWidth>,
 
     _marker: std::marker::PhantomData<C>,
 }
@@ -803,15 +962,21 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
             IntrinsicExprNode::MemTransmute { data, target_type, location } => {
                 let data = self.visit_expr(data, ctx)?;
                 let target_type = self.typecheck(&target_type, ctx)?;
+                let target_type = self.substitute_all(target_type, ctx)?;
+                let data_type = self.substitute_all(data.ty(), ctx)?;
+                validate_sized_type(target_type, location, true, false, ctx)?;
+                validate_sized_type(data_type, data.location(), true, true, ctx)?;
 
                 return Ok(CheckedExprNode::Intrinsic(CheckedIntrinsicExprNode::MemTransmute {
                     data: self.program.exprs.alloc_item(data),
-                    target_type: self.substitute_all(target_type, ctx)?,
+                    target_type,
                     location,
                 }));
             }
             IntrinsicExprNode::MemSizeOf { query_type: ty, location } => {
                 let ty = self.typecheck(&ty, ctx)?;
+                let ty = self.substitute_all(ty, ctx)?;
+                validate_sized_type(ty, location, true, false, ctx)?;
 
                 return Ok(CheckedExprNode::Intrinsic(CheckedIntrinsicExprNode::MemSizeOf {
                     query_type: ty,
@@ -1024,6 +1189,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
                 let method_id = self.visit_expr(method_id, ctx)?;
                 let inputs = self.visit_expr(inputs, ctx)?;
                 let return_type = self.typecheck(&return_type, ctx)?;
+                self.validate_invoke_args(&contract_id, &method_id, &inputs, ctx)?;
 
                 Ok(CheckedExprNode::Intrinsic(CheckedIntrinsicExprNode::InvokeSync {
                     contract_id: self.program.exprs.alloc_item(contract_id),
@@ -1042,6 +1208,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
                 let contract_id = self.visit_expr(contract_id, ctx)?;
                 let method_id = self.visit_expr(method_id, ctx)?;
                 let inputs = self.visit_expr(inputs, ctx)?;
+                self.validate_invoke_args(&contract_id, &method_id, &inputs, ctx)?;
 
                 Ok(CheckedExprNode::Intrinsic(CheckedIntrinsicExprNode::InvokeDeferred {
                     contract_id: self.program.exprs.alloc_item(contract_id),
@@ -1055,6 +1222,29 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
                 let pub_key = self.visit_expr(pub_key, ctx)?;
                 let msg = self.visit_expr(msg, ctx)?;
                 let sig = self.visit_expr(sig, ctx)?;
+                let u32_ty = UncheckedType::Basic(Identifier::new(IdentId::TYPE_U32, location));
+                let u32x16_ty = self.typecheck(&UncheckedType::Array(Box::new(u32_ty), ConstValue::Felt(16), location), ctx)?;
+                if !self.unify(pub_key.ty(), u32x16_ty, ctx) {
+                    return Err(Error::TypeMismatch {
+                        location: pub_key.location(),
+                        expected: vec![u32x16_ty],
+                        found: pub_key.ty(),
+                    });
+                }
+                if !self.unify(msg.ty(), HASH_TYPE, ctx) {
+                    return Err(Error::TypeMismatch {
+                        location: msg.location(),
+                        expected: vec![HASH_TYPE],
+                        found: msg.ty(),
+                    });
+                }
+                if !self.unify(sig.ty(), u32x16_ty, ctx) {
+                    return Err(Error::TypeMismatch {
+                        location: sig.location(),
+                        expected: vec![u32x16_ty],
+                        found: sig.ty(),
+                    });
+                }
                 Ok(CheckedExprNode::Intrinsic(CheckedIntrinsicExprNode::Secp256k1Verify {
                     pub_key: self.program.exprs.alloc_item(pub_key),
                     msg: self.program.exprs.alloc_item(msg),
@@ -1255,8 +1445,24 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
         // TODO: remove clone
         let value_node = ctx.expression(node).as_value().cloned().unwrap();
         match value_node {
-            ValueNode::Felt(f, location) => Ok(CheckedExprNode::Value(CheckedValueNode::Felt(f.clone(), location))),
+            ValueNode::Felt(f, location) => {
+                if let Some(&width) = self.promoted_literal_widths.get(&node) {
+                    let number = ContextFelt::get_u64(&f);
+                    let mut limbs = [0u32; 8];
+                    limbs[0] = number as u32;
+                    limbs[1] = (number >> 32) as u32;
+                    Ok(CheckedExprNode::Value(CheckedValueNode::Uint(limbs, width, location)))
+                } else {
+                    Ok(CheckedExprNode::Value(CheckedValueNode::Felt(f.clone(), location)))
+                }
+            }
             ValueNode::IntLiteral(value, location) => {
+                if let Some(&width) = self.promoted_literal_widths.get(&node) {
+                    let mut limbs = [0u32; 8];
+                    limbs[0] = value as u32;
+                    limbs[1] = (value >> 32) as u32;
+                    return Ok(CheckedExprNode::Value(CheckedValueNode::Uint(limbs, width, location)));
+                }
                 if value >= GOLDILOCKS_PRIME {
                     return Err(Error::IntegerLiteralOutOfRange { location, value });
                 }
@@ -1349,8 +1555,24 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
                 // scope), which then causes `new Struct { ... }` to be typed as
                 // the polymorphic base type.
                 let struct_type_id = checked_path_node.ty();
-                let fields = ctx.symbols[struct_type_id].as_struct().unwrap().fields.clone();
+                let fields = ctx.symbols[struct_type_id]
+                    .as_struct()
+                    .ok_or(Error::TypeMismatch {
+                        location,
+                        expected: vec![],
+                        found: struct_type_id,
+                    })?
+                    .fields
+                    .clone();
                 let generic_parameters = ctx.symbols[struct_type_id].generic_parameters();
+                for field_name in data.keys() {
+                    if !fields.contains_key(field_name) {
+                        return Err(Error::UnresolvedMember {
+                            location,
+                            member_name: field_name.id,
+                        });
+                    }
+                }
                 if fields.len() != data.len() {
                     return Err(anyhow!(format!(
                         "Expected {} fields for Struct {} but found {} fields",
@@ -1361,9 +1583,25 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
                     .into());
                 }
 
+                let struct_def_ty = self.poly_of(struct_type_id, ctx).unwrap_or(struct_type_id);
+                let same_module = ctx.symbols.is_in_same_module(ctx.symbols[struct_def_ty].scope_id());
                 let mut new_data = IndexMap::new();
-                for (field_name, CheckedStructField { ty: field_type, .. }) in fields {
-                    let field_value = self.visit_expected(data.get(&field_name).unwrap().clone(), field_type, ctx)?;
+                for (field_name, CheckedStructField { ty: field_type, visibility, .. }) in fields {
+                    if !visibility.is_public() && !same_module {
+                        return Err(Error::MemberNotPublic {
+                            location,
+                            ty: struct_type_id,
+                            field: field_name.id,
+                        });
+                    }
+                    let field_expr = data.get(&field_name).ok_or_else(|| {
+                        anyhow!(format!(
+                            "Missing field {} for Struct {}",
+                            ctx.ident(field_name),
+                            ctx.ident(ctx.symbols[struct_type_id].name())
+                        ))
+                    })?;
+                    let field_value = self.visit_expected(*field_expr, field_type, ctx)?;
                     if !self.unify(field_type, field_value.ty(), ctx) {
                         return Err(Error::TypeMismatch {
                             location: field_value.location(),
@@ -1691,14 +1929,34 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
         let declared_parameters = simple_callee
             .as_ref()
             .and_then(|callee| ctx.symbols[callee.ty()].try_signature())
-            .map(|signature| signature.parameters);
+            .map(|signature| signature.parameters)
+            .or_else(|| {
+                let path_node = ctx.expression(call_node.callee).as_path()?.clone();
+                let root = path_node.root.as_ref()?;
+                let target = path_node.target.as_basic()?;
+                let mut root_type_id = self.typecheck(root, ctx).ok()?;
+                let mut step_trait_ty = if let Some((_, trait_ty, _)) = root.as_trait_cast() {
+                    Some(self.typecheck(trait_ty, ctx).ok()?)
+                } else {
+                    None
+                };
+                for segment in &path_node.segments {
+                    let segment = segment.basic_target()?;
+                    root_type_id = self.find_member(root_type_id, step_trait_ty.take(), Some(segment.location), segment, None, ctx).ok()?;
+                }
+                let callee_ty = self.find_member(root_type_id, step_trait_ty, Some(target.location), target, None, ctx).ok()?;
+                ctx.symbols[callee_ty]
+                    .try_signature()
+                    .filter(|signature| signature.parameters.len() == call_node.args.len())
+                    .map(|signature| signature.parameters)
+            });
         let mut args: Vec<Option<CheckedExprNode<F>>> = vec![None; call_node.args.len()];
         let mut inferred_type_vars: HashMap<TypeId, TypeId> = HashMap::new();
         let mut deferred_int_args: Vec<(usize, ExprId, TypeId)> = Vec::new();
         for (index, arg) in call_node.args.iter().enumerate() {
             if let Some(&expected) = declared_parameters.as_ref().and_then(|parameters| parameters.get(index)) {
                 if ctx.symbols[expected].is_type_variable()
-                    && matches!(ctx.expression(*arg), ExprNode::Value(ValueNode::IntLiteral(..)))
+                    && is_unsuffixed_int_literal(*arg, ctx)
                 {
                     deferred_int_args.push((index, *arg, expected));
                     continue;
@@ -1757,11 +2015,14 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
                             })?;
                             root_type_id = self.find_member(root_type_id, step_trait_ty.take(), Some(segment.location), segment, None, ctx)?;
                         }
-                        let trait_ty = step_trait_ty.or_else(|| {
-                            self.visit_expr(call_node.callee, ctx)
-                                .ok()
-                                .and_then(|expr| expr.as_path().and_then(|path| path.trait_ty))
-                        });
+                        let trait_ty = match step_trait_ty {
+                            Some(ty) => Some(ty),
+                            None => match self.visit_expr(call_node.callee, ctx) {
+                                Ok(expr) => expr.as_path().and_then(|path| path.trait_ty),
+                                Err(err @ Error::MemberNotPublic { .. }) => return Err(err),
+                                Err(_) => None,
+                            },
+                        };
                         let callee_ty = self.find_member(
                             root_type_id,
                             trait_ty,
@@ -1941,10 +2202,50 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
             }
         };
 
-        let mut args = Vec::new();
-        for arg in call_node.args.iter() {
-            args.push(self.visit_expr(*arg, ctx)?);
+        let arg_offset = usize::from(!is_type_receiver);
+        let declared_parameters = ctx
+            .expression(call_node.callee)
+            .as_member_access()
+            .cloned()
+            .and_then(|member_access_node| {
+                self.find_member(
+                    receiver_ty,
+                    None,
+                    Some(member_access_node.field.location),
+                    member_access_node.field,
+                    None,
+                    ctx,
+                )
+                .ok()
+            })
+            .and_then(|callee_ty| ctx.symbols[callee_ty].try_signature())
+            .filter(|signature| signature.parameters.len() == call_node.args.len() + arg_offset)
+            .map(|signature| signature.parameters);
+        let mut args: Vec<Option<CheckedExprNode<F>>> = vec![None; call_node.args.len()];
+        let mut inferred_type_vars: HashMap<TypeId, TypeId> = HashMap::new();
+        let mut deferred_int_args: Vec<(usize, ExprId, TypeId)> = Vec::new();
+        for (index, arg) in call_node.args.iter().enumerate() {
+            if let Some(&expected) = declared_parameters.as_ref().and_then(|parameters| parameters.get(index + arg_offset)) {
+                if ctx.symbols[expected].is_type_variable()
+                    && is_unsuffixed_int_literal(*arg, ctx)
+                {
+                    deferred_int_args.push((index, *arg, expected));
+                    continue;
+                }
+                let checked = self.visit_expected(*arg, expected, ctx)?;
+                if ctx.symbols[expected].is_type_variable() {
+                    inferred_type_vars.entry(expected).or_insert(checked.ty());
+                }
+                args[index] = Some(checked);
+            } else {
+                args[index] = Some(self.visit_expr(*arg, ctx)?);
+            }
         }
+        for (index, arg, param_ty) in deferred_int_args {
+            let expected = inferred_type_vars.get(&param_ty).copied().unwrap_or(param_ty);
+            args[index] = Some(self.visit_expected(arg, expected, ctx)?);
+        }
+        let args: Vec<CheckedExprNode<F>> = args.into_iter().map(|arg| arg.expect("every call argument visited")).collect();
 
         let expected_parameters: Vec<TypeId> = if is_type_receiver {
             args.iter().map(|arg| arg.ty()).collect()
@@ -1992,18 +2293,13 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
             });
         }
 
-        let arg_offset = if is_type_receiver {
-            0
-        } else {
-            if !self.unify(signature.parameters[0], receiver_ty, ctx) {
-                return Err(Error::TypeMismatch {
-                    location: call_node.location,
-                    expected: vec![signature.parameters[0]],
-                    found: receiver_ty,
-                });
-            }
-            1
-        };
+        if !is_type_receiver && !self.unify(signature.parameters[0], receiver_ty, ctx) {
+            return Err(Error::TypeMismatch {
+                location: call_node.location,
+                expected: vec![signature.parameters[0]],
+                found: receiver_ty,
+            });
+        }
 
         for (i, arg) in args.iter().enumerate() {
             if !self.unify(signature.parameters[i + arg_offset], arg.ty(), ctx) {
@@ -2064,7 +2360,18 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
         // TODO: remove clone
         let cast_node = ctx.expression(node).as_cast().cloned().unwrap();
         let target_type = self.typecheck(&cast_node.target_type, ctx)?;
-        let src_expr = self.visit_expected(cast_node.value, target_type, ctx)?;
+        let mut inner = cast_node.value;
+        while let ExprNode::Parentheses(wrapped) = ctx.expression(inner) {
+            inner = *wrapped;
+        }
+        let src_expr = if matches!(
+            ctx.expression(inner),
+            ExprNode::Value(ValueNode::IntLiteral(_, _) | ValueNode::Felt(_, _))
+        ) {
+            self.visit_expected(cast_node.value, target_type, ctx)?
+        } else {
+            self.visit_expr(cast_node.value, ctx)?
+        };
         let src_type = src_expr.ty();
 
         if !(src_type.uint_width().map_or(false, |w| w != UintWidth::U32) && target_type == BOOL_TYPE)
@@ -2207,19 +2514,6 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
         let expected = if wide_shift { U32_TYPE } else { checked_lhs.ty() };
         let checked_rhs = self.visit_expected(assignment_node.value, expected, ctx)?;
 
-        if let CheckedExprNode::Path(path) = &checked_lhs {
-            if let Some(var_id) = path.variable {
-                if !ctx.symbols[var_id].qualifier.is_mutable
-                    && matches!(&ctx.symbols[path.type_id], Type::Felt | Type::Bool | Type::Uint(_))
-                {
-                    return Err(Error::ImmutableVariable {
-                        location: assignment_node.location,
-                        variable: ctx.symbols[var_id].name.id,
-                    });
-                }
-            }
-        }
-
         let lhs_ty = checked_lhs.ty();
         let rhs_ty = checked_rhs.ty();
         let lhs_is_storage_ref = self.is_storage_ref_type(lhs_ty, ctx)?;
@@ -2227,8 +2521,33 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
         if wide_shift && rhs_ty != U32_TYPE {
             return Err(Error::TypeMismatch { location: assignment_node.location, expected: vec![U32_TYPE], found: rhs_ty });
         }
-        if !lhs_is_storage_ref && (self.unify(lhs_ty, rhs_ty, ctx) || wide_shift) {
-            let resolved_lhs_ty = self.substitute_all(lhs_ty, ctx)?;
+        if !lhs_is_storage_ref {
+            let mut root_expr = &checked_lhs;
+            let var_id = loop {
+                match root_expr {
+                    CheckedExprNode::Path(path) => break path.variable,
+                    CheckedExprNode::MemberAccess(member) => root_expr = &self.program[member.target],
+                    CheckedExprNode::IndexAccess(index) => root_expr = &self.program[index.target],
+                    CheckedExprNode::TupleAccess(tuple) => root_expr = &self.program[tuple.target],
+                    _ => break None,
+                }
+            };
+            let Some(var_id) = var_id else {
+                return Err(Error::InvalidAssignmentTarget {
+                    location: assignment_node.location,
+                });
+            };
+            if !ctx.symbols[var_id].qualifier.is_mutable {
+                return Err(Error::ImmutableVariable {
+                    location: assignment_node.location,
+                    variable: ctx.symbols[var_id].name.id,
+                });
+            }
+        }
+        let resolved_lhs_ty = self.substitute_all(lhs_ty, ctx)?;
+        let builtin_assign_eligible = assignment_node.operator == AssignmentOperator::Eq
+            || matches!(&ctx.symbols[resolved_lhs_ty], Type::Felt | Type::Bool | Type::Uint(_));
+        if !lhs_is_storage_ref && builtin_assign_eligible && (self.unify(lhs_ty, rhs_ty, ctx) || wide_shift) {
             if matches!(&ctx.symbols[resolved_lhs_ty], Type::Bool)
                 && !matches!(assignment_node.operator, AssignmentOperator::Eq | AssignmentOperator::BitXorAssign)
             {
@@ -2273,11 +2592,16 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
             });
         }
         let current_scope_id = ctx.symbols.current_scope_id().unwrap();
+        let var_ty = if variable_node.qualifier.is_mutable {
+            self.unwrap_const_type(rhs_ty, ctx)
+        } else {
+            rhs_ty
+        };
         let var_id = ctx
             .symbols
             .declare_variable(CheckedVariable::new(
                 variable_node.name,
-                rhs_ty,
+                var_ty,
                 variable_node.qualifier,
                 current_scope_id,
                 variable_node.location,
@@ -2290,7 +2614,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
 
         let checked_variable = CheckedVariableNode {
             name: variable_node.name,
-            ty: self.substitute_all(rhs_ty, ctx)?,
+            ty: self.substitute_all(var_ty, ctx)?,
             qualifier: variable_node.qualifier,
             value: self.program.exprs.alloc_item(checked_expr),
             scope_id: current_scope_id,
@@ -3010,9 +3334,10 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
         }
 
         let current_scope_id = ctx.symbols.current_scope_id().unwrap();
+        let loop_var_ty = self.unwrap_const_type(resolved_start, ctx);
         let variable = CheckedVariable::new(
             for_node.variable,
-            start.ty(),
+            loop_var_ty,
             TypeQualifier::new(true, for_node.location),
             current_scope_id,
             for_node.location,
@@ -3187,7 +3512,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
         };
 
         let checked_body = {
-            let checked_body = self.visit_expr(function.body.clone(), ctx)?;
+            let checked_body = self.visit_expected(function.body.clone(), expected_return_type, ctx)?;
             let actual_return_type = checked_body.ty();
             if !self.unify(expected_return_type, actual_return_type, ctx) {
                 return Err(Error::TypeMismatch {
@@ -3309,7 +3634,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
             );
         }
 
-        let mut unimplemented_methods: HashSet<DefId> = trait_node.unchecked_body.iter().cloned().collect();
+        let mut unimplemented_methods: IndexSet<DefId> = trait_node.unchecked_body.iter().cloned().collect();
         let mut checked_methods = Vec::with_capacity(trait_node.body.len());
         let mut generated_default_methods = Vec::new();
 
@@ -3335,7 +3660,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
                     trait_name: trait_node.name.id,
                     method_name: method.name.id,
                 })?;
-            unimplemented_methods.remove(&trait_node.unchecked_body[i]);
+            unimplemented_methods.shift_remove(&trait_node.unchecked_body[i]);
             checked_methods.push(method_id);
         }
 
@@ -3541,6 +3866,30 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
         Ok(CheckedStmtNode::Expression(self.program.exprs.alloc_item(call)))
     }
 
+    fn validate_invoke_args(
+        &mut self,
+        contract_id: &CheckedExprNode<F>,
+        method_id: &CheckedExprNode<F>,
+        inputs: &CheckedExprNode<F>,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> Result<()> {
+        if !self.unify(contract_id.ty(), FELT_TYPE, ctx) {
+            return Err(Error::TypeMismatch {
+                location: contract_id.location(),
+                expected: vec![FELT_TYPE],
+                found: contract_id.ty(),
+            });
+        }
+        if !self.unify(method_id.ty(), FELT_TYPE, ctx) {
+            return Err(Error::TypeMismatch {
+                location: method_id.location(),
+                expected: vec![FELT_TYPE],
+                found: method_id.ty(),
+            });
+        }
+        validate_invoke_inputs_type(inputs.ty(), inputs.location(), ctx)
+    }
+
     pub(crate) fn is_storage_ref_type(&mut self, ty: TypeId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> Result<bool> {
         self.is_storage_ref_type_inner(ty, &mut HashSet::new(), ctx)
     }
@@ -3668,6 +4017,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
             active_trait_impl_tys: Vec::new(),
             prelude_imported_keys: HashSet::new(),
             rewritten_var_tys: Vec::new(),
+            promoted_literal_widths: HashMap::new(),
             _marker: std::marker::PhantomData,
         }
     }
@@ -3715,73 +4065,105 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
     }
 
     fn visit_expected(&mut self, node: ExprId, expected: TypeId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> Result<CheckedExprNode<F>> {
-        self.promote_integer_literals(node, expected, ctx);
-        self.visit_expr(node, ctx)
+        let mut promoted = Vec::new();
+        self.collect_literal_promotions(node, expected, ctx, &mut promoted);
+        let mut saved = Vec::with_capacity(promoted.len());
+        for (expr_id, width) in promoted {
+            let prev = self.promoted_literal_widths.insert(expr_id, width);
+            saved.push((expr_id, prev));
+        }
+        let result = self.visit_expr(node, ctx);
+        for (expr_id, prev) in saved.into_iter().rev() {
+            if let Some(width) = prev {
+                self.promoted_literal_widths.insert(expr_id, width);
+            } else {
+                self.promoted_literal_widths.remove(&expr_id);
+            }
+        }
+        result
     }
 
-    // Promote a bare integer/Felt literal when a wide uint type is expected.
-    fn promote_integer_literals(&mut self, node: ExprId, expected: TypeId, ctx: &mut TypeCheckerVisitorContext<F, C>) {
+    fn collect_literal_promotions(
+        &self,
+        node: ExprId,
+        expected: TypeId,
+        ctx: &TypeCheckerVisitorContext<F, C>,
+        out: &mut Vec<(ExprId, UintWidth)>,
+    ) {
         let expected = match &ctx.symbols[expected] {
             Type::Const(const_node) => const_node.ty,
             _ => expected,
         };
-        let expression = ctx.expression(node).clone();
-        match expression {
-            ExprNode::Value(ValueNode::IntLiteral(number, location))
+        match ctx.expression(node) {
+            ExprNode::Value(ValueNode::IntLiteral(_, _)) | ExprNode::Value(ValueNode::Felt(_, _))
                 if let Some(width) = expected.uint_width().filter(|width| *width != UintWidth::U32) =>
             {
-                let mut limbs = [0u32; 8];
-                limbs[0] = number as u32;
-                limbs[1] = (number >> 32) as u32;
-                ctx.program.exprs[node] = ExprNode::Value(ValueNode::Uint(limbs, width, location));
-            }
-            ExprNode::Value(ValueNode::Felt(value, location))
-                if let Some(width) = expected.uint_width().filter(|width| *width != UintWidth::U32) =>
-            {
-                let number = ContextFelt::get_u64(&value);
-                let mut limbs = [0u32; 8];
-                limbs[0] = number as u32;
-                limbs[1] = (number >> 32) as u32;
-                ctx.program.exprs[node] = ExprNode::Value(ValueNode::Uint(limbs, width, location));
+                out.push((node, width));
             }
             ExprNode::Binary(binary) if expected.uint_width().map_or(false, |width| width != UintWidth::U32) => {
                 if !matches!(binary.operator, BinaryOperator::Eq | BinaryOperator::Neq | BinaryOperator::Lt | BinaryOperator::Lte | BinaryOperator::Gt | BinaryOperator::Gte | BinaryOperator::And | BinaryOperator::Or) {
-                    self.promote_integer_literals(binary.lhs, expected, ctx);
+                    self.collect_literal_promotions(binary.lhs, expected, ctx, out);
                     if !matches!(binary.operator, BinaryOperator::BitShl | BinaryOperator::BitShr) {
-                        self.promote_integer_literals(binary.rhs, expected, ctx);
+                        self.collect_literal_promotions(binary.rhs, expected, ctx, out);
                     }
                 }
             }
-            ExprNode::Parentheses(inner) => self.promote_integer_literals(inner, expected, ctx),
-            ExprNode::Unary(unary) if expected.uint_width().map_or(false, |width| width != UintWidth::U32) => self.promote_integer_literals(unary.rhs, expected, ctx),
+            ExprNode::Parentheses(inner) => self.collect_literal_promotions(*inner, expected, ctx, out),
+            ExprNode::Unary(unary) if expected.uint_width().map_or(false, |width| width != UintWidth::U32) => {
+                self.collect_literal_promotions(unary.rhs, expected, ctx, out);
+            }
             ExprNode::BlockExpr(block) => {
-                if let Some(expression) = block.expr { self.promote_integer_literals(expression, expected, ctx); }
-                for statement in block.stmts {
-                    match ctx.statement(statement).clone() {
-                        StmtNode::Return(ret) => if let Some(expression) = ret.expr_id { self.promote_integer_literals(expression, expected, ctx); },
-                        StmtNode::Expression(expression) => if matches!(ctx.expression(expression), ExprNode::IfExpr(_) | ExprNode::BlockExpr(_) | ExprNode::Match(_)) { self.promote_integer_literals(expression, expected, ctx); },
+                if let Some(expression) = block.expr {
+                    self.collect_literal_promotions(expression, expected, ctx, out);
+                }
+                for &statement in &block.stmts {
+                    match ctx.statement(statement) {
+                        StmtNode::Return(ret) => {
+                            if let Some(expression) = ret.expr_id {
+                                self.collect_literal_promotions(expression, expected, ctx, out);
+                            }
+                        }
+                        StmtNode::Expression(expression) => {
+                            if matches!(ctx.expression(*expression), ExprNode::IfExpr(_) | ExprNode::BlockExpr(_) | ExprNode::Match(_)) {
+                                self.collect_literal_promotions(*expression, expected, ctx, out);
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
             ExprNode::IfExpr(branches) => {
-                self.promote_integer_literals(branches.if_branch.body, expected, ctx);
-                for branch in branches.elseif_branches { self.promote_integer_literals(branch.body, expected, ctx); }
-                if let Some(branch) = branches.else_branch { self.promote_integer_literals(branch, expected, ctx); }
+                self.collect_literal_promotions(branches.if_branch.body, expected, ctx, out);
+                for branch in &branches.elseif_branches {
+                    self.collect_literal_promotions(branch.body, expected, ctx, out);
+                }
+                if let Some(branch) = branches.else_branch {
+                    self.collect_literal_promotions(branch, expected, ctx, out);
+                }
             }
-            ExprNode::Match(matched) => for arm in matched.arms { self.promote_integer_literals(arm.body, expected, ctx); },
+            ExprNode::Match(matched) => {
+                for arm in &matched.arms {
+                    self.collect_literal_promotions(arm.body, expected, ctx, out);
+                }
+            }
             ExprNode::Value(ValueNode::Array(_, elements, _)) => {
                 if let Type::Array(array) = &ctx.symbols[expected] {
                     let inner = array.inner_ty;
-                    for element in elements { self.promote_integer_literals(element, inner, ctx); }
+                    for &element in elements {
+                        self.collect_literal_promotions(element, inner, ctx, out);
+                    }
                 }
             }
             ExprNode::Value(ValueNode::ArrayRepeat(element, _, _)) => {
-                if let Type::Array(array) = &ctx.symbols[expected] { self.promote_integer_literals(element, array.inner_ty, ctx); }
+                if let Type::Array(array) = &ctx.symbols[expected] {
+                    self.collect_literal_promotions(*element, array.inner_ty, ctx, out);
+                }
             }
             ExprNode::Tuple(tuple) => {
-                if let Type::Tuple(types) = ctx.symbols[expected].clone() {
-                    for (element, ty) in tuple.elements.into_iter().zip(types) { self.promote_integer_literals(element, ty, ctx); }
+                if let Type::Tuple(types) = &ctx.symbols[expected] {
+                    for (&element, &ty) in tuple.elements.iter().zip(types.iter()) {
+                        self.collect_literal_promotions(element, ty, ctx, out);
+                    }
                 }
             }
             _ => {}

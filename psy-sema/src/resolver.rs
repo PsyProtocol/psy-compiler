@@ -1,7 +1,7 @@
 use psy_ast::{IdentId, Identifier, ModuleId, PathNode, UncheckedType, UseNode, VisitorContext};
 use psy_vm::dpn::ops::context_trait::ContextFelt;
 
-use crate::{CheckedPathNode, Error, Implementer, Result, TypeChecker, TypeCheckerVisitorContext, TypeId, TypeKey};
+use crate::{CheckedPathNode, Error, Implementer, Result, ScopeKind, TypeChecker, TypeCheckerVisitorContext, TypeId, TypeKey};
 
 #[derive(Debug)]
 pub struct ResolverCtxt {}
@@ -168,7 +168,11 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
                     let type_id = if let Some(trait_ty) = resolved_trait_ty {
                         let method_type_id =
                             self.find_member(root_type_id, Some(trait_ty), Some(path.location), path_target.id, None, ctx)?;
-                        if !path.is_ty && !ctx.symbols[method_type_id].visibility().is_public() {
+                        if !path.is_ty
+                            && !ctx.symbols[method_type_id].visibility().is_public()
+                            && !ctx.symbols.is_in_same_module(ctx.symbols[method_type_id].scope_id())
+                            && ctx.symbols[ctx.symbols[method_type_id].scope_id()].kind != ScopeKind::TraitMethod
+                        {
                             return Err(Error::MemberNotPublic {
                                 location: path.location,
                                 ty: root_type_id,
@@ -499,7 +503,10 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
         if path.is_ty {
             return Ok(method_type_id);
         }
-        if !ctx.symbols[method_type_id].visibility().is_public() {
+        if !ctx.symbols[method_type_id].visibility().is_public()
+            && !ctx.symbols.is_in_same_module(ctx.symbols[method_type_id].scope_id())
+            && ctx.symbols[ctx.symbols[method_type_id].scope_id()].kind != ScopeKind::TraitMethod
+        {
             return Err(Error::MemberNotPublic {
                 location: path.location,
                 ty: root,

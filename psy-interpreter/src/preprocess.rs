@@ -6,12 +6,16 @@ use psy_vm::dpn::ops::context_trait::ContextFelt;
 
 #[derive(Debug)]
 pub struct StorageProcessor<'a> {
+    current_module: Option<ModuleId>,
     _marker: PhantomData<&'a ()>,
 }
 
 impl<'a> StorageProcessor<'a> {
     pub fn new() -> Self {
-        Self { _marker: PhantomData }
+        Self {
+            current_module: None,
+            _marker: PhantomData,
+        }
     }
 
     fn has_ref_type_attr<F: Clone + From<u32>, C, V: VisitorContext<F, C, Expr = ExprNode<F>, Stmt = StmtNode, Definition = DefinitionNode>>(
@@ -46,6 +50,143 @@ impl<'a> StorageProcessor<'a> {
         struct_node.fields.values().any(|field| self.is_map_ref_type(&field.ty, ctx))
     }
 
+    fn crate_root_of<F: Clone + From<u32>>(program: &Program<F>, mut module_id: ModuleId) -> ModuleId {
+        while let Some(parent) = program.modules[module_id].parent() {
+            module_id = parent;
+        }
+        module_id
+    }
+
+    fn resolve_module_segments<F: Clone + From<u32>>(
+        program: &Program<F>,
+        from_module: ModuleId,
+        first: IdentId,
+        rest: &[IdentId],
+    ) -> Option<ModuleId> {
+        let first_name = program[first].0.as_str();
+        let mut current = match first_name {
+            "crate" => Self::crate_root_of(program, from_module),
+            "self" => from_module,
+            "super" => program.modules[from_module].parent()?,
+            _ => {
+                if let Some(&child) = program.modules[from_module]
+                    .children()
+                    .iter()
+                    .find(|&&c| program.modules[c].data().name.id == first)
+                {
+                    child
+                } else {
+                    let crate_root = Self::crate_root_of(program, from_module);
+                    if let Some(&child) = program.modules[crate_root]
+                        .children()
+                        .iter()
+                        .find(|&&c| program.modules[c].data().name.id == first)
+                    {
+                        child
+                    } else {
+                        let dep_matches: Vec<ModuleId> = program
+                            .modules
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, node)| {
+                                (node.parent().is_none() && node.data().name.id == first).then_some(ModuleId(idx))
+                            })
+                            .collect();
+                        if dep_matches.len() == 1 {
+                            dep_matches[0]
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+        };
+        for &seg in rest {
+            let seg_name = program[seg].0.as_str();
+            current = match seg_name {
+                "self" => current,
+                "super" => program.modules[current].parent()?,
+                _ => *program.modules[current]
+                    .children()
+                    .iter()
+                    .find(|&&c| program.modules[c].data().name.id == seg)?,
+            };
+        }
+        Some(current)
+    }
+
+    fn resolve_module_path<F: Clone + From<u32>>(
+        program: &Program<F>,
+        path: &PathNode,
+        from_module: Option<ModuleId>,
+    ) -> Option<(ModuleId, IdentId)> {
+        let from_module = from_module?;
+        let root_ident = path.root.as_ref()?.as_basic()?.id;
+        let mut segs = Vec::with_capacity(path.segments.len());
+        for seg in &path.segments {
+            segs.push(seg.as_basic()?.id);
+        }
+        let target_ident = path.target.as_basic()?.id;
+        let target_module = Self::resolve_module_segments(program, from_module, root_ident, &segs)?;
+        Some((target_module, target_ident))
+    }
+
+    fn resolve_def_in_module<F: Clone + From<u32>, T>(
+        program: &Program<F>,
+        scope_module: Option<ModuleId>,
+        ident_id: IdentId,
+        extract: impl Fn(&DefinitionNode) -> Option<T>,
+    ) -> Option<(Option<ModuleId>, T)> {
+        if let Some(mid) = scope_module {
+            for &def_id in &program.modules[mid].data().definitions {
+                if let Some(found) = extract(&program.defs[def_id]) {
+                    return Some((Some(mid), found));
+                }
+            }
+            for &def_id in &program.modules[mid].data().definitions {
+                let DefinitionNode::Use(use_node) = &program.defs[def_id] else {
+                    continue;
+                };
+                if use_node.target.is_some_and(|t| t.id != ident_id) {
+                    continue;
+                }
+                let rest: Vec<IdentId> = use_node.segments.iter().map(|s| s.id).collect();
+                let Some(target_mid) = Self::resolve_module_segments(program, mid, use_node.kind.id, &rest) else {
+                    continue;
+                };
+                for &target_def_id in &program.modules[target_mid].data().definitions {
+                    if let Some(found) = extract(&program.defs[target_def_id]) {
+                        return Some((Some(target_mid), found));
+                    }
+                }
+            }
+            let mut global_matches = program.defs.iter().filter_map(&extract);
+            let first = global_matches.next()?;
+            return if global_matches.next().is_none() {
+                Some((None, first))
+            } else {
+                None
+            };
+        }
+        program.defs.iter().find_map(&extract).map(|found| (None, found))
+    }
+
+    fn find_struct_in_module<
+        F: Clone + From<u32>,
+        C,
+        V: VisitorContext<F, C, Expr = ExprNode<F>, Stmt = StmtNode, Definition = DefinitionNode, Program = Program<F>>,
+    >(
+        &self,
+        struct_id: IdentId,
+        scope_module: Option<ModuleId>,
+        ctx: &mut V,
+    ) -> Option<(Option<ModuleId>, StructNode)> {
+        Self::resolve_def_in_module(ctx.program(), scope_module, struct_id, |def| match def {
+            DefinitionNode::Struct(s) if s.name.id == struct_id => Some(s.clone()),
+            _ => None,
+        })
+    }
+
     fn find_struct_definition<
         F: Clone + From<u32>,
         C,
@@ -55,10 +196,7 @@ impl<'a> StorageProcessor<'a> {
         struct_id: IdentId,
         ctx: &mut V,
     ) -> Option<StructNode> {
-        ctx.program().defs.iter().find_map(|def| match def {
-            DefinitionNode::Struct(s) if s.name.id == struct_id => Some(s.clone()),
-            _ => None,
-        })
+        self.find_struct_in_module(struct_id, self.current_module, ctx).map(|(_, s)| s)
     }
 
     /// The type a path denotes: its root, then each segment, then the
@@ -121,7 +259,7 @@ impl<'a> StorageProcessor<'a> {
     }
 
     /// A rooted path resolves only when every member is a single associated
-    /// type. Missing and ambiguous members fail closed.
+    /// type or a valid module path. Missing and ambiguous members fail closed.
     fn associated_path_is_resolved<
         F: Clone + From<u32>,
         C,
@@ -130,35 +268,54 @@ impl<'a> StorageProcessor<'a> {
         &self,
         ty: &UncheckedType,
         ctx: &mut V,
-        seen: &mut HashSet<String>,
+        seen: &mut HashSet<(Option<ModuleId>, String)>,
     ) -> bool {
-        if !seen.insert(format!("{ty:?}")) {
+        self.associated_path_is_resolved_in(ty, self.current_module, ctx, seen)
+    }
+
+    fn associated_path_is_resolved_in<
+        F: Clone + From<u32>,
+        C,
+        V: VisitorContext<F, C, Expr = ExprNode<F>, Stmt = StmtNode, Definition = DefinitionNode, Program = Program<F>>,
+    >(
+        &self,
+        ty: &UncheckedType,
+        scope_module: Option<ModuleId>,
+        ctx: &mut V,
+        seen: &mut HashSet<(Option<ModuleId>, String)>,
+    ) -> bool {
+        let key = (scope_module, format!("{ty:?}"));
+        if !seen.insert(key.clone()) {
             return false;
         }
         let resolved = match ty {
             UncheckedType::Path(path) => {
                 if path.root.is_some() {
-                    let Some(resolved) = self.resolve_associated_path(path, ctx) else {
-                        return false;
-                    };
-                    self.associated_path_is_resolved(&resolved, ctx, seen)
+                    if let Some((target_mod, target_ident)) = Self::resolve_module_path(ctx.program(), path, scope_module) {
+                        let basic = UncheckedType::Basic(Identifier::new(target_ident, path.location));
+                        self.associated_path_is_resolved_in(&basic, Some(target_mod), ctx, seen)
+                    } else if let Some(resolved) = self.resolve_associated_path(path, ctx) {
+                        self.associated_path_is_resolved_in(&resolved, scope_module, ctx, seen)
+                    } else {
+                        false
+                    }
                 } else {
-                    self.associated_path_is_resolved(&path.target, ctx, seen)
+                    self.associated_path_is_resolved_in(&path.target, scope_module, ctx, seen)
                 }
             }
             UncheckedType::Generic(_, params, _) | UncheckedType::Tuple(params, _) => {
-                params.iter().all(|param| self.associated_path_is_resolved(param, ctx, seen))
+                params.iter().all(|param| self.associated_path_is_resolved_in(param, scope_module, ctx, seen))
             }
-            UncheckedType::Array(elem, _, _) => self.associated_path_is_resolved(elem, ctx, seen),
-            UncheckedType::Basic(ident) => match self.type_alias_target_type(ident.id, ctx) {
-                Some(target) => self.associated_path_is_resolved(&target, ctx, seen),
+            UncheckedType::Array(elem, _, _) => self.associated_path_is_resolved_in(elem, scope_module, ctx, seen),
+            UncheckedType::Basic(ident) => match self.type_alias_target_type(ident.id, scope_module, ctx) {
+                Some((alias_mod, target)) => self.associated_path_is_resolved_in(&target, alias_mod, ctx, seen),
                 None => {
-                    let struct_id = self.underlying_struct_id(ident.id, ctx);
-                    self.find_struct_definition(struct_id, ctx).is_none_or(|definition| {
+                    let (struct_mod, struct_id) = self.underlying_struct_id(ident.id, scope_module, ctx);
+                    self.find_struct_in_module(struct_id, struct_mod, ctx).is_none_or(|(def_mod, definition)| {
                         definition
                             .fields
                             .values()
-                            .all(|field| self.associated_path_is_resolved(&field.ty, ctx, seen))
+                            .all(|field| self.associated_path_is_resolved_in(&field.ty, def_mod, ctx, seen))
                     })
                 }
             },
@@ -166,14 +323,12 @@ impl<'a> StorageProcessor<'a> {
                 .parameters
                 .iter()
                 .chain(signature.return_type.iter())
-                .all(|item| self.associated_path_is_resolved(item, ctx, seen)),
+                .all(|item| self.associated_path_is_resolved_in(item, scope_module, ctx, seen)),
             _ => true,
         };
-        seen.remove(&format!("{ty:?}"));
+        seen.remove(&key);
         resolved
     }
-
-
 
     fn type_alias_target_type<
         F: Clone + From<u32>,
@@ -182,14 +337,14 @@ impl<'a> StorageProcessor<'a> {
     >(
         &self,
         ident_id: IdentId,
+        scope_module: Option<ModuleId>,
         ctx: &mut V,
-    ) -> Option<UncheckedType> {
-        ctx.program().defs.iter().find_map(|def| match def {
+    ) -> Option<(Option<ModuleId>, UncheckedType)> {
+        Self::resolve_def_in_module(ctx.program(), scope_module, ident_id, |def| match def {
             DefinitionNode::TypeAlias(alias) if alias.name.id == ident_id => Some(alias.ty.clone()),
             _ => None,
         })
     }
-
 
     /// A type is map-bearing if it is or contains a map. Map-bearing fields
     /// start at a 4-felt-aligned offset, since a map's footprint
@@ -202,51 +357,74 @@ impl<'a> StorageProcessor<'a> {
         &self,
         ty: &UncheckedType,
         ctx: &mut V,
-        visiting: &mut HashSet<IdentId>,
+        visiting: &mut HashSet<(Option<ModuleId>, IdentId)>,
+    ) -> bool {
+        self.is_map_bearing_type_in(ty, self.current_module, ctx, visiting)
+    }
+
+    fn is_map_bearing_type_in<
+        F: Clone + From<u32>,
+        C,
+        V: VisitorContext<F, C, Expr = ExprNode<F>, Stmt = StmtNode, Definition = DefinitionNode, Program = Program<F>>,
+    >(
+        &self,
+        ty: &UncheckedType,
+        scope_module: Option<ModuleId>,
+        ctx: &mut V,
+        visiting: &mut HashSet<(Option<ModuleId>, IdentId)>,
     ) -> bool {
         match ty {
             UncheckedType::Generic(ident, params, _) => {
                 let name = ctx.ident(ident.id).0.as_str();
                 match name {
                     "Map" | "NamespacedMap" | "ContractHashMap" | "MapRef" | "NamespacedMapRef" => params.len() == 3,
-                    "StorageRef" => params.len() == 1 && self.is_map_bearing_type(&params[0], ctx, visiting),
-                    "ArrayRef" => params.len() == 2 && self.is_map_bearing_type(&params[0], ctx, visiting),
-                    _ => params.iter().any(|param| self.is_map_bearing_type(param, ctx, visiting)),
+                    "StorageRef" => params.len() == 1 && self.is_map_bearing_type_in(&params[0], scope_module, ctx, visiting),
+                    "ArrayRef" => params.len() == 2 && self.is_map_bearing_type_in(&params[0], scope_module, ctx, visiting),
+                    _ => params.iter().any(|param| self.is_map_bearing_type_in(param, scope_module, ctx, visiting)),
                 }
             }
-            UncheckedType::Array(elem_ty, _, _) => self.is_map_bearing_type(elem_ty, ctx, visiting),
+            UncheckedType::Array(elem_ty, _, _) => self.is_map_bearing_type_in(elem_ty, scope_module, ctx, visiting),
             UncheckedType::Path(path) => {
                 if path.root.is_some() {
+                    if let Some((target_mod, target_ident)) = Self::resolve_module_path(ctx.program(), path, scope_module) {
+                        let basic = UncheckedType::Basic(Identifier::new(target_ident, path.location));
+                        return self.is_map_bearing_type_in(&basic, Some(target_mod), ctx, visiting);
+                    }
                     return match self.resolve_associated_path(path, ctx) {
-                        Some(resolved) => self.is_map_bearing_type(&resolved, ctx, visiting),
+                        Some(resolved) => self.is_map_bearing_type_in(&resolved, scope_module, ctx, visiting),
                         None => false,
                     };
                 }
-                self.is_map_bearing_type(&path.target, ctx, visiting)
+                self.is_map_bearing_type_in(&path.target, scope_module, ctx, visiting)
             }
             UncheckedType::Basic(ident) => {
-                if let Some(target) = self.type_alias_target_type(ident.id, ctx) {
-                    return self.is_map_bearing_type(&target, ctx, visiting);
+                if let Some((alias_mod, target)) = self.type_alias_target_type(ident.id, scope_module, ctx) {
+                    if !visiting.insert((alias_mod, ident.id)) {
+                        return false;
+                    }
+                    let bearing = self.is_map_bearing_type_in(&target, alias_mod, ctx, visiting);
+                    visiting.remove(&(alias_mod, ident.id));
+                    return bearing;
                 }
                 // A generated Ref names its source struct. A user struct
                 // that merely ends in "Ref" is inspected by its own members.
-                let struct_id = self.underlying_struct_id(ident.id, ctx);
-                if !visiting.insert(struct_id) {
+                let (struct_mod, struct_id) = self.underlying_struct_id(ident.id, scope_module, ctx);
+                if !visiting.insert((struct_mod, struct_id)) {
                     return false;
                 }
                 let bearing = self
-                    .find_struct_definition(struct_id, ctx)
-                    .map(|s| s.fields.values().any(|field| self.is_map_bearing_type(&field.ty, ctx, visiting)))
+                    .find_struct_in_module(struct_id, struct_mod, ctx)
+                    .map(|(def_mod, s)| s.fields.values().any(|field| self.is_map_bearing_type_in(&field.ty, def_mod, ctx, visiting)))
                     .unwrap_or(false);
-                visiting.remove(&struct_id);
+                visiting.remove(&(struct_mod, struct_id));
                 bearing
             }
-            UncheckedType::Tuple(items, _) => items.iter().any(|item| self.is_map_bearing_type(item, ctx, visiting)),
+            UncheckedType::Tuple(items, _) => items.iter().any(|item| self.is_map_bearing_type_in(item, scope_module, ctx, visiting)),
             UncheckedType::FunctionSignature(signature, _) => signature
                 .parameters
                 .iter()
                 .chain(signature.return_type.iter())
-                .any(|ty| self.is_map_bearing_type(ty, ctx, visiting)),
+                .any(|ty| self.is_map_bearing_type_in(ty, scope_module, ctx, visiting)),
             _ => false,
         }
     }
@@ -261,22 +439,23 @@ impl<'a> StorageProcessor<'a> {
     >(
         &self,
         ident_id: IdentId,
+        scope_module: Option<ModuleId>,
         ctx: &mut V,
-    ) -> IdentId {
-        let Some(node) = self.find_struct_definition(ident_id, ctx) else {
-            return ident_id;
+    ) -> (Option<ModuleId>, IdentId) {
+        let Some((def_mod, node)) = self.find_struct_in_module(ident_id, scope_module, ctx) else {
+            return (scope_module, ident_id);
         };
         if !node.is_generated {
-            return ident_id;
+            return (def_mod, ident_id);
         }
         let Some(base) = ctx.ident(ident_id).0.strip_suffix("Ref").map(str::to_string) else {
-            return ident_id;
+            return (def_mod, ident_id);
         };
         let base_id = ctx.intern(base.as_str());
-        if self.find_struct_definition(base_id, ctx).is_some() {
-            base_id
+        if let Some((base_mod, _)) = self.find_struct_in_module(base_id, def_mod, ctx) {
+            (base_mod, base_id)
         } else {
-            ident_id
+            (def_mod, ident_id)
         }
     }
 
@@ -290,18 +469,15 @@ impl<'a> StorageProcessor<'a> {
         &self,
         ty: &UncheckedType,
         ctx: &mut V,
-        seen: &mut HashSet<IdentId>,
     ) -> Option<u64> {
         match ty {
             UncheckedType::Const(value, _) => value.as_u64().filter(|capacity| *capacity > 0),
             UncheckedType::Basic(ident) => {
-                if !seen.insert(ident.id) {
-                    return None;
-                }
-                let value = ctx.program().defs.iter().find_map(|def| match def {
+                let value = Self::resolve_def_in_module(ctx.program(), self.current_module, ident.id, |def| match def {
                     DefinitionNode::Const(item) if item.name.id == ident.id => Some(item.value),
                     _ => None,
-                });
+                })
+                .map(|(_, value)| value);
                 let Some(value) = value else {
                     return None;
                 };
@@ -411,8 +587,9 @@ impl<'a> StorageProcessor<'a> {
     >(
         &self,
         ty: &UncheckedType,
+        scope_module: Option<ModuleId>,
         ctx: &mut V,
-        visiting: &mut HashSet<IdentId>,
+        visiting: &mut HashSet<(Option<ModuleId>, IdentId)>,
     ) -> usize {
         match ty {
             UncheckedType::Generic(ident, params, _)
@@ -424,38 +601,47 @@ impl<'a> StorageProcessor<'a> {
             {
                 1
             }
-            UncheckedType::Array(elem_ty, _, _) => self.count_maps_in_type(elem_ty, ctx, visiting),
+            UncheckedType::Array(elem_ty, _, _) => self.count_maps_in_type(elem_ty, scope_module, ctx, visiting),
             UncheckedType::Path(path) => {
                 if path.root.is_some() {
+                    if let Some((target_mod, target_ident)) = Self::resolve_module_path(ctx.program(), path, scope_module) {
+                        let basic = UncheckedType::Basic(Identifier::new(target_ident, path.location));
+                        return self.count_maps_in_type(&basic, Some(target_mod), ctx, visiting);
+                    }
                     return match self.resolve_associated_path(path, ctx) {
-                        Some(resolved) => self.count_maps_in_type(&resolved, ctx, visiting),
+                        Some(resolved) => self.count_maps_in_type(&resolved, scope_module, ctx, visiting),
                         None => 0,
                     };
                 }
-                self.count_maps_in_type(&path.target, ctx, visiting)
+                self.count_maps_in_type(&path.target, scope_module, ctx, visiting)
             }
             UncheckedType::Basic(ident) => {
-                if let Some(target) = self.type_alias_target_type(ident.id, ctx) {
-                    return self.count_maps_in_type(&target, ctx, visiting);
+                if let Some((alias_mod, target)) = self.type_alias_target_type(ident.id, scope_module, ctx) {
+                    if !visiting.insert((alias_mod, ident.id)) {
+                        return 0;
+                    }
+                    let count = self.count_maps_in_type(&target, alias_mod, ctx, visiting);
+                    visiting.remove(&(alias_mod, ident.id));
+                    return count;
                 }
-                let struct_id = self.underlying_struct_id(ident.id, ctx);
-                if !visiting.insert(struct_id) {
+                let (struct_mod, struct_id) = self.underlying_struct_id(ident.id, scope_module, ctx);
+                if !visiting.insert((struct_mod, struct_id)) {
                     return 0;
                 }
                 let total = self
-                    .find_struct_definition(struct_id, ctx)
-                    .map(|s| s.fields.values().map(|field| self.count_maps_in_type(&field.ty, ctx, visiting)).sum())
+                    .find_struct_in_module(struct_id, struct_mod, ctx)
+                    .map(|(def_mod, s)| s.fields.values().map(|field| self.count_maps_in_type(&field.ty, def_mod, ctx, visiting)).sum())
                     .unwrap_or(0);
-                visiting.remove(&struct_id);
+                visiting.remove(&(struct_mod, struct_id));
                 total
             }
-            UncheckedType::Generic(_, params, _) => params.iter().map(|param| self.count_maps_in_type(param, ctx, visiting)).sum(),
-            UncheckedType::Tuple(items, _) => items.iter().map(|item| self.count_maps_in_type(item, ctx, visiting)).sum(),
+            UncheckedType::Generic(_, params, _) => params.iter().map(|param| self.count_maps_in_type(param, scope_module, ctx, visiting)).sum(),
+            UncheckedType::Tuple(items, _) => items.iter().map(|item| self.count_maps_in_type(item, scope_module, ctx, visiting)).sum(),
             UncheckedType::FunctionSignature(signature, _) => signature
                 .parameters
                 .iter()
                 .chain(signature.return_type.iter())
-                .map(|ty| self.count_maps_in_type(ty, ctx, visiting))
+                .map(|ty| self.count_maps_in_type(ty, scope_module, ctx, visiting))
                 .sum(),
             UncheckedType::Const(_, _) | UncheckedType::TraitCast(_, _, _) | UncheckedType::Unknown => 0,
         }
@@ -471,11 +657,11 @@ impl<'a> StorageProcessor<'a> {
         ctx: &mut V,
     ) -> usize {
         let mut visiting = HashSet::new();
-        visiting.insert(struct_node.name.id);
+        visiting.insert((self.current_module, struct_node.name.id));
         struct_node
             .fields
             .values()
-            .map(|field| self.count_maps_in_type(&field.ty, ctx, &mut visiting))
+            .map(|field| self.count_maps_in_type(&field.ty, self.current_module, ctx, &mut visiting))
             .sum()
     }
 
@@ -2680,6 +2866,27 @@ impl<'a, F: Clone + From<u32> + ContextFelt + 'static, C> AstVisitor<F, C> for S
     type Definition = DefinitionNode;
     type DefinitionResult = ();
 
+    fn visit_module(
+        &mut self,
+        module_id: ModuleId,
+        ctx: &mut <StorageProcessor<'a> as AstVisitor<F, C>>::Context,
+    ) -> Result<(), Self::Error> {
+        let prev = self.current_module.replace(module_id);
+        ctx.push_node_id(NodeId::from(module_id));
+        let len = ctx.module(module_id).definitions.len();
+        let mut result = Ok(());
+        for i in 0..len {
+            let definition = ctx.module(module_id).definitions[i];
+            if let Err(err) = self.visit_definition(definition, ctx) {
+                result = Err(err);
+                break;
+            }
+        }
+        ctx.pop_node_id();
+        self.current_module = prev;
+        result
+    }
+
     fn visit_struct(
         &mut self,
         node: DefId,
@@ -2709,9 +2916,9 @@ impl<'a, F: Clone + From<u32> + ContextFelt + 'static, C> AstVisitor<F, C> for S
         // generated Ref is excluded; its MapRef fields are the storage view of
         // a source field, not a second map.
         let has_storage_attr = s.attrs.iter().any(|a| a.name == storage_attribute_id);
-        let is_layout_root = (has_contract_attr || has_storage_attr || has_storage_derive) && !s.is_generated;
         let derives_storage_ref = s.attrs.iter().any(|a| a.is_derive() && a.properties.iter().any(|p| p.id == storage_ref_attribute_id));
-        if is_layout_root || derives_storage_ref {
+        let is_layout_root = (has_contract_attr || has_storage_attr || has_storage_derive || derives_storage_ref) && !s.is_generated;
+        if is_layout_root {
             for field in s.fields.values() {
                 let (ident, count) = match &field.ty {
                     UncheckedType::Basic(ident) => (ident, 0),
@@ -2750,7 +2957,7 @@ impl<'a, F: Clone + From<u32> + ContextFelt + 'static, C> AstVisitor<F, C> for S
                     let UncheckedType::Generic(_, params, _) = &field.ty else {
                         unreachable!("direct map has three generic arguments");
                     };
-                    if self.resolved_capacity(&params[2], ctx, &mut HashSet::new()).is_none() {
+                    if self.resolved_capacity(&params[2], ctx).is_none() {
                         return Err(psy_common::Error::Message(format!(
                             "Map capacity must be a concrete non-zero constant (field '{}' of '{}')",
                             ctx.ident(field_name.id),

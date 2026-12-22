@@ -689,3 +689,141 @@ fn main() {}
         "type not public",
     );
 }
+
+#[test]
+fn private_inherent_methods_rejected_cross_module_and_allowed_in_own_module() {
+    expect_reject(
+        "private_assoc_method_cross_module",
+        r#"
+mod inner {
+    pub struct Boxed { pub v: Felt }
+    impl Boxed {
+        fn secret() -> Felt { return 42; }
+    }
+}
+
+fn main() {
+    let x = inner::Boxed::secret();
+}
+"#,
+        "member not public",
+    );
+    expect_reject(
+        "private_receiver_method_cross_module",
+        r#"
+mod inner {
+    pub struct Boxed { pub v: Felt }
+    impl Boxed {
+        fn secret(self: Self) -> Felt { return self.v; }
+    }
+}
+
+fn main() {
+    let b = inner::Boxed { v: 1 };
+    let x = b.secret();
+}
+"#,
+        "member not public",
+    );
+    expect_reject(
+        "private_generic_method_cross_module",
+        r#"
+mod inner {
+    pub struct Wrap<T> { pub v: T }
+    impl<T> Wrap<T> {
+        fn secret(self: Self) -> T { return self.v; }
+    }
+}
+
+fn main() {
+    let w = inner::Wrap::<Felt> { v: 1 };
+    let x = w.secret();
+}
+"#,
+        "member not public",
+    );
+    expect_accept(
+        "private_method_same_module",
+        r#"
+mod inner {
+    pub struct Boxed { pub v: Felt }
+    impl Boxed {
+        fn secret(self: Self) -> Felt { return self.v; }
+        fn helper() -> Felt { return 7; }
+        pub fn run(self: Self) -> Felt {
+            return self.secret() + Self::helper();
+        }
+    }
+}
+
+fn main() {
+    let b = inner::Boxed { v: 1 };
+    let x = b.run();
+}
+"#,
+    );
+    expect_accept(
+        "trait_method_without_pub_usable_cross_module",
+        r#"
+pub trait ReadVal {
+    fn read(self: Self) -> Felt;
+}
+
+mod inner {
+    use super::ReadVal;
+    pub struct Boxed { pub v: Felt }
+    impl ReadVal for Boxed {
+        fn read(self: Self) -> Felt { return self.v; }
+    }
+}
+
+use inner::Boxed;
+use self::ReadVal;
+
+fn main() {
+    let b = Boxed { v: 3 };
+    let x = b.read();
+}
+"#,
+    );
+}
+
+#[test]
+fn private_struct_field_literal_rejected_cross_module_and_allowed_in_own_module() {
+    expect_reject(
+        "private_field_literal_cross_module",
+        r#"
+mod inner {
+    pub struct Vault {
+        pub open: Felt,
+        secret: Felt,
+    }
+}
+
+fn main() {
+    let v = inner::Vault { open: 1, secret: 2 };
+}
+"#,
+        "member not public",
+    );
+    expect_accept(
+        "private_field_literal_same_module",
+        r#"
+mod inner {
+    pub struct Vault {
+        pub open: Felt,
+        secret: Felt,
+    }
+
+    pub fn build() -> Vault {
+        return Vault { open: 1, secret: 2 };
+    }
+}
+
+fn main() {
+    let v = inner::build();
+    let x = v.open;
+}
+"#,
+    );
+}

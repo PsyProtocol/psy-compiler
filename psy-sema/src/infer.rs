@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+
 use indexmap::IndexMap;
 use itertools::Itertools;
-use psy_ast::IdentId;
+use psy_ast::{IdentId, Location};
 use psy_vm::dpn::ops::context_trait::ContextFelt;
 
 use crate::{
@@ -64,8 +66,12 @@ impl<F: Clone + From<u32> + ContextFelt, C> InferCtxt<F, C> {
 
 impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
     pub fn unify(&mut self, lhs_ty: TypeId, rhs_ty: TypeId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> bool {
-        let lhs_ty = self.substitute_all(lhs_ty, ctx).unwrap();
-        let rhs_ty = self.substitute_all(rhs_ty, ctx).unwrap();
+        let Ok(lhs_ty) = self.substitute_all(lhs_ty, ctx) else {
+            return false;
+        };
+        let Ok(rhs_ty) = self.substitute_all(rhs_ty, ctx) else {
+            return false;
+        };
 
         if lhs_ty == rhs_ty {
             return true;
@@ -75,6 +81,9 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
             (Type::Unknown, Type::Unknown) => false,
             (Type::Unknown, _) | (_, Type::Unknown) => true,
             (Type::TypeVariable(_), _) => {
+                if self.occurs_in(lhs_ty, rhs_ty, ctx, &mut HashSet::new()) {
+                    return false;
+                }
                 if self.satisfies_constraint(rhs_ty, lhs_ty, ctx) {
                     self.infcx.equate(lhs_ty, rhs_ty);
                     return true;
@@ -82,7 +91,11 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
                 false
             }
             (_, Type::TypeVariable(_)) => {
+                if self.occurs_in(rhs_ty, lhs_ty, ctx, &mut HashSet::new()) {
+                    return false;
+                }
                 if self.satisfies_constraint(lhs_ty, rhs_ty, ctx) {
+                    self.infcx.equate(rhs_ty, lhs_ty);
                     return true;
                 }
                 false
@@ -143,27 +156,97 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
         }
     }
 
+    fn occurs_in(
+        &self,
+        needle: TypeId,
+        haystack: TypeId,
+        ctx: &TypeCheckerVisitorContext<F, C>,
+        visiting: &mut HashSet<TypeId>,
+    ) -> bool {
+        if haystack == needle {
+            return true;
+        }
+        if !visiting.insert(haystack) {
+            return false;
+        }
+        let found = if let Some(bound) = self.infcx.probe(haystack) {
+            self.occurs_in(needle, bound, ctx, visiting)
+        } else {
+            match &ctx.symbols[haystack] {
+                Type::Array(array) => {
+                    self.occurs_in(needle, array.inner_ty, ctx, visiting)
+                        || self.occurs_in(needle, array.size_ty, ctx, visiting)
+                }
+                Type::Tuple(items) => items.iter().any(|&item| self.occurs_in(needle, item, ctx, visiting)),
+                Type::Struct(s) => {
+                    s.generic_parameters.iter().any(|&param| self.occurs_in(needle, param, ctx, visiting))
+                        || s.fields.values().any(|field| self.occurs_in(needle, field.ty, ctx, visiting))
+                }
+                Type::Enum(e) => e.generic_parameters.iter().any(|&param| self.occurs_in(needle, param, ctx, visiting)),
+                Type::Trait(t) => t.generic_parameters.iter().any(|&param| self.occurs_in(needle, param, ctx, visiting)),
+                Type::Const(c) => self.occurs_in(needle, c.ty, ctx, visiting),
+                Type::Function(f) => {
+                    f.generic_parameters.iter().any(|&param| self.occurs_in(needle, param, ctx, visiting))
+                        || f.parameters.iter().any(|param| self.occurs_in(needle, param.ty, ctx, visiting))
+                        || self.occurs_in(needle, f.return_type, ctx, visiting)
+                }
+                Type::FunctionSignature(sig) => {
+                    sig.parameters.iter().any(|&param| self.occurs_in(needle, param, ctx, visiting))
+                        || self.occurs_in(needle, sig.return_type, ctx, visiting)
+                }
+                _ => false,
+            }
+        };
+        visiting.remove(&haystack);
+        found
+    }
+
     pub fn substitute_all(&mut self, type_id: TypeId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> Result<TypeId> {
+        self.substitute_all_inner(type_id, &mut HashSet::new(), ctx)
+    }
+
+    fn substitute_all_inner(
+        &mut self,
+        type_id: TypeId,
+        visiting: &mut HashSet<TypeId>,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> Result<TypeId> {
         if !self.infcx.has_equations() {
             return Ok(type_id);
         }
 
-        let mut result = self.substitute_type(type_id, ctx)?;
-
-        loop {
-            let fixed_point = self.substitute_type(type_id, ctx)?;
-
-            if fixed_point == result {
-                break;
-            } else {
-                result = fixed_point;
+        let mut result = type_id;
+        let mut seen = Vec::new();
+        let outcome = loop {
+            if !visiting.insert(result) {
+                break Err(Error::UnsupportedRecursion {
+                    location: Location::default(),
+                    what: "recursive type variable substitution",
+                });
             }
+            seen.push(result);
+            match self.substitute_type_inner(result, visiting, ctx) {
+                Ok(next) if next == result => break Ok(result),
+                Ok(next) => result = next,
+                Err(err) => break Err(err),
+            }
+        };
+        for ty in seen {
+            visiting.remove(&ty);
         }
-
-        Ok(result)
+        outcome
     }
 
     pub fn substitute_type(&mut self, type_id: TypeId, ctx: &mut TypeCheckerVisitorContext<F, C>) -> Result<TypeId> {
+        self.substitute_type_inner(type_id, &mut HashSet::new(), ctx)
+    }
+
+    fn substitute_type_inner(
+        &mut self,
+        type_id: TypeId,
+        visiting: &mut HashSet<TypeId>,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> Result<TypeId> {
         if let Some(subst_type) = self.infcx.probe(type_id) {
             return Ok(subst_type);
         }
@@ -173,8 +256,8 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
 
             Type::Array(array) => {
                 let ty = Type::Array(CheckedArrayNode {
-                    inner_ty: self.substitute_all(array.inner_ty, ctx)?,
-                    size_ty: self.substitute_all(array.size_ty, ctx)?,
+                    inner_ty: self.substitute_all_inner(array.inner_ty, visiting, ctx)?,
+                    size_ty: self.substitute_all_inner(array.size_ty, visiting, ctx)?,
                     scope_id: array.scope_id,
                 });
                 let type_id = ctx.symbols.get_or_add_type(Some(ctx.symbols.primitive_scope_id()), ty.key(), ty)?;
@@ -186,7 +269,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
             Type::Tuple(tuple) => {
                 let mut new_types = Vec::new();
                 for ty in tuple {
-                    new_types.push(self.substitute_all(ty, ctx)?);
+                    new_types.push(self.substitute_all_inner(ty, visiting, ctx)?);
                 }
                 let ty = Type::Tuple(new_types);
                 ctx.symbols.get_or_add_type(Some(ctx.symbols.primitive_scope_id()), ty.key(), ty)
@@ -195,9 +278,9 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
             Type::FunctionSignature(sig) => {
                 let mut new_parameters = Vec::new();
                 for parameter in sig.parameters {
-                    new_parameters.push(self.substitute_all(parameter, ctx)?);
+                    new_parameters.push(self.substitute_all_inner(parameter, visiting, ctx)?);
                 }
-                let new_return_type = self.substitute_all(sig.return_type, ctx)?;
+                let new_return_type = self.substitute_all_inner(sig.return_type, visiting, ctx)?;
                 let ty = Type::FunctionSignature(CheckedFunctionSignature {
                     parameters: new_parameters,
                     return_type: new_return_type,
@@ -209,7 +292,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
                 let generic_parameters = func
                     .generic_parameters
                     .iter()
-                    .map(|x| self.substitute_all(*x, ctx))
+                    .map(|x| self.substitute_all_inner(*x, visiting, ctx))
                     .collect::<Result<Vec<_>>>()?;
 
                 let poly_ty = self.poly_of(type_id, ctx).unwrap();
@@ -243,7 +326,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
                     },
                 ) in struct_node.fields
                 {
-                    let substituted_type = self.substitute_all(field_type, ctx)?;
+                    let substituted_type = self.substitute_all_inner(field_type, visiting, ctx)?;
                     new_fields.insert(
                         field_name,
                         CheckedStructField {
@@ -258,7 +341,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
 
                 let mut new_generic_parameters = Vec::new();
                 for generic_param in struct_node.generic_parameters {
-                    new_generic_parameters.push(self.substitute_all(generic_param, ctx)?);
+                    new_generic_parameters.push(self.substitute_all_inner(generic_param, visiting, ctx)?);
                 }
 
                 let ty = Type::Struct(CheckedStructNode {
@@ -283,7 +366,7 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
                 let generic_parameters = trait_node
                     .generic_parameters
                     .iter()
-                    .map(|x| self.substitute_all(*x, ctx))
+                    .map(|x| self.substitute_all_inner(*x, visiting, ctx))
                     .collect::<Result<Vec<_>>>()?;
 
                 let poly_ty = self.poly_of(type_id, ctx).unwrap();
@@ -303,9 +386,98 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
 
 #[cfg(test)]
 mod tests {
+    use psy_ast::{ConstValue, Identifier, Location, ModuleNode, Program, Visibility};
+    use psy_common::FileId;
     use psy_vm::dpn::ops::sym_felt::SymFeltRef;
 
     use super::*;
+    use crate::{
+        CheckedArrayNode, CheckedExprNode, CheckedGenericParameter, CheckedProgram, Evaluator, FELT_TYPE, ScopeId, ScopeKind,
+        TypeCheckerVisitorContext,
+    };
+
+    struct StubEvaluator;
+
+    impl Evaluator<SymFeltRef, ()> for StubEvaluator {
+        fn evaluate_expr(
+            &mut self,
+            _program: &CheckedProgram<SymFeltRef>,
+            _expr: &CheckedExprNode<SymFeltRef>,
+            _ctx: &mut TypeCheckerVisitorContext<SymFeltRef, ()>,
+        ) -> anyhow::Result<crate::CheckedValueRef<SymFeltRef>> {
+            unreachable!("not used in infer unit tests")
+        }
+
+        fn to_constant(&mut self, value: SymFeltRef) -> u64 {
+            value.0 as u64
+        }
+
+        fn from_constant(&mut self, value: ConstValue) -> SymFeltRef {
+            match value {
+                ConstValue::Felt(n) => SymFeltRef(n as u128),
+                ConstValue::U32(n) => SymFeltRef(n as u128),
+                ConstValue::Bool(b) => SymFeltRef(u128::from(b)),
+                _ => SymFeltRef(0),
+            }
+        }
+    }
+
+    fn setup_checker() -> (TypeChecker<SymFeltRef, ()>, TypeCheckerVisitorContext<SymFeltRef, ()>) {
+        let mut program = Program::new();
+        program.modules.add_node(ModuleNode {
+            name: Identifier::new(IdentId(1), Location::default()),
+            file_id: FileId(0),
+            definitions: vec![],
+            modules: vec![],
+            inline_modules: vec![],
+            visibility: Visibility::Public,
+            comments: vec![],
+            location: Location::default(),
+        });
+        let mut ctx = TypeCheckerVisitorContext::new(program);
+        let modules: Vec<_> = ctx.program.modules.iter().cloned().collect();
+        ctx.symbols.load_modules(modules.iter());
+        ctx.symbols.enter_scope(ScopeId::root());
+        let prim_scope = ScopeId::root();
+        ctx.symbols.set_primitive_scope_id(prim_scope);
+        for ty in &*crate::PRIMITIVE_TYPES {
+            ctx.symbols.add_type(None, ty.key(), ty.clone()).unwrap();
+        }
+        let array_name = IdentId::TYPE_ARRAY;
+        let array_poly_ty = ctx
+            .symbols
+            .create_type(Type::Array(CheckedArrayNode {
+                inner_ty: FELT_TYPE,
+                size_ty: FELT_TYPE,
+                scope_id: prim_scope,
+            }))
+            .unwrap();
+        ctx.symbols.add_type_id(Some(prim_scope), array_name, array_poly_ty).unwrap();
+        let tc = TypeChecker::new(CheckedProgram::new(), Box::new(StubEvaluator));
+        (tc, ctx)
+    }
+
+    fn add_type_var(ctx: &mut TypeCheckerVisitorContext<SymFeltRef, ()>, id: usize) -> TypeId {
+        let scope = ctx.symbols.primitive_scope_id();
+        ctx.symbols
+            .add_type_variable(
+                ScopeKind::Function,
+                CheckedGenericParameter::new(IdentId(id), vec![], scope, Location::default()),
+            )
+            .unwrap()
+    }
+
+    fn add_array(ctx: &mut TypeCheckerVisitorContext<SymFeltRef, ()>, inner_ty: TypeId, size_ty: TypeId) -> TypeId {
+        let scope = ctx.symbols.primitive_scope_id();
+        let ty = Type::Array(CheckedArrayNode { inner_ty, size_ty, scope_id: scope });
+        ctx.symbols.get_or_add_type(Some(scope), ty.key(), ty).unwrap()
+    }
+
+    fn add_tuple(ctx: &mut TypeCheckerVisitorContext<SymFeltRef, ()>, items: Vec<TypeId>) -> TypeId {
+        let scope = ctx.symbols.primitive_scope_id();
+        let ty = Type::Tuple(items);
+        ctx.symbols.get_or_add_type(Some(scope), ty.key(), ty).unwrap()
+    }
 
     #[test]
     fn equations_track_scopes_and_contexts() {
@@ -337,5 +509,61 @@ mod tests {
         assert_eq!(infcx.probe(TypeId(0)), Some(TypeId(3)));
         infcx.exit_context();
         assert_eq!(infcx.probe(TypeId(0)), Some(TypeId(1)));
+    }
+
+    #[test]
+    fn substitute_all_resolves_multi_hop_type_variable_chain() {
+        let (mut tc, mut ctx) = setup_checker();
+        let t0 = add_type_var(&mut ctx, 500);
+        let t1 = add_type_var(&mut ctx, 501);
+        let t2 = add_type_var(&mut ctx, 502);
+        let arr_t0 = add_array(&mut ctx, t0, FELT_TYPE);
+        let arr_felt = add_array(&mut ctx, FELT_TYPE, FELT_TYPE);
+
+        tc.infcx.equate(t0, t1);
+        tc.infcx.equate(t1, t2);
+        tc.infcx.equate(t2, FELT_TYPE);
+
+        assert_eq!(tc.substitute_all(t0, &mut ctx).unwrap(), FELT_TYPE);
+        assert_eq!(tc.substitute_all(arr_t0, &mut ctx).unwrap(), arr_felt);
+    }
+
+    #[test]
+    fn unify_rejects_recursive_type_variable_occurs_check() {
+        let (mut tc, mut ctx) = setup_checker();
+        let t0 = add_type_var(&mut ctx, 510);
+        let t1 = add_type_var(&mut ctx, 511);
+        let arr_t0 = add_array(&mut ctx, t0, FELT_TYPE);
+        let tup_t1 = add_tuple(&mut ctx, vec![t1, FELT_TYPE]);
+
+        assert!(!tc.unify(t0, arr_t0, &mut ctx));
+        assert!(!tc.unify(arr_t0, t0, &mut ctx));
+        assert_eq!(tc.infcx.probe(t0), None);
+
+        tc.infcx.equate(t1, t0);
+        assert!(!tc.unify(t0, tup_t1, &mut ctx));
+        assert_eq!(tc.infcx.probe(t0), None);
+    }
+
+    #[test]
+    fn substitute_all_rejects_cyclic_type_variable_bindings() {
+        let (mut tc, mut ctx) = setup_checker();
+        let t0 = add_type_var(&mut ctx, 520);
+        let t1 = add_type_var(&mut ctx, 521);
+        tc.infcx.equate(t0, t1);
+        tc.infcx.equate(t1, t0);
+
+        let err = tc.substitute_all(t0, &mut ctx).unwrap_err();
+        assert!(matches!(err, Error::UnsupportedRecursion { .. }), "unexpected error: {err:?}");
+    }
+
+    #[test]
+    fn unify_binds_type_variable_on_right_hand_side() {
+        let (mut tc, mut ctx) = setup_checker();
+        let t0 = add_type_var(&mut ctx, 530);
+
+        assert!(tc.unify(FELT_TYPE, t0, &mut ctx));
+        assert_eq!(tc.infcx.probe(t0), Some(FELT_TYPE));
+        assert_eq!(tc.substitute_all(t0, &mut ctx).unwrap(), FELT_TYPE);
     }
 }

@@ -131,7 +131,7 @@ impl<F: Clone + From<u32> + ContextFelt> ToFelts<F> for CheckedValueRef<F> {
 
 pub trait FeltRepr<F: Clone + From<u32> + ContextFelt, C: DPNContext<F>>: Clone {
     fn encode_felts(&self) -> Vec<F>;
-    fn decode_felts(felts: &[F], ctx: &TypeCheckerVisitorContext<F, C>, target_type: TypeId) -> Self;
+    fn decode_felts(felts: &[F], ctx: &TypeCheckerVisitorContext<F, C>, target_type: TypeId) -> Option<Self>;
 }
 
 impl<F: Clone + From<u32> + ContextFelt, C: DPNContext<F>> FeltRepr<F, C> for CheckedValueRef<F> {
@@ -139,68 +139,75 @@ impl<F: Clone + From<u32> + ContextFelt, C: DPNContext<F>> FeltRepr<F, C> for Ch
         return ToFelts::to_felts(self);
     }
 
-    fn decode_felts(felts: &[F], ctx: &TypeCheckerVisitorContext<F, C>, target_type: TypeId) -> Self {
+    fn decode_felts(felts: &[F], ctx: &TypeCheckerVisitorContext<F, C>, target_type: TypeId) -> Option<Self> {
         match &ctx.symbols[target_type] {
-            Type::Felt => {
-                assert_eq!(felts.len(), 1);
-                CheckedValueRef::from_felt(felts[0].clone())
-            }
-            Type::Bool => {
-                assert_eq!(felts.len(), 1);
-                CheckedValueRef::from_bool(felts[0].clone())
-            }
+            Type::Felt => (felts.len() == 1).then(|| CheckedValueRef::from_felt(felts[0].clone())),
+            Type::Bool => (felts.len() == 1).then(|| CheckedValueRef::from_bool(felts[0].clone())),
             Type::Uint(width) => {
                 let limbs = width.limb_count();
-                assert_eq!(felts.len(), limbs);
-                CheckedValueRef::from_uint(*width, std::array::from_fn(|i| if i < limbs { felts[i].clone() } else { F::from(0u32) }))
+                (felts.len() == limbs).then(|| {
+                    CheckedValueRef::from_uint(
+                        *width,
+                        std::array::from_fn(|i| if i < limbs { felts[i].clone() } else { F::from(0u32) }),
+                    )
+                })
             }
             Type::Array(checked_array_node) => {
-                let size = ctx.size_of(checked_array_node.inner_ty);
+                let size = ctx.size_of(checked_array_node.inner_ty)?;
                 let values = if size == 0 {
                     let count = match &ctx.symbols[checked_array_node.size_ty] {
                         Type::Const(value) => match &*ctx.symbols[value.value].borrow() {
-                            CheckedValue::Felt(value) => value.get_u64() as usize,
-                            CheckedValue::Uint(value, UintWidth::U32) => value[0].get_u64() as usize,
-                            _ => panic!("Array size must be a numeric constant"),
+                            CheckedValue::Felt(value) => usize::try_from(value.get_u64()).ok()?,
+                            CheckedValue::Uint(value, UintWidth::U32) => usize::try_from(value[0].get_u64()).ok()?,
+                            _ => return None,
                         },
-                        _ => panic!("Array size must be a const type"),
+                        _ => return None,
                     };
-                    (0..count).map(|_| FeltRepr::decode_felts(&[], ctx, checked_array_node.inner_ty)).collect()
+                    (0..count)
+                        .map(|_| FeltRepr::decode_felts(&[], ctx, checked_array_node.inner_ty))
+                        .collect::<Option<Vec<_>>>()?
                 } else {
-                    felts.chunks(size).map(|chunk| FeltRepr::decode_felts(chunk, ctx, checked_array_node.inner_ty)).collect()
+                    felts
+                        .chunks(size)
+                        .map(|chunk| FeltRepr::decode_felts(chunk, ctx, checked_array_node.inner_ty))
+                        .collect::<Option<Vec<_>>>()?
                 };
 
-                Self::new_rc(CheckedValue::Array(target_type, values))
+                Some(Self::new_rc(CheckedValue::Array(target_type, values)))
             }
             Type::Struct(checked_struct_node) => {
                 let mut fields = IndexMap::new();
-                let mut field_offset = 0;
+                let mut field_offset = 0usize;
                 for (_i, (field_name, field)) in checked_struct_node.fields.iter().enumerate() {
-                    let field_size = ctx.size_of(field.ty);
-                    let field_value = FeltRepr::decode_felts(&felts[field_offset..(field_offset + field_size)], ctx, field.ty);
+                    let field_size = ctx.size_of(field.ty)?;
+                    let end = field_offset.checked_add(field_size)?;
+                    let slice = felts.get(field_offset..end)?;
+                    let field_value = FeltRepr::decode_felts(slice, ctx, field.ty)?;
                     fields.insert(field_name.clone(), field_value);
-                    field_offset += field_size;
+                    field_offset = end;
                 }
 
-                Self::new_rc(CheckedValue::Struct(target_type, fields))
+                Some(Self::new_rc(CheckedValue::Struct(target_type, fields)))
             }
             Type::Tuple(vec) => {
                 let mut elements = vec![];
-                let mut element_offset = 0;
+                let mut element_offset = 0usize;
 
                 for ty in vec {
-                    let element_size = ctx.size_of(*ty);
-                    let element = FeltRepr::decode_felts(&felts[element_offset..(element_offset + element_size)], ctx, *ty);
+                    let element_size = ctx.size_of(*ty)?;
+                    let end = element_offset.checked_add(element_size)?;
+                    let slice = felts.get(element_offset..end)?;
+                    let element = FeltRepr::decode_felts(slice, ctx, *ty)?;
                     elements.push((*ty, element));
-                    element_offset += element_size;
+                    element_offset = end;
                 }
 
-                Self::new_rc(CheckedValue::Tuple {
+                Some(Self::new_rc(CheckedValue::Tuple {
                     type_id: target_type,
                     elements,
-                })
+                }))
             }
-            _ => unreachable!(),
+            _ => None,
         }
     }
 }
@@ -1018,12 +1025,12 @@ mod tests {
 
         let felt_ty = context.symbols.create_type(Type::Felt).unwrap();
         let bool_ty = context.symbols.create_type(Type::Bool).unwrap();
-        assert_eq!(CheckedValueRef::decode_felts(&[a], &context, felt_ty).to_felt(), a);
-        assert_eq!(CheckedValueRef::decode_felts(&[a], &context, bool_ty).to_bool(), a);
+        assert_eq!(CheckedValueRef::decode_felts(&[a], &context, felt_ty).unwrap().to_felt(), a);
+        assert_eq!(CheckedValueRef::decode_felts(&[a], &context, bool_ty).unwrap().to_bool(), a);
         for width in UintWidth::ALL {
             let ty = context.symbols.create_type(Type::Uint(width)).unwrap();
             let limbs: Vec<_> = (0..width.limb_count()).map(|i| SymFeltRef::from((i + 11) as u32)).collect();
-            let decoded = CheckedValueRef::decode_felts(&limbs, &context, ty);
+            let decoded = CheckedValueRef::decode_felts(&limbs, &context, ty).unwrap();
             assert_eq!(decoded.type_id().uint_width(), Some(width));
             assert_eq!(decoded.to_felts(), limbs);
             if width == UintWidth::U32 {
@@ -1054,7 +1061,7 @@ mod tests {
                 type_id: TypeId::from(0usize),
             }))
             .unwrap();
-        let decoded = CheckedValueRef::decode_felts(&[a, b], &context, struct_ty);
+        let decoded = CheckedValueRef::decode_felts(&[a, b], &context, struct_ty).unwrap();
         assert_eq!(decoded.to_felts(), vec![a, b]);
         assert_eq!(decoded.type_id(), struct_ty);
     }
@@ -1074,12 +1081,12 @@ mod tests {
                 scope_id: crate::ScopeId::root(),
             }))
             .unwrap();
-        let decoded = CheckedValueRef::decode_felts(&[a, b], &context, array_ty);
+        let decoded = CheckedValueRef::decode_felts(&[a, b], &context, array_ty).unwrap();
         assert_eq!(decoded.to_vec(), vec![a, b]);
         assert_eq!(decoded.type_id(), array_ty);
 
         let tuple_ty = context.symbols.create_type(Type::Tuple(vec![felt_ty, felt_ty])).unwrap();
-        let tuple = CheckedValueRef::decode_felts(&[a, b], &context, tuple_ty);
+        let tuple = CheckedValueRef::decode_felts(&[a, b], &context, tuple_ty).unwrap();
         assert_eq!(tuple.to_felts(), vec![a, b]);
         assert_eq!(tuple.type_id(), tuple_ty);
     }

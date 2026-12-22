@@ -468,10 +468,18 @@ impl<F: Clone + From<u32> + ContextFelt, C> Implementer<F, C> for TypeChecker<F,
                 },
                 ctx,
             ) {
+                let impl_scope = self.program[impl_id].as_impl().unwrap().scope_id;
                 if generic_parameters == constraint.constraints {
                     let function_id = self.program[impl_id].as_impl().unwrap().body[function_idx];
                     let candidate = self.program[function_id].as_function().unwrap().type_id;
                     if candidate_matches!(candidate) {
+                        if !ctx.symbols[candidate].visibility().is_public() && !ctx.symbols.is_in_same_module(impl_scope) {
+                            return Err(Error::MemberNotPublic {
+                                location: location.unwrap_or_default(),
+                                ty,
+                                field: member,
+                            });
+                        }
                         return Ok(candidate);
                     }
                 }
@@ -480,6 +488,13 @@ impl<F: Clone + From<u32> + ContextFelt, C> Implementer<F, C> for TypeChecker<F,
                     let poly_function_id = self.program[impl_id].as_impl().unwrap().body[function_idx];
                     let poly_candidate = self.program[poly_function_id].as_function().unwrap().type_id;
                     if candidate_matches!(poly_candidate) {
+                        if !ctx.symbols[poly_candidate].visibility().is_public() && !ctx.symbols.is_in_same_module(impl_scope) {
+                            return Err(Error::MemberNotPublic {
+                                location: location.unwrap_or_default(),
+                                ty,
+                                field: member,
+                            });
+                        }
                         let instance = self.instantiate_impl(impl_id, generic_parameters.clone(), ctx)?;
                         let function_id = self.program[instance].as_impl().unwrap().body[function_idx];
                         let candidate = self.program[function_id].as_function().unwrap().type_id;

@@ -30,6 +30,8 @@ pub enum Error {
     VariableAlreadyDefined { location: Location, variable: IdentId },
     #[error("immutable variable")]
     ImmutableVariable { location: Location, variable: IdentId },
+    #[error("invalid assignment target")]
+    InvalidAssignmentTarget { location: Location },
     #[error("unresolved member")]
     UnresolvedMember { location: Location, member_name: IdentId },
     #[error("type is not callable")]

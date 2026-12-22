@@ -335,7 +335,15 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
         }
 
         if let Some(ref mut body) = checked_function.body {
-            *body = self.rewrite_expr(*body, ctx)?;
+            let fn_module = ctx.symbols.module_of_scope(checked_function.scope_id);
+            if let Some(module_id) = fn_module {
+                ctx.symbols.push_module_context(module_id);
+            }
+            let rewritten = self.rewrite_expr(*body, ctx);
+            if fn_module.is_some() {
+                ctx.symbols.pop_module_context();
+            }
+            *body = rewritten?;
         }
         for generic_parameter in &mut checked_function.generic_parameters {
             *generic_parameter = self.substitute_all(*generic_parameter, ctx)?;
@@ -426,6 +434,10 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
         self.infcx.enter_scope();
         self.rewritten_var_tys.push(HashMap::new());
 
+        let fn_module = ctx.symbols.module_of_scope(checked_function.scope_id);
+        if let Some(module_id) = fn_module {
+            ctx.symbols.push_module_context(module_id);
+        }
         let body_res: Result<()> = (|| {
             if let Some(ref mut body) = checked_function.body {
                 *body = self.rewrite_expr(*body, ctx)?;
@@ -441,6 +453,9 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
             })?;
             Ok(())
         })();
+        if fn_module.is_some() {
+            ctx.symbols.pop_module_context();
+        }
 
         self.rewritten_var_tys.pop();
         self.infcx.exit_scope();
@@ -518,7 +533,66 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                     }
                 }
             }
-            CheckedStmtNode::Definition(_def_id) => {}
+            CheckedStmtNode::Definition(def_id) => {
+                let def = self.program[*def_id].clone();
+                match def {
+                    CheckedDefinitionNode::Function(mut func) => {
+                        let old_ty = func.type_id;
+                        for generic_parameter in &mut func.generic_parameters {
+                            *generic_parameter = self.substitute_all(*generic_parameter, ctx)?;
+                        }
+                        self.rewritten_var_tys.push(HashMap::new());
+                        for parameter in &mut func.parameters {
+                            if let Some(type_path) = &mut parameter.path {
+                                parameter.ty = self.resolve_rewritten_type_path(type_path, ctx)?;
+                            } else {
+                                parameter.ty = self.substitute_all(parameter.ty, ctx)?;
+                            }
+                            if let Some(var_id) = ctx.symbols.get_variable(Some(func.scope_id), parameter.name) {
+                                if let Some(map) = self.rewritten_var_tys.last_mut() {
+                                    map.insert(var_id, parameter.ty);
+                                }
+                            }
+                        }
+                        if let Some(type_path) = &mut func.return_type_path {
+                            func.return_type = self.resolve_rewritten_type_path(type_path, ctx)?;
+                        } else {
+                            func.return_type = self.substitute_all(func.return_type, ctx)?;
+                        }
+                        let body_res = if let Some(ref mut body) = func.body {
+                            self.rewrite_expr(*body, ctx).map(|rewritten| {
+                                *body = rewritten;
+                            })
+                        } else {
+                            Ok(())
+                        };
+                        self.rewritten_var_tys.pop();
+                        body_res?;
+                        func.type_id = ctx.symbols.next_type_id(0);
+                        let new_ty = ctx.symbols.create_type(Type::Function(func.clone()))?;
+                        self.infcx.equate(old_ty, new_ty);
+                        *def_id = self.program.defs.alloc_item(CheckedDefinitionNode::Function(func));
+                    }
+                    CheckedDefinitionNode::TypeAlias(mut alias) => {
+                        alias.ty = self.substitute_all(alias.ty, ctx)?;
+                        *def_id = self.program.defs.alloc_item(CheckedDefinitionNode::TypeAlias(alias));
+                    }
+                    CheckedDefinitionNode::Struct(mut strukt) => {
+                        let old_ty = strukt.type_id;
+                        for generic_parameter in &mut strukt.generic_parameters {
+                            *generic_parameter = self.substitute_all(*generic_parameter, ctx)?;
+                        }
+                        for (_, field) in &mut strukt.fields {
+                            field.ty = self.substitute_all(field.ty, ctx)?;
+                        }
+                        strukt.type_id = ctx.symbols.next_type_id(0);
+                        let new_ty = ctx.symbols.create_type(Type::Struct(strukt.clone()))?;
+                        self.infcx.equate(old_ty, new_ty);
+                        *def_id = self.program.defs.alloc_item(CheckedDefinitionNode::Struct(strukt));
+                    }
+                    _ => {}
+                }
+            }
             CheckedStmtNode::Expression(expr_id) => {
                 *expr_id = self.rewrite_expr(*expr_id, ctx)?;
             }
@@ -951,7 +1025,17 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                     *capacity = self.rewrite_expr(*capacity, ctx)?;
                     *type_id = self.substitute_all(*type_id, ctx)?;
                 }
-                CheckedIntrinsicExprNode::StorageRead { offset, type_id, .. } => {
+                CheckedIntrinsicExprNode::StorageRead {
+                    contract_state_tree_height,
+                    user_id,
+                    contract_id,
+                    offset,
+                    type_id,
+                    ..
+                } => {
+                    *contract_state_tree_height = self.rewrite_expr(*contract_state_tree_height, ctx)?;
+                    *user_id = self.rewrite_expr(*user_id, ctx)?;
+                    *contract_id = self.rewrite_expr(*contract_id, ctx)?;
                     *offset = self.rewrite_expr(*offset, ctx)?;
                     *type_id = self.substitute_all(*type_id, ctx)?;
                 }
@@ -973,15 +1057,30 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                     *right = self.rewrite_expr(*right, ctx)?;
                     *type_id = self.substitute_all(*type_id, ctx)?;
                 }
-                CheckedIntrinsicExprNode::MemTransmute { data, target_type, .. } => {
+                CheckedIntrinsicExprNode::MemTransmute { data, target_type, location } => {
                     *data = self.rewrite_expr(*data, ctx)?;
                     *target_type = self.substitute_all(*target_type, ctx)?;
+                    let data_node = &self.program.exprs[*data];
+                    crate::validate_sized_type(*target_type, *location, true, false, ctx)?;
+                    crate::validate_sized_type(data_node.ty(), data_node.location(), true, true, ctx)?;
                 }
-                CheckedIntrinsicExprNode::MemSizeOf { query_type: ty, type_id, .. } => {
+                CheckedIntrinsicExprNode::MemSizeOf { query_type: ty, type_id, location } => {
                     *ty = self.substitute_all(*ty, ctx)?;
                     *type_id = self.substitute_all(*type_id, ctx)?;
+                    crate::validate_sized_type(*ty, *location, true, false, ctx)?;
                 }
-                CheckedIntrinsicExprNode::StorageReadRange { offset, length, type_id, .. } => {
+                CheckedIntrinsicExprNode::StorageReadRange {
+                    contract_state_tree_height,
+                    user_id,
+                    contract_id,
+                    offset,
+                    length,
+                    type_id,
+                    ..
+                } => {
+                    *contract_state_tree_height = self.rewrite_expr(*contract_state_tree_height, ctx)?;
+                    *user_id = self.rewrite_expr(*user_id, ctx)?;
+                    *contract_id = self.rewrite_expr(*contract_id, ctx)?;
                     *offset = self.rewrite_expr(*offset, ctx)?;
                     *length = self.rewrite_expr(*length, ctx)?;
                     *type_id = self.substitute_all(*type_id, ctx)?;
@@ -1002,6 +1101,8 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                     *method_id = self.rewrite_expr(*method_id, ctx)?;
                     *inputs = self.rewrite_expr(*inputs, ctx)?;
                     *type_id = self.substitute_all(*type_id, ctx)?;
+                    let input_node = &self.program.exprs[*inputs];
+                    crate::validate_invoke_inputs_type(input_node.ty(), input_node.location(), ctx)?;
                 }
                 CheckedIntrinsicExprNode::InvokeDeferred {
                     contract_id,
@@ -1014,6 +1115,8 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                     *method_id = self.rewrite_expr(*method_id, ctx)?;
                     *inputs = self.rewrite_expr(*inputs, ctx)?;
                     *type_id = self.substitute_all(*type_id, ctx)?;
+                    let input_node = &self.program.exprs[*inputs];
+                    crate::validate_invoke_inputs_type(input_node.ty(), input_node.location(), ctx)?;
                 }
                 CheckedIntrinsicExprNode::Secp256k1Verify {
                     pub_key,
@@ -1026,6 +1129,12 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                     *msg = self.rewrite_expr(*msg, ctx)?;
                     *sig = self.rewrite_expr(*sig, ctx)?;
                     *type_id = self.substitute_all(*type_id, ctx)?;
+                    crate::validate_secp256k1_verify_types(
+                        &self.program.exprs[*pub_key],
+                        &self.program.exprs[*msg],
+                        &self.program.exprs[*sig],
+                        ctx,
+                    )?;
                 }
                 CheckedIntrinsicExprNode::SumBits { bits, type_id, location } => {
                     *bits = self.rewrite_expr(*bits, ctx)?;
@@ -1202,7 +1311,27 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                     *type_id = self.substitute_all(*type_id, ctx)?;
                 }
             },
-            CheckedExprNode::LambdaFunction(_) => {}
+            CheckedExprNode::LambdaFunction(lambda) => {
+                self.rewritten_var_tys.push(HashMap::new());
+                for parameter in &mut lambda.parameters {
+                    if let Some(type_path) = &mut parameter.path {
+                        parameter.ty = self.resolve_rewritten_type_path(type_path, ctx)?;
+                    } else {
+                        parameter.ty = self.substitute_all(parameter.ty, ctx)?;
+                    }
+                    if let Some(var_id) = ctx.symbols.get_variable(Some(lambda.scope_id), parameter.name) {
+                        if let Some(map) = self.rewritten_var_tys.last_mut() {
+                            map.insert(var_id, parameter.ty);
+                        }
+                    }
+                }
+                lambda.return_type = self.substitute_all(lambda.return_type, ctx)?;
+                let body_res = self.rewrite_expr(lambda.body, ctx);
+                self.rewritten_var_tys.pop();
+                lambda.body = body_res?;
+                lambda.type_id = ctx.symbols.next_type_id(0);
+                ctx.symbols.create_type(Type::LambdaFunction(lambda.clone()))?;
+            }
             CheckedExprNode::BlockExpr(checked_block_expr_node) => {
                 checked_block_expr_node.type_id = self.substitute_all(checked_block_expr_node.type_id, ctx)?;
                 for stmt in &mut checked_block_expr_node.stmts {

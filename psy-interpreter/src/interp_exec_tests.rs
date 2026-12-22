@@ -3326,3 +3326,1325 @@ fn u32x8_word_order_vectors_and_native_arithmetic() {
         );
     }
 }
+
+#[test]
+fn for_loop_rebinding_ignores_body_mutations_and_handles_u32_max_without_panic() {
+    let run_outputs = |label: &str, src: &str, inputs: &[u64]| -> Vec<u64> {
+        let defs = match run_with(src, label, None, &[], true) {
+            Outcome::Executed(defs) => defs,
+            other => panic!("[{label}] expected compiled circuit, got {other:?}"),
+        };
+        let def = defs.first().expect("compiled main circuit");
+        let ctx = psy_vm::dpn::eval::executor::ExecutionContext {
+            user_id: 0,
+            contract_id: 0,
+            caller_contract_id: 0,
+            checkpoint_id: 0,
+            nonce: 0,
+            start_session_user_balance: 0,
+            user_public_key_hash: [0; 4],
+            session_proof_tree_root: [0; 4],
+            transaction_log: vec![],
+            transaction_stack_hash: [0; 4],
+        };
+        let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(
+            psy_vm::dpn::eval::executor::InMemoryStateBackend::new(),
+        );
+        let res = vm.execute(def, &ctx, inputs).expect("vm execute");
+        assert!(res.success, "[{label}] VM execution failed: {:?}", res.failure);
+        res.outputs
+    };
+
+    let reset_src = r#"
+        fn main() -> [Felt; 2] {
+            let mut count = 0;
+            let mut sum = 0;
+            for i in 0..3 {
+                count += 1;
+                sum += i;
+                i = 0;
+            }
+            return [count, sum];
+        }
+    "#;
+    assert_eq!(run_outputs("for_reset_counter", reset_src, &[]), vec![3, 3]);
+
+    let sym_src = r#"
+        fn main(input: Felt) -> [Felt; 2] {
+            let mut count = 0;
+            let mut acc = 0;
+            for i in 0..3 {
+                count += 1;
+                i = input;
+                acc += i;
+            }
+            return [count, acc];
+        }
+    "#;
+    assert_eq!(run_outputs("for_symbolic_assign", sym_src, &[11]), vec![3, 33]);
+
+    let u32_max_assign_src = r#"
+        fn main() -> [Felt; 2] {
+            let mut count = 0;
+            let mut sum = 0;
+            for i in 0u32..3u32 {
+                count += 1;
+                sum += i as Felt;
+                i = 4294967295u32;
+            }
+            return [count, sum];
+        }
+    "#;
+    assert_eq!(run_outputs("for_u32_max_assign", u32_max_assign_src, &[]), vec![3, 3]);
+
+    let u32_max_range_src = r#"
+        fn main() -> [Felt; 2] {
+            let mut count = 0;
+            let mut sum = 0;
+            for i in 4294967293u32..4294967295u32 {
+                count += 1;
+                sum += i as Felt;
+            }
+            return [count, sum];
+        }
+    "#;
+    assert_eq!(
+        run_outputs("for_u32_near_max_range", u32_max_range_src, &[]),
+        vec![2, 4_294_967_293 + 4_294_967_294]
+    );
+}
+
+#[test]
+fn loops_exceeding_iteration_limit_return_diagnostic_instead_of_hanging() {
+    let cases = [
+        ("oversized_felt_for", "fn main() { for i in 0..100000 {} }"),
+        ("oversized_u32_for", "fn main() { for i in 0u32..4294967295u32 {} }"),
+        ("infinite_while", "fn main() { while true {} }"),
+        (
+            "nested_for_budget",
+            "fn main() { for i in 0..1000 { for j in 0..1000 {} } }",
+        ),
+    ];
+    for (label, src) in cases {
+        match run_with(src, label, None, &[], true) {
+            Outcome::Failed(err) => {
+                assert!(
+                    err.contains("LoopIterationLimitExceeded"),
+                    "[{label}] expected LoopIterationLimitExceeded diagnostic, got: {err}"
+                );
+            }
+            other => panic!("[{label}] expected loop limit rejection, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn storage_at_array_rejects_oob_index_and_preserves_adjacent_field() {
+    let src = r#"
+        use std::prelude::*;
+
+        #[contract]
+        #[derive(Storage)]
+        pub struct PairContract {
+            pub items: [Felt; 2],
+            pub after: Felt,
+        }
+
+        impl PairContractRef {
+            #[contract::write_method]
+            pub fn init_after(val: Felt) {
+                let c = PairContractRef::new(ContractMetadata::current());
+                c.after = val;
+            }
+
+            #[contract::write_method]
+            pub fn write_via_storage_at(index: Felt, val: Felt) {
+                <[Felt; 2] as StorageAt<Felt, 2>>::write_at(0, index, val);
+            }
+
+            #[contract::view_method]
+            pub fn read_via_storage_at(index: Felt) -> Felt {
+                let meta = ContractMetadata::current();
+                return <[Felt; 2] as StorageAt<Felt, 2>>::read_at(
+                    meta.contract_state_tree_height,
+                    meta.user_id,
+                    meta.contract_id,
+                    0,
+                    index,
+                );
+            }
+
+            #[contract::view_method]
+            pub fn get_after() -> Felt {
+                let c = PairContractRef::new(ContractMetadata::current());
+                return c.after.get();
+            }
+        }
+    "#;
+    let defs = match run_with(
+        src,
+        "storage_at_bounds",
+        Some("PairContract"),
+        &["init_after", "write_via_storage_at", "read_via_storage_at", "get_after"],
+        true,
+    ) {
+        Outcome::Executed(defs) => defs,
+        other => panic!("expected compiled contract, got {other:?}"),
+    };
+    let find_fn = |name: &str| defs.iter().find(|d| d.name == name).unwrap_or_else(|| panic!("missing {name}"));
+    let ctx = psy_vm::dpn::eval::executor::ExecutionContext {
+        user_id: 1,
+        contract_id: 2,
+        caller_contract_id: 0,
+        checkpoint_id: 1,
+        nonce: 0,
+        start_session_user_balance: 0,
+        user_public_key_hash: [0; 4],
+        session_proof_tree_root: [0; 4],
+        transaction_log: vec![],
+        transaction_stack_hash: [0; 4],
+    };
+    let mut state = psy_vm::dpn::eval::executor::InMemoryStateBackend::new();
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state.clone());
+    assert!(vm.execute(find_fn("init_after"), &ctx, &[77]).unwrap().success);
+    state = vm.apply_writes_to_state();
+
+    for (idx, val) in [(0u64, 11u64), (1u64, 22u64)] {
+        let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state.clone());
+        let res = vm.execute(find_fn("write_via_storage_at"), &ctx, &[idx, val]).unwrap();
+        assert!(res.success, "valid write at {idx} failed: {:?}", res.failure);
+        state = vm.apply_writes_to_state();
+
+        let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state.clone());
+        let read_res = vm.execute(find_fn("read_via_storage_at"), &ctx, &[idx]).unwrap();
+        assert!(read_res.success);
+        assert_eq!(read_res.outputs, vec![val]);
+    }
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state.clone());
+    let oob_write = vm.execute(find_fn("write_via_storage_at"), &ctx, &[2, 999]).unwrap();
+    assert!(!oob_write.success, "oob write at index 2 must fail");
+    assert_eq!(oob_write.failure.unwrap().message, "Index out of bounds");
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state.clone());
+    let oob_read = vm.execute(find_fn("read_via_storage_at"), &ctx, &[2]).unwrap();
+    assert!(!oob_read.success, "oob read at index 2 must fail");
+    assert_eq!(oob_read.failure.unwrap().message, "Index out of bounds");
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state);
+    let after = vm.execute(find_fn("get_after"), &ctx, &[]).unwrap();
+    assert!(after.success);
+    assert_eq!(after.outputs, vec![77]);
+}
+
+#[test]
+fn struct_literal_rejects_non_struct_and_misspelled_field_without_panic() {
+    let bad_field = run_with(
+        r#"
+        struct Pair { pub a: Felt }
+        fn main() -> Felt {
+            let p = Pair { wrong: 1 };
+            p.a
+        }
+        "#,
+        "struct_literal_bad_field",
+        None,
+        &["main"],
+        false,
+    );
+    assert!(matches!(bad_field, Outcome::Failed(_)), "misspelled struct field must return an error, got {bad_field:?}");
+
+    let non_struct = run_with(
+        r#"
+        fn main() -> Felt {
+            let x: Felt = 1;
+            let v = x { a: 1 };
+            v
+        }
+        "#,
+        "struct_literal_non_struct",
+        None,
+        &["main"],
+        false,
+    );
+    assert!(matches!(non_struct, Outcome::Failed(_)), "non-struct literal must return an error, got {non_struct:?}");
+}
+
+#[test]
+fn invoke_sync_and_deferred_reject_non_felt_array_inputs_and_oversized_return() {
+    let sync_scalar_inputs = run_with(
+        r#"
+        use std::prelude::*;
+        fn main() -> Felt {
+            invoke_sync::<Felt, Felt>(0, 1, 42)
+        }
+        "#,
+        "invoke_sync_scalar_inputs",
+        None,
+        &["main"],
+        false,
+    );
+    match sync_scalar_inputs {
+        Outcome::Failed(msg) => assert!(
+            msg.contains("typecheck:") && msg.contains("GenericParameterMismatch") && msg.contains("[Felt; N]"),
+            "invoke_sync with scalar inputs must fail at typecheck with GenericParameterMismatch, got: {msg}"
+        ),
+        other => panic!("expected typecheck failure, got {other:?}"),
+    }
+
+    let deferred_u32_array = run_with(
+        r#"
+        use std::prelude::*;
+        fn main() {
+            let args: [u32; 2] = [1u32, 2u32];
+            invoke_deferred::<Felt, [u32; 2]>(0, 1, args);
+        }
+        "#,
+        "invoke_deferred_u32_array",
+        None,
+        &["main"],
+        false,
+    );
+    match deferred_u32_array {
+        Outcome::Failed(msg) => assert!(
+            msg.contains("typecheck:") && msg.contains("TypeMismatch"),
+            "invoke_deferred with [u32; 2] inputs must fail at typecheck with TypeMismatch, got: {msg}"
+        ),
+        other => panic!("expected typecheck failure, got {other:?}"),
+    }
+
+    let sync_nested_zero_sized_tuples = run_with(
+        r#"
+        use std::prelude::*;
+        struct PairEmpty { a: (), b: (), c: () }
+        fn main() {
+            let _out: [PairEmpty; 1500000] = invoke_sync::<[PairEmpty; 1500000], [Felt; 1]>(0, 1, [7]);
+        }
+        "#,
+        "invoke_sync_nested_zero_sized_structs",
+        None,
+        &["main"],
+        false,
+    );
+    match sync_nested_zero_sized_tuples {
+        Outcome::Failed(msg) => assert!(
+            msg.contains("ArrayTooLarge"),
+            "nested zero-sized struct array invoke_sync return must trigger ArrayTooLarge, got: {msg}"
+        ),
+        other => panic!("expected ArrayTooLarge failure, got {other:?}"),
+    }
+
+    let sync_oversized_output = run_with(
+        r#"
+        use std::prelude::*;
+        fn main() -> Felt {
+            let out: [Felt; 5000000] = invoke_sync::<[Felt; 5000000], [Felt; 1]>(0, 1, [7]);
+            out[0]
+        }
+        "#,
+        "invoke_sync_oversized_output",
+        None,
+        &["main"],
+        false,
+    );
+    match sync_oversized_output {
+        Outcome::Failed(msg) => assert!(
+            msg.contains("ArrayTooLarge"),
+            "oversized invoke_sync return must trigger ArrayTooLarge, got: {msg}"
+        ),
+        other => panic!("expected ArrayTooLarge failure, got {other:?}"),
+    }
+
+    let sync_void_output = run_with(
+        r#"
+        use std::prelude::*;
+        fn main() {
+            invoke_sync::<(), [Felt; 1]>(0, 1, [7]);
+        }
+        "#,
+        "invoke_sync_void_output",
+        None,
+        &["main"],
+        false,
+    );
+    assert!(
+        matches!(sync_void_output, Outcome::Executed(_)),
+        "invoke_sync returning unit tuple must compile cleanly without panicking, got {sync_void_output:?}"
+    );
+
+    let sync_valid = run_with(
+        r#"
+        use std::prelude::*;
+        fn main() -> Felt {
+            invoke_sync::<Felt, [Felt; 2]>(0, 1, [10, 20])
+        }
+        "#,
+        "invoke_sync_valid_felt_array",
+        None,
+        &["main"],
+        false,
+    );
+    assert!(
+        matches!(sync_valid, Outcome::Executed(_)),
+        "valid invoke_sync with [Felt; 2] must compile, got {sync_valid:?}"
+    );
+}
+
+#[test]
+fn storage_preprocess_handles_alias_cycles_module_scoped_structs_and_storage_ref_only() {
+    let self_cycle = run_with(
+        r#"
+        use std::prelude::*;
+        type A = A;
+        #[contract]
+        #[derive(Storage)]
+        pub struct Bad {
+            pub x: A,
+        }
+        fn main() {}
+        "#,
+        "alias_self_cycle",
+        None,
+        &["main"],
+        false,
+    );
+    assert!(matches!(self_cycle, Outcome::Failed(_)), "self-cyclic alias must fail cleanly, got {self_cycle:?}");
+
+    let mutual_cycle = run_with(
+        r#"
+        use std::prelude::*;
+        type A = B;
+        type B = A;
+        #[contract]
+        #[derive(Storage)]
+        pub struct Bad {
+            pub x: A,
+        }
+        fn main() {}
+        "#,
+        "alias_mutual_cycle",
+        None,
+        &["main"],
+        false,
+    );
+    assert!(matches!(mutual_cycle, Outcome::Failed(_)), "mutual alias cycle must fail cleanly, got {mutual_cycle:?}");
+
+    let storage_ref_two_maps = run_with(
+        r#"
+        use std::prelude::*;
+        #[contract]
+        #[derive(StorageRef)]
+        pub struct TwoMaps {
+            pub m1: Map<Hash, Hash, 16u32>,
+            pub m2: Map<Hash, Hash, 16u32>,
+        }
+        fn main() {}
+        "#,
+        "storage_ref_only_two_maps",
+        None,
+        &["main"],
+        false,
+    );
+    match storage_ref_two_maps {
+        Outcome::Failed(msg) => assert!(
+            msg.contains("Only one Map"),
+            "StorageRef-only contract with two maps must hit single-map error, got: {msg}"
+        ),
+        other => panic!("expected single-map failure, got {other:?}"),
+    }
+
+    let storage_ref_nested_map = run_with(
+        r#"
+        use std::prelude::*;
+        #[derive(StorageRef)]
+        pub struct InnerMap {
+            pub m: Map<Hash, Hash, 16u32>,
+        }
+        fn main() {}
+        "#,
+        "storage_ref_only_nested_map",
+        None,
+        &["main"],
+        false,
+    );
+    assert!(
+        matches!(storage_ref_nested_map, Outcome::Failed(_)),
+        "non-contract StorageRef-only struct with Map must be rejected, got {storage_ref_nested_map:?}"
+    );
+
+    let scoped_modules = run_with(
+        r#"
+        use std::prelude::*;
+        pub mod clean_mod {
+            use std::prelude::*;
+            #[derive(Storage)]
+            pub struct Inner {
+                pub x: Felt,
+            }
+            #[contract]
+            #[derive(Storage)]
+            pub struct CleanContract {
+                pub inner: Inner,
+            }
+        }
+        pub mod map_mod {
+            use std::prelude::*;
+            pub struct Inner {
+                pub m: Map<Hash, Hash, 16u32>,
+            }
+            #[contract]
+            #[derive(Storage)]
+            pub struct BadContract {
+                pub inner: Inner,
+            }
+        }
+        fn main() {}
+        "#,
+        "module_scoped_struct_collision",
+        None,
+        &["main"],
+        false,
+    );
+    match scoped_modules {
+        Outcome::Failed(msg) => assert!(
+            msg.contains("BadContract") && msg.contains("Map must be a direct top-level contract field"),
+            "map_mod::BadContract must see map_mod::Inner instead of clean_mod::Inner, got: {msg}"
+        ),
+        other => panic!("expected BadContract nested-map rejection, got {other:?}"),
+    }
+}
+
+fn eval_main_vm(source: &str, label: &str, inputs: &[u64]) -> Vec<u64> {
+    let defs = match run_with(source, label, None, &["main"], true) {
+        Outcome::Executed(defs) => defs,
+        other => panic!("{label} failed to compile: {other:?}"),
+    };
+    let ctx = psy_vm::dpn::eval::executor::ExecutionContext {
+        user_id: 1,
+        contract_id: 1,
+        caller_contract_id: 1,
+        checkpoint_id: 1,
+        nonce: 0,
+        start_session_user_balance: 0,
+        user_public_key_hash: [0; 4],
+        session_proof_tree_root: [0; 4],
+        transaction_log: vec![],
+        transaction_stack_hash: [0; 4],
+    };
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(psy_vm::dpn::eval::executor::InMemoryStateBackend::new());
+    let res = vm.execute(&defs[0], &ctx, inputs).unwrap();
+    assert!(res.success, "{label} VM execution failed: {:?}", res.failure);
+    res.outputs
+}
+
+#[test]
+fn mut_self_and_overloaded_add_assign_write_back_to_caller() {
+    let src = r#"
+        use std::prelude::*;
+        struct Vault { pub bal: Felt }
+        impl Vault {
+            pub fn set_bal(mut self: Self, next: Felt) {
+                self.bal = next;
+            }
+        }
+        impl AddAssign<Felt> for Vault {
+            pub fn add_assign(mut self: Self, rhs: Felt) {
+                self.bal = self.bal + rhs;
+            }
+        }
+        fn main(flag: Felt) -> Felt {
+            let mut a = Vault { bal: 10 };
+            a.set_bal(100);
+            a += 5;
+            if flag == 1 {
+                a.set_bal(999);
+            };
+            return a.bal;
+        }
+    "#;
+    assert_eq!(eval_main_vm(src, "mut_self_off", &[0]), vec![105]);
+    assert_eq!(eval_main_vm(src, "mut_self_on", &[1]), vec![999]);
+}
+
+#[test]
+fn cast_preserves_inner_field_division_and_shared_trait_default_ast() {
+    let div_cast_src = r#"
+        fn main() -> u64 {
+            return (1 / 2) as u64;
+        }
+    "#;
+    let outs = eval_main_vm(div_cast_src, "field_div_then_cast_u64", &[]);
+    let val = outs[0] | (outs[1] << 32);
+    assert_eq!(val, 0x7fff_ffff_8000_0001u64, "(1 / 2) as u64 must evaluate field inverse before casting");
+
+    let shared_default_src = r#"
+        trait One {
+            pub fn one() -> Self {
+                return 1;
+            }
+        }
+        impl One for u64 {}
+        impl One for Felt {}
+        fn main() -> Felt {
+            let a: u64 = u64::one();
+            let b: Felt = Felt::one();
+            return (a as Felt) + b;
+        }
+    "#;
+    assert_eq!(eval_main_vm(shared_default_src, "shared_trait_default_no_ast_mutation", &[]), vec![2]);
+}
+
+#[test]
+fn mutable_const_init_and_for_counter_do_not_keep_stale_const_type() {
+    let mut_reassigned = run_with(
+        r#"
+        use std::prelude::*;
+        const FOUR: Felt = 4;
+        fn main(x: Felt, runtime_n: Felt) -> Felt {
+            let mut n = FOUR;
+            n = runtime_n;
+            let bits = split_bits(x, n);
+            return bits[0];
+        }
+        "#,
+        "mut_const_init_split_bits",
+        None,
+        &["main"],
+        true,
+    );
+    assert!(
+        matches!(mut_reassigned, Outcome::Failed(_)),
+        "reassigned mutable var initialized from const must not freeze split_bits width, got {mut_reassigned:?}"
+    );
+
+    let for_const_start_src = r#"
+        use std::prelude::*;
+        const FOUR: Felt = 4;
+        fn main() -> Felt {
+            let mut sum: Felt = 0;
+            for i in FOUR..6 {
+                sum = sum + i;
+            }
+            return sum;
+        }
+    "#;
+    assert_eq!(eval_main_vm(for_const_start_src, "for_const_start", &[]), vec![9]);
+}
+
+#[test]
+fn generic_rewriter_substitutes_closures_and_local_definitions() {
+    let src = r#"
+        fn apply_generic<T>(x: T) -> T {
+            fn local_id(v: T) -> T {
+                return v;
+            }
+            let clo = |v: T| -> T {
+                return local_id(v);
+            };
+            return clo(x);
+        }
+        fn main(a: Felt, b: u64) -> Felt {
+            let f: Felt = apply_generic::<Felt>(a);
+            let u: u64 = apply_generic::<u64>(b);
+            return f + (u as Felt);
+        }
+    "#;
+    assert_eq!(eval_main_vm(src, "generic_closure_and_local_fn", &[10, 20, 0]), vec![30]);
+}
+
+#[test]
+fn array_repeat_evaluates_element_expression_once() {
+    let src = r#"
+        fn main() -> Felt {
+            let mut n: Felt = 0;
+            let arr: [Felt; 3] = [{ n += 1; n }; 3];
+            let _empty: [Felt; 0] = [{ n += 10; n }; 0];
+            return arr[0] * 1000 + arr[1] * 100 + arr[2] * 10 + n;
+        }
+    "#;
+    assert_eq!(eval_main_vm(src, "array_repeat_single_eval", &[]), vec![1121]);
+}
+
+#[test]
+fn duplicate_struct_definition_and_literal_fields_are_rejected() {
+    let dup_def = run_with(
+        r#"
+        struct Vault {
+            pub owner: Felt,
+            pub bal: u64,
+            pub owner: u256,
+        }
+        fn main() {}
+        "#,
+        "dup_struct_def_field",
+        None,
+        &["main"],
+        false,
+    );
+    match dup_def {
+        Outcome::Failed(msg) => assert!(msg.contains("Duplicate") || msg.contains("duplicate"), "unexpected error: {msg}"),
+        other => panic!("duplicate struct def field must fail, got {other:?}"),
+    }
+
+    let dup_lit = run_with(
+        r#"
+        struct Pair {
+            pub a: Felt,
+            pub b: Felt,
+        }
+        fn main() -> Felt {
+            let p = Pair { a: 1, b: 2, a: 3 };
+            return p.a;
+        }
+        "#,
+        "dup_struct_literal_field",
+        None,
+        &["main"],
+        false,
+    );
+    match dup_lit {
+        Outcome::Failed(msg) => assert!(msg.contains("Duplicate") || msg.contains("duplicate"), "unexpected error: {msg}"),
+        other => panic!("duplicate struct literal field must fail, got {other:?}"),
+    }
+}
+
+#[test]
+fn match_wildcard_arm_must_be_last_at_parse_time() {
+    let before_value = run_with(
+        r#"
+        fn main(x: Felt) -> Felt {
+            return match x {
+                _ => 1,
+                0 => 2,
+            };
+        }
+        "#,
+        "match_wildcard_not_last",
+        None,
+        &["main"],
+        false,
+    );
+    match before_value {
+        Outcome::Failed(msg) => assert!(
+            msg.contains("wildcard") || msg.contains("UnsupportedSyntax"),
+            "wildcard before value arm must fail at parse time, got: {msg}"
+        ),
+        other => panic!("expected parse error for non-trailing wildcard, got {other:?}"),
+    }
+
+    let trailing_ok = r#"
+        fn main(x: Felt) -> Felt {
+            return match x {
+                0 => 2,
+                _ => 1,
+            };
+        }
+    "#;
+    assert_eq!(eval_main_vm(trailing_ok, "match_wildcard_last_zero", &[0]), vec![2]);
+    assert_eq!(eval_main_vm(trailing_ok, "match_wildcard_last_other", &[5]), vec![1]);
+}
+
+#[test]
+fn storage_at_struct_array_round_trips_both_fields_at_index_one() {
+    let src = r#"
+        use std::prelude::*;
+
+        #[derive(Storage)]
+        pub struct Pair {
+            pub first: Felt,
+            pub second: Felt,
+        }
+
+        #[contract]
+        #[derive(Storage)]
+        pub struct PairStore {
+            pub prefix: Felt,
+            pub pairs: [Pair; 4],
+        }
+
+        impl PairStoreRef {
+            #[contract::write_method]
+            pub fn init_prefix(val: Felt) {
+                let c = PairStoreRef::new(ContractMetadata::current());
+                c.prefix = val;
+            }
+
+            #[contract::write_method]
+            pub fn write_pair(first: Felt, second: Felt) {
+                <[Pair; 4] as StorageAt<Pair, 4>>::write_at(1, 1, Pair { first, second });
+            }
+
+            #[contract::write_method]
+            pub fn write_pair_at(index: Felt, first: Felt, second: Felt) {
+                <[Pair; 4] as StorageAt<Pair, 4>>::write_at(1, index, Pair { first, second });
+            }
+
+            #[contract::view_method]
+            pub fn read_pair() -> Pair {
+                let meta = ContractMetadata::current();
+                return <[Pair; 4] as StorageAt<Pair, 4>>::read_at(
+                    meta.contract_state_tree_height,
+                    meta.user_id,
+                    meta.contract_id,
+                    1,
+                    1,
+                );
+            }
+
+            #[contract::view_method]
+            pub fn read_pair_at(index: Felt) -> Pair {
+                let meta = ContractMetadata::current();
+                return <[Pair; 4] as StorageAt<Pair, 4>>::read_at(
+                    meta.contract_state_tree_height,
+                    meta.user_id,
+                    meta.contract_id,
+                    1,
+                    index,
+                );
+            }
+
+            #[contract::view_method]
+            pub fn read_pair_via_index() -> Pair {
+                let c = PairStoreRef::new(ContractMetadata::current());
+                return c.pairs[1].get();
+            }
+
+            #[contract::view_method]
+            pub fn get_prefix() -> Felt {
+                let c = PairStoreRef::new(ContractMetadata::current());
+                return c.prefix.get();
+            }
+        }
+    "#;
+    let defs = match run_with(
+        src,
+        "storage_at_struct_array",
+        Some("PairStore"),
+        &["init_prefix", "write_pair", "write_pair_at", "read_pair", "read_pair_at", "read_pair_via_index", "get_prefix"],
+        true,
+    ) {
+        Outcome::Executed(defs) => defs,
+        other => panic!("expected compiled contract, got {other:?}"),
+    };
+    let find_fn = |name: &str| defs.iter().find(|d| d.name == name).unwrap_or_else(|| panic!("missing {name}"));
+    let ctx = psy_vm::dpn::eval::executor::ExecutionContext {
+        user_id: 1,
+        contract_id: 2,
+        caller_contract_id: 0,
+        checkpoint_id: 1,
+        nonce: 0,
+        start_session_user_balance: 0,
+        user_public_key_hash: [0; 4],
+        session_proof_tree_root: [0; 4],
+        transaction_log: vec![],
+        transaction_stack_hash: [0; 4],
+    };
+    let state = psy_vm::dpn::eval::executor::InMemoryStateBackend::new();
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state);
+    assert!(vm.execute(find_fn("init_prefix"), &ctx, &[99]).unwrap().success);
+    let state = vm.apply_writes_to_state();
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state);
+    let write_res = vm.execute(find_fn("write_pair"), &ctx, &[111, 222]).unwrap();
+    assert!(write_res.success, "write_pair failed: {:?}", write_res.failure);
+    let state = vm.apply_writes_to_state();
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state.clone());
+    let write_two = vm.execute(find_fn("write_pair_at"), &ctx, &[2, 333, 444]).unwrap();
+    assert!(write_two.success, "write_pair_at(2) failed: {:?}", write_two.failure);
+    let state = vm.apply_writes_to_state();
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state.clone());
+    let via_index = vm.execute(find_fn("read_pair_via_index"), &ctx, &[]).unwrap();
+    assert!(via_index.success, "read_pair_via_index failed: {:?}", via_index.failure);
+    assert_eq!(via_index.outputs, vec![111, 222], "indexed read must preserve both fields");
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state.clone());
+    let read_res = vm.execute(find_fn("read_pair"), &ctx, &[]).unwrap();
+    assert!(read_res.success, "read_pair failed: {:?}", read_res.failure);
+    assert_eq!(read_res.outputs, vec![111, 222], "read_at(1, 1) must preserve both fields");
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state.clone());
+    let read_two = vm.execute(find_fn("read_pair_at"), &ctx, &[2]).unwrap();
+    assert!(read_two.success, "read_pair_at(2) failed: {:?}", read_two.failure);
+    assert_eq!(read_two.outputs, vec![333, 444], "read_at(1, 2) must preserve both fields");
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state);
+    let prefix = vm.execute(find_fn("get_prefix"), &ctx, &[]).unwrap();
+    assert!(prefix.success);
+    assert_eq!(prefix.outputs, vec![99]);
+}
+
+#[test]
+fn storage_at_multi_limb_struct_array_round_trips_all_limbs() {
+    let src = r#"
+        use std::prelude::*;
+
+        #[derive(Storage)]
+        pub struct WideEntry {
+            pub tag: Felt,
+            pub amount: u256,
+        }
+
+        #[contract]
+        #[derive(Storage)]
+        pub struct WideStore {
+            pub prefix: Felt,
+            pub entries: [WideEntry; 4],
+        }
+
+        impl WideStoreRef {
+            #[contract::write_method]
+            pub fn init_prefix(val: Felt) {
+                let c = WideStoreRef::new(ContractMetadata::current());
+                c.prefix = val;
+            }
+
+            #[contract::write_method]
+            pub fn write_entry_at(index: Felt, tag: Felt, amount: u256) {
+                <[WideEntry; 4] as StorageAt<WideEntry, 4>>::write_at(1, index, WideEntry { tag, amount });
+            }
+
+            #[contract::view_method]
+            pub fn read_entry_at(index: Felt) -> WideEntry {
+                let meta = ContractMetadata::current();
+                return <[WideEntry; 4] as StorageAt<WideEntry, 4>>::read_at(
+                    meta.contract_state_tree_height,
+                    meta.user_id,
+                    meta.contract_id,
+                    1,
+                    index,
+                );
+            }
+
+            #[contract::view_method]
+            pub fn read_entry_via_index(index: Felt) -> WideEntry {
+                let c = WideStoreRef::new(ContractMetadata::current());
+                return c.entries[index].get();
+            }
+
+            #[contract::view_method]
+            pub fn get_prefix() -> Felt {
+                let c = WideStoreRef::new(ContractMetadata::current());
+                return c.prefix.get();
+            }
+        }
+    "#;
+    let defs = match run_with(
+        src,
+        "storage_at_multi_limb_struct_array",
+        Some("WideStore"),
+        &["init_prefix", "write_entry_at", "read_entry_at", "read_entry_via_index", "get_prefix"],
+        true,
+    ) {
+        Outcome::Executed(defs) => defs,
+        other => panic!("expected compiled contract, got {other:?}"),
+    };
+    let find_fn = |name: &str| defs.iter().find(|d| d.name == name).unwrap_or_else(|| panic!("missing {name}"));
+    let ctx = psy_vm::dpn::eval::executor::ExecutionContext {
+        user_id: 1,
+        contract_id: 2,
+        caller_contract_id: 0,
+        checkpoint_id: 1,
+        nonce: 0,
+        start_session_user_balance: 0,
+        user_public_key_hash: [0; 4],
+        session_proof_tree_root: [0; 4],
+        transaction_log: vec![],
+        transaction_stack_hash: [0; 4],
+    };
+    let state = psy_vm::dpn::eval::executor::InMemoryStateBackend::new();
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state);
+    assert!(vm.execute(find_fn("init_prefix"), &ctx, &[77]).unwrap().success);
+    let state = vm.apply_writes_to_state();
+
+    let entry1 = [11u64, 0x101, 0x202, 0x303, 0x404, 0x505, 0x606, 0x707, 0x808];
+    let entry2 = [22u64, 0x909, 0xa0a, 0xb0b, 0xc0c, 0xd0d, 0xe0e, 0xf0f, 0x1111];
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state);
+    let mut args1 = vec![1u64];
+    args1.extend_from_slice(&entry1);
+    let write1 = vm.execute(find_fn("write_entry_at"), &ctx, &args1).unwrap();
+    assert!(write1.success, "write_entry_at(1) failed: {:?}", write1.failure);
+    let state = vm.apply_writes_to_state();
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state);
+    let mut args2 = vec![2u64];
+    args2.extend_from_slice(&entry2);
+    let write2 = vm.execute(find_fn("write_entry_at"), &ctx, &args2).unwrap();
+    assert!(write2.success, "write_entry_at(2) failed: {:?}", write2.failure);
+    let state = vm.apply_writes_to_state();
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state.clone());
+    let read1 = vm.execute(find_fn("read_entry_at"), &ctx, &[1]).unwrap();
+    assert!(read1.success, "read_entry_at(1) failed: {:?}", read1.failure);
+    assert_eq!(read1.outputs, entry1);
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state.clone());
+    let via_index1 = vm.execute(find_fn("read_entry_via_index"), &ctx, &[1]).unwrap();
+    assert!(via_index1.success, "read_entry_via_index(1) failed: {:?}", via_index1.failure);
+    assert_eq!(via_index1.outputs, entry1);
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state.clone());
+    let read2 = vm.execute(find_fn("read_entry_at"), &ctx, &[2]).unwrap();
+    assert!(read2.success, "read_entry_at(2) failed: {:?}", read2.failure);
+    assert_eq!(read2.outputs, entry2);
+
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state);
+    let prefix = vm.execute(find_fn("get_prefix"), &ctx, &[]).unwrap();
+    assert!(prefix.success);
+    assert_eq!(prefix.outputs, vec![77]);
+}
+
+#[test]
+fn parenthesized_int_literals_defer_for_generic_calls_and_member_calls() {
+    let src = r#"
+        pub struct Picker {}
+
+        impl Picker {
+            pub fn first_assoc<T>(left: T, right: T) -> T {
+                left
+            }
+
+            pub fn first_member<T>(self, left: T, right: T) -> T {
+                left
+            }
+        }
+
+        fn first_free<T>(left: T, right: T) -> T {
+            left
+        }
+
+        fn main(wide: u64) -> u64 {
+            let p = Picker {};
+            let a: u64 = first_free((1), wide);
+            let b: u64 = first_free(((18446744073709551615)), wide);
+            let c: u64 = Picker::first_assoc((2), wide);
+            let d: u64 = p.first_member(((3)), wide);
+            let e: u64 = p.first_member((18446744073709551615), wide);
+            assert_eq(b, e, "max literals match");
+            assert_eq(b, 18446744073709551615u64, "max literal exact");
+            a + c + d
+        }
+    "#;
+    let outs = eval_main_vm(src, "paren_generic_literals", &[0, 0]);
+    assert_eq!(outs, vec![6, 0]);
+}
+
+#[test]
+fn wide_int_literals_propagate_into_tail_return_lambda_and_member_calls() {
+    let src = r#"
+        pub struct Holder {}
+
+        impl Holder {
+            pub fn take_u64(self, value: u64) -> u64 {
+                value
+            }
+
+            pub fn take_u128(value: u128) -> u128 {
+                value
+            }
+
+            pub fn take_u256(self, value: u256) -> u256 {
+                value
+            }
+        }
+
+        fn tail_u64() -> u64 {
+            18446744073709551615
+        }
+
+        fn ret_u64() -> u64 {
+            return 18446744073709551614;
+        }
+
+        fn tail_u128() -> u128 {
+            18446744073709551613
+        }
+
+        fn ret_u256() -> u256 {
+            return 18446744073709551612;
+        }
+
+        fn lambda_u64() -> u64 {
+            let f = || -> u64 { 18446744073709551611 };
+            f()
+        }
+
+        fn member_u64() -> u64 {
+            let h = Holder {};
+            h.take_u64(18446744073709551610)
+        }
+
+        fn assoc_u128() -> u128 {
+            Holder::take_u128(18446744073709551609)
+        }
+
+        fn member_u256() -> u256 {
+            let h = Holder {};
+            h.take_u256(18446744073709551608)
+        }
+
+        fn main() {}
+    "#;
+    let methods = [
+        "tail_u64",
+        "ret_u64",
+        "tail_u128",
+        "ret_u256",
+        "lambda_u64",
+        "member_u64",
+        "assoc_u128",
+        "member_u256",
+    ];
+    let defs = match run_with(src, "wide_int_propagation", None, &methods, false) {
+        Outcome::Executed(defs) => defs,
+        other => panic!("wide-int literal propagation failed: {other:?}"),
+    };
+    let find = |name: &str| defs.iter().find(|d| d.name == name).unwrap().circuit_outputs.clone();
+    assert_eq!(find("tail_u64"), vec![u32::MAX as u64, u32::MAX as u64]);
+    assert_eq!(find("ret_u64"), vec![(u32::MAX - 1) as u64, u32::MAX as u64]);
+    assert_eq!(find("tail_u128"), vec![(u32::MAX - 2) as u64, u32::MAX as u64, 0, 0]);
+    assert_eq!(find("ret_u256"), vec![(u32::MAX - 3) as u64, u32::MAX as u64, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(find("lambda_u64"), vec![(u32::MAX - 4) as u64, u32::MAX as u64]);
+    assert_eq!(find("member_u64"), vec![(u32::MAX - 5) as u64, u32::MAX as u64]);
+    assert_eq!(find("assoc_u128"), vec![(u32::MAX - 6) as u64, u32::MAX as u64, 0, 0]);
+    assert_eq!(find("member_u256"), vec![(u32::MAX - 7) as u64, u32::MAX as u64, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn narrow_to_wide_uint_casts_zero_extend_without_split_bits() {
+    let src = r#"
+        fn from_u32_u64(x: u32) -> u64 {
+            x as u64
+        }
+
+        fn from_u32_u128(x: u32) -> u128 {
+            x as u128
+        }
+
+        fn from_bool_u256(b: bool) -> u256 {
+            b as u256
+        }
+
+        fn main() {}
+    "#;
+    let defs = match run_with(
+        src,
+        "narrow_to_wide_zero_ext",
+        None,
+        &["from_u32_u64", "from_u32_u128", "from_bool_u256"],
+        true,
+    ) {
+        Outcome::Executed(defs) => defs,
+        other => panic!("expected compiled casts, got {other:?}"),
+    };
+    let state = psy_vm::dpn::eval::executor::InMemoryStateBackend::new();
+    let ctx = psy_vm::dpn::eval::executor::ExecutionContext {
+        user_id: 1,
+        contract_id: 2,
+        caller_contract_id: 0,
+        checkpoint_id: 1,
+        nonce: 0,
+        start_session_user_balance: 0,
+        user_public_key_hash: [0; 4],
+        session_proof_tree_root: [0; 4],
+        transaction_log: vec![],
+        transaction_stack_hash: [0; 4],
+    };
+    for def in &defs {
+        assert!(
+            !def.definitions.iter().any(|op| matches!(op.op_type, DPNOpType::SplitBits | DPNOpType::SumBits)),
+            "cast `{}` unexpectedly emitted bit splitting: {:?}",
+            def.name,
+            def.definitions
+        );
+    }
+    let find_fn = |name: &str| defs.iter().find(|d| d.name == name).unwrap();
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state.clone());
+    assert_eq!(vm.execute(find_fn("from_u32_u64"), &ctx, &[42]).unwrap().outputs, vec![42, 0]);
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state.clone());
+    assert_eq!(vm.execute(find_fn("from_u32_u128"), &ctx, &[99]).unwrap().outputs, vec![99, 0, 0, 0]);
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state);
+    assert_eq!(vm.execute(find_fn("from_bool_u256"), &ctx, &[1]).unwrap().outputs, vec![1, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn wide_uint_compound_assign_folds_constants_and_checks_errors() {
+    let ok_src = r#"
+        fn add_const() -> u64 {
+            let mut x: u64 = 10;
+            x += 5;
+            x
+        }
+        fn main() {}
+    "#;
+    let defs = match run_with(ok_src, "wide_compound_fold", None, &["add_const"], true) {
+        Outcome::Executed(defs) => defs,
+        other => panic!("expected folded compound assignment, got {other:?}"),
+    };
+    assert!(
+        defs[0].definitions.iter().all(|op| op.op_type == DPNOpType::ConstantU32),
+        "constant compound assign should fold to constants: {:?}",
+        defs[0].definitions
+    );
+    let state = psy_vm::dpn::eval::executor::InMemoryStateBackend::new();
+    let ctx = psy_vm::dpn::eval::executor::ExecutionContext {
+        user_id: 1,
+        contract_id: 2,
+        caller_contract_id: 0,
+        checkpoint_id: 1,
+        nonce: 0,
+        start_session_user_balance: 0,
+        user_public_key_hash: [0; 4],
+        session_proof_tree_root: [0; 4],
+        transaction_log: vec![],
+        transaction_stack_hash: [0; 4],
+    };
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(state);
+    assert_eq!(vm.execute(&defs[0], &ctx, &[]).unwrap().outputs, vec![15, 0]);
+
+    let overflow_src = r#"
+        fn main() -> u64 {
+            let mut x: u64 = 18446744073709551615;
+            x += 1;
+            x
+        }
+    "#;
+    match run_with(overflow_src, "wide_compound_overflow", None, &["main"], false) {
+        Outcome::Failed(msg) => assert!(msg.contains("ArithmeticOverflow"), "unexpected error: {msg}"),
+        other => panic!("expected overflow diagnostic, got {other:?}"),
+    }
+
+    let div_zero_src = r#"
+        fn main() -> u64 {
+            let mut x: u64 = 10;
+            x /= 0;
+            x
+        }
+    "#;
+    match run_with(div_zero_src, "wide_compound_div_zero", None, &["main"], false) {
+        Outcome::Failed(msg) => assert!(msg.contains("DivisionByZero"), "unexpected error: {msg}"),
+        other => panic!("expected division-by-zero diagnostic, got {other:?}"),
+    }
+}
+
+#[test]
+fn invalid_mem_and_secp256k1_intrinsic_types_return_diagnostics() {
+    let cases = [
+        (
+            "size_of_trait",
+            r#"
+            use std::prelude::*;
+            pub trait Marker {}
+            fn main() -> Felt { size_of::<Marker>() }
+            "#,
+        ),
+        (
+            "transmute_to_trait",
+            r#"
+            use std::prelude::*;
+            pub trait Marker {}
+            fn main() -> Marker { transmute::<Marker, Felt>(1) }
+            "#,
+        ),
+    ];
+    for (label, src) in cases {
+        match run_with(src, label, None, &["main"], false) {
+            Outcome::Failed(msg) => assert!(
+                msg.contains("InvalidGenericArguments") || msg.contains("sized type"),
+                "unexpected diagnostic for `{label}`: {msg}"
+            ),
+            other => panic!("expected diagnostic for `{label}`, got {other:?}"),
+        }
+    }
+
+    let context_path = crate::std_override_tests::std_context_path();
+    let original_context = fs::read_to_string(&context_path).expect("read std context.psy");
+    let bad_std_calls = [
+        (
+            "transmute_from_fn",
+            "pub fn bad_helper() -> Felt { 1 }\npub fn bad_transmute() -> Felt { __mem_transmute::<Felt>(bad_helper) }",
+        ),
+        (
+            "secp_bad_pk",
+            "pub fn bad_secp_pk() -> bool { __secp256k1_verify([0u32; 8], [0, 0, 0, 0], [0u32; 16]) }",
+        ),
+        (
+            "secp_bad_msg",
+            "pub fn bad_secp_msg() -> bool { __secp256k1_verify([0u32; 16], 1, [0u32; 16]) }",
+        ),
+        (
+            "secp_bad_sig",
+            "pub fn bad_secp_sig() -> bool { __secp256k1_verify([0u32; 16], [0, 0, 0, 0], [0; 16]) }",
+        ),
+    ];
+    for (label, probe) in bad_std_calls {
+        let mut graph = psy_common::Graph::new();
+        let entry = std::path::PathBuf::from(format!("/virtual/{label}.psy"));
+        graph.add_node(entry.clone());
+        let err = match interpret_virtual_files(
+            None,
+            vec!["main".to_string()],
+            graph,
+            vec![
+                (entry, std::sync::Arc::from("fn main() {}")),
+                (context_path.clone(), std::sync::Arc::from(format!("{original_context}\n{probe}\n"))),
+            ],
+        ) {
+            Ok(_) => panic!("expected diagnostic for `{label}`"),
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("TypeMismatch") || msg.contains("GenericParameterMismatch") || msg.contains("sized type"),
+            "unexpected diagnostic for `{label}`: {msg}"
+        );
+    }
+}
+
+#[test]
+fn trait_default_methods_compile_in_declaration_order() {
+    let src = r#"
+        pub trait OrderedDefaults {
+            pub fn m_first() -> Felt { 1 }
+            pub fn m_second() -> Felt { 2 }
+            pub fn m_third() -> Felt { 3 }
+            pub fn m_fourth() -> Felt { 4 }
+        }
+
+        pub struct Unit {}
+
+        impl OrderedDefaults for Unit {}
+
+        fn main() -> Felt {
+            Unit::m_first() + Unit::m_second() + Unit::m_third() + Unit::m_fourth()
+        }
+    "#;
+    let expected = vec!["m_first", "m_second", "m_third", "m_fourth"];
+    for run_idx in 0..10 {
+        let path = temp_psy_path(&format!("trait_default_order_{run_idx}"));
+        fs::write(&path, src).unwrap();
+        let mut interpreter = Interpreter::<SymFeltRef, _>::new(QExecContext::new());
+        let (typechecker, ctx) = interpreter.typecheck_single(path.clone()).unwrap();
+        let _ = fs::remove_file(&path);
+        let impl_names: Vec<String> = typechecker
+            .program
+            .defs
+            .iter()
+            .filter_map(|def| def.as_trait_impl())
+            .find(|ti| ctx.ident(ctx.symbols[ti.ty].name()).0 == "Unit")
+            .unwrap()
+            .body
+            .iter()
+            .map(|&def_id| {
+                let name_id = typechecker.program[def_id].as_function().unwrap().name.id;
+                ctx.ident(name_id).0.to_string()
+            })
+            .collect();
+        assert_eq!(impl_names, expected, "run {run_idx} changed default method order");
+    }
+}

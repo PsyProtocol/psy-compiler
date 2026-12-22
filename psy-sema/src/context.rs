@@ -176,25 +176,29 @@ impl<F: Clone + From<u32> + ContextFelt, C> VisitorContext<F, C> for TypeChecker
 }
 
 impl<F: Clone + From<u32> + ContextFelt, C> TypeCheckerVisitorContext<F, C> {
-    pub fn size_of(&self, type_id: TypeId) -> usize {
+    pub fn size_of(&self, type_id: TypeId) -> Option<usize> {
         match &self.symbols[type_id] {
-            Type::Felt => 1usize,
-            Type::Bool => 1usize,
-            Type::Uint(width) => width.limb_count(),
-            Type::Struct(s) => s.fields.iter().map(|(_, field)| self.size_of(field.ty)).sum(),
+            Type::Felt | Type::Bool => Some(1),
+            Type::Uint(width) => Some(width.limb_count()),
+            Type::Struct(s) => s
+                .fields
+                .values()
+                .try_fold(0usize, |acc, field| acc.checked_add(self.size_of(field.ty)?)),
             Type::Array(array) => {
                 let count = match &self.symbols[array.size_ty] {
                     Type::Const(value) => match &*self.symbols[value.value].borrow() {
-                        CheckedValue::Felt(value) => value.get_u64() as usize,
-                        CheckedValue::Uint(value, UintWidth::U32) => value[0].get_u64() as usize,
-                        _ => panic!("Array size must be a numeric constant"),
+                        CheckedValue::Felt(value) => usize::try_from(value.get_u64()).ok()?,
+                        CheckedValue::Uint(value, UintWidth::U32) => usize::try_from(value[0].get_u64()).ok()?,
+                        _ => return None,
                     },
-                    _ => panic!("Array size must be a const type"),
+                    _ => return None,
                 };
-                self.size_of(array.inner_ty).checked_mul(count).expect("Array felt size overflow")
+                self.size_of(array.inner_ty)?.checked_mul(count)
             }
-            Type::Tuple(elements) => elements.iter().map(|&ty| self.size_of(ty)).sum(),
-            _ => todo!(),
+            Type::Tuple(elements) => elements
+                .iter()
+                .try_fold(0usize, |acc, &ty| acc.checked_add(self.size_of(ty)?)),
+            _ => None,
         }
     }
 }
@@ -332,9 +336,9 @@ mod tests {
         let felt = context.symbols.create_type(Type::Felt).unwrap();
         let bool_ty = context.symbols.create_type(Type::Bool).unwrap();
         let u32_ty = context.symbols.create_type(Type::Uint(UintWidth::U32)).unwrap();
-        assert_eq!(context.size_of(felt), 1);
-        assert_eq!(context.size_of(bool_ty), 1);
-        assert_eq!(context.size_of(u32_ty), 1);
+        assert_eq!(context.size_of(felt), Some(1));
+        assert_eq!(context.size_of(bool_ty), Some(1));
+        assert_eq!(context.size_of(u32_ty), Some(1));
 
         let point = {
             let mut fields = IndexMap::new();
@@ -361,7 +365,7 @@ mod tests {
                 }))
                 .unwrap()
         };
-        assert_eq!(context.size_of(point), 2);
+        assert_eq!(context.size_of(point), Some(2));
 
         let outer = {
             let mut fields = IndexMap::new();
@@ -388,7 +392,7 @@ mod tests {
                 }))
                 .unwrap()
         };
-        assert_eq!(context.size_of(outer), 3);
+        assert_eq!(context.size_of(outer), Some(3));
     }
 
     #[test]
@@ -396,7 +400,44 @@ mod tests {
         let mut context = ctx();
         let felt = context.symbols.create_type(Type::Felt).unwrap();
         let tuple = context.symbols.create_type(Type::Tuple(vec![felt, felt])).unwrap();
-        assert_eq!(context.size_of(tuple), 2);
+        assert_eq!(context.size_of(tuple), Some(2));
+    }
+
+    #[test]
+    fn size_of_returns_none_on_nested_array_overflow() {
+        use crate::{CheckedArrayNode, CheckedConstNode, CheckedValueRef};
+        let mut context = ctx();
+        let felt = context.symbols.create_type(Type::Felt).unwrap();
+        let big_val = context
+            .symbols
+            .get_or_add_constant(CheckedValueRef::from_felt(SymFeltRef::new_constant(1u64 << 33)));
+        let big_len = context
+            .symbols
+            .create_type(Type::Const(CheckedConstNode {
+                name: None,
+                ty: felt,
+                value: big_val,
+                visibility: Visibility::Private,
+                scope_id: ScopeId(0),
+            }))
+            .unwrap();
+        let inner = context
+            .symbols
+            .create_type(Type::Array(CheckedArrayNode {
+                inner_ty: felt,
+                size_ty: big_len,
+                scope_id: ScopeId(0),
+            }))
+            .unwrap();
+        let outer = context
+            .symbols
+            .create_type(Type::Array(CheckedArrayNode {
+                inner_ty: inner,
+                size_ty: big_len,
+                scope_id: ScopeId(0),
+            }))
+            .unwrap();
+        assert_eq!(context.size_of(outer), None);
     }
 
     // The mutation hooks of the type-checker context are deliberately

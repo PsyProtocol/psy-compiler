@@ -11,7 +11,7 @@ use std::{
     fs,
     iter::once,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use error::{Error, Result};
@@ -47,6 +47,26 @@ use crate::{
 
 const MAX_MATERIALIZED_ARRAY_ELEMENTS: usize = 1 << 20;
 const MAX_TOTAL_MATERIALIZED_ELEMENTS: u64 = 1 << 22;
+const MAX_LOOP_ITERATIONS: u64 = 1 << 16;
+const MAX_INTERNED_ASSERT_MESSAGES: usize = 4096;
+
+fn intern_assert_message(message: Option<&str>) -> &'static str {
+    let Some(message) = message.filter(|msg| !msg.is_empty()) else {
+        return "";
+    };
+    static ASSERT_MESSAGES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let pool = ASSERT_MESSAGES.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(&existing) = guard.get(message) {
+        return existing;
+    }
+    if guard.len() >= MAX_INTERNED_ASSERT_MESSAGES {
+        return "assertion failed";
+    }
+    let leaked: &'static str = Box::leak(message.to_owned().into_boxed_str());
+    guard.insert(leaked);
+    leaked
+}
 
 /// Compiler output consumed by deployment, update, and simulation tooling.
 ///
@@ -359,6 +379,7 @@ pub struct Interpreter<F: Clone + From<u32>, C> {
     /// materialization: `[[0; 1024]; 2048]` passes every per-node check but
     /// allocates 2^21 elements (M4/L2).
     pub materialized_elements: u64,
+    pub total_loop_iterations: u64,
     /// Functions currently being interpreted. The symbolic interpreter
     /// evaluates every branch, so recursive calls cannot use a runtime base
     /// case and must be rejected before the Rust stack overflows (M3).
@@ -401,18 +422,16 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         Self {
             context,
             materialized_elements: 0,
+            total_loop_iterations: 0,
             active_functions: HashSet::new(),
             in_logical_rhs: false,
             _marker: std::marker::PhantomData,
         }
     }
 
-    /// Number of leaf input values a parameter type materializes.
-    fn input_footprint(ty: TypeId, symbols: &SymbolTable<F>) -> u64 {
+    /// Number of decoded/materialized value nodes and limbs a type produces.
+    fn value_node_footprint(ty: TypeId, symbols: &SymbolTable<F>) -> u64 {
         fn visit<F: ContextFelt + From<u32>>(ty: TypeId, symbols: &SymbolTable<F>, active: &mut HashSet<TypeId>) -> u64 {
-            // Type graphs can be recursive. Treat a cycle conservatively as
-            // over-budget instead of imposing a nesting cutoff that lets a
-            // deeply nested input count as zero.
             if !active.insert(ty) {
                 return u64::MAX;
             }
@@ -420,27 +439,21 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                 Type::Uint(width) => width.limb_count() as u64,
                 Type::Array(arr) => {
                     let size = match &symbols[arr.size_ty] {
-                        Type::Const(const_node) => {
-                            let const_value_ref = &symbols[const_node.value];
-                            match &*const_value_ref.borrow() {
-                                // Felt and U32 constants carry their payload in
-                                // the felt; ContextFelt::get_u64 reads it without
-                                // needing the interpreter's context handle.
-                                CheckedValue::Felt(f) => ContextFelt::get_u64(f),
-                                CheckedValue::Uint(f, UintWidth::U32) => ContextFelt::get_u64(&f[0]),
-                                _ => 0,
-                            }
-                        }
+                        Type::Const(const_node) => match &*symbols[const_node.value].borrow() {
+                            CheckedValue::Felt(f) => ContextFelt::get_u64(f),
+                            CheckedValue::Uint(f, UintWidth::U32) => ContextFelt::get_u64(&f[0]),
+                            _ => u64::MAX,
+                        },
                         _ => u64::MAX,
                     };
-                    size.saturating_mul(visit(arr.inner_ty, symbols, active))
+                    1u64.saturating_add(size.saturating_mul(visit(arr.inner_ty, symbols, active)))
                 }
-                Type::Tuple(elements) => elements.iter().map(|&e| visit(e, symbols, active)).fold(0, u64::saturating_add),
-                Type::Struct(s) => s
-                    .fields
-                    .values()
-                    .map(|field| visit(field.ty, symbols, active))
-                    .fold(0, u64::saturating_add),
+                Type::Tuple(elements) => 1u64.saturating_add(
+                    elements.iter().map(|&e| visit(e, symbols, active)).fold(0, u64::saturating_add),
+                ),
+                Type::Struct(s) => 1u64.saturating_add(
+                    s.fields.values().map(|field| visit(field.ty, symbols, active)).fold(0, u64::saturating_add),
+                ),
                 _ => 1,
             };
             active.remove(&ty);
@@ -448,26 +461,6 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         }
 
         visit(ty, symbols, &mut HashSet::new())
-    }
-
-    fn zero_sized_array_footprint(ty: TypeId, ctx: &TypeCheckerVisitorContext<F, C>) -> u64 {
-        match &ctx.symbols[ty] {
-            Type::Array(array) => {
-                let count = match &ctx.symbols[array.size_ty] {
-                    Type::Const(value) => match &*ctx.symbols[value.value].borrow() {
-                        CheckedValue::Felt(value) => value.get_u64(),
-                        CheckedValue::Uint(value, UintWidth::U32) => value[0].get_u64(),
-                        _ => return u64::MAX,
-                    },
-                    _ => return u64::MAX,
-                };
-                let inner = Self::zero_sized_array_footprint(array.inner_ty, ctx);
-                count.saturating_mul(inner.saturating_add(u64::from(ctx.size_of(array.inner_ty) == 0)))
-            }
-            Type::Struct(s) => s.fields.values().map(|field| Self::zero_sized_array_footprint(field.ty, ctx)).fold(0, u64::saturating_add),
-            Type::Tuple(elements) => elements.iter().map(|&ty| Self::zero_sized_array_footprint(ty, ctx)).fold(0, u64::saturating_add),
-            _ => 0,
-        }
     }
 
     /// Charge `count` elements against the materialization budget.
@@ -483,12 +476,72 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         Ok(())
     }
 
+    fn charge_loop_iterations(&mut self, count: u64, location: Location) -> Result<()> {
+        self.total_loop_iterations = self.total_loop_iterations.saturating_add(count);
+        if self.total_loop_iterations > MAX_LOOP_ITERATIONS {
+            return Err(Error::LoopIterationLimitExceeded {
+                iterations: self.total_loop_iterations,
+                limit: MAX_LOOP_ITERATIONS,
+                location,
+            });
+        }
+        Ok(())
+    }
+
     /// Create a fresh entry-point input after charging its complete type
     /// footprint. Internal function calls pass existing CheckedValueRefs and
     /// must not use this path.
     fn materialize_input(&mut self, ty: TypeId, symbols: &SymbolTable<F>, location: Location) -> Result<CheckedValueRef<F>> {
-        self.charge_materialized(Self::input_footprint(ty, symbols), Some(location))?;
+        self.charge_materialized(Self::value_node_footprint(ty, symbols), Some(location))?;
         Ok(CheckedValueRef::new_rc(self.to_input(ty, symbols, location)?))
+    }
+
+    fn eval_invoke_args(
+        &mut self,
+        program: &CheckedProgram<F>,
+        contract_id_expr: ExprId,
+        method_id_expr: ExprId,
+        inputs_expr: ExprId,
+        location: Location,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> Result<(F, F, Vec<F>)> {
+        let extract_felt = |value: CheckedValueRef<F>, loc: Location| -> Result<F> {
+            match &*value.borrow() {
+                CheckedValue::Felt(f) => Ok(f.clone()),
+                _ => Err(Error::SemaError(psy_sema::Error::TypeMismatch {
+                    location: loc,
+                    expected: vec![FELT_TYPE],
+                    found: value.type_id(),
+                })),
+            }
+        };
+        let contract_id = extract_felt(
+            self.interpret_expr(program, contract_id_expr, ctx)?,
+            program[contract_id_expr].location(),
+        )?;
+        let method_id = extract_felt(
+            self.interpret_expr(program, method_id_expr, ctx)?,
+            program[method_id_expr].location(),
+        )?;
+        let inputs_val = self.interpret_expr(program, inputs_expr, ctx)?;
+        let inputs_loc = program[inputs_expr].location();
+        let inputs = match &*inputs_val.borrow() {
+            CheckedValue::Array(_, elements) => {
+                let mut felts = Vec::with_capacity(elements.len());
+                for elem in elements {
+                    felts.push(extract_felt(elem.clone(), inputs_loc)?);
+                }
+                felts
+            }
+            _ => {
+                return Err(Error::SemaError(psy_sema::Error::InvalidGenericArguments {
+                    location,
+                    expected: "[Felt; N]".to_string(),
+                    found: ctx.debug_type(inputs_val.type_id()),
+                }));
+            }
+        };
+        Ok((contract_id, method_id, inputs))
     }
 
     pub fn calculate_type_size(&mut self, type_id: TypeId, ctx: &TypeCheckerVisitorContext<F, C>) -> usize {
@@ -733,6 +786,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
             outputs.push(compiled);
             // restore context
             self.context = context.clone();
+            self.total_loop_iterations = 0;
         }
 
         ctx.program.compiled_contract_definition = contract_definition;
@@ -863,6 +917,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
 
                 // restore context
                 self.context = context.clone();
+                self.total_loop_iterations = 0;
             }
         }
 
@@ -1030,6 +1085,16 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         parameters: Vec<CheckedValueRef<F>>,
         ctx: &mut TypeCheckerVisitorContext<F, C>,
     ) -> Result<ControlState<CheckedValueRef<F>>> {
+        Ok(self.interpret_function_with_self_out(program, type_id, parameters, ctx)?.0)
+    }
+
+    fn interpret_function_with_self_out(
+        &mut self,
+        program: &CheckedProgram<F>,
+        type_id: TypeId,
+        parameters: Vec<CheckedValueRef<F>>,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> Result<(ControlState<CheckedValueRef<F>>, Option<CheckedValueRef<F>>)> {
         let location = ctx.symbols[type_id].as_function().map(|function| function.location);
         if !self.active_functions.insert(type_id) {
             return Err(Error::UnsupportedRecursion { location });
@@ -1037,9 +1102,18 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         let scope_id = ctx.symbols[type_id].scope_id();
         ctx.symbols.enter_function(scope_id);
         let res = self.__interpret_function__(program, type_id, parameters, ctx);
+        let self_out = match &res {
+            Ok(_) => ctx.symbols[type_id]
+                .parameters()
+                .first()
+                .filter(|param| param.qualifier.is_mutable && ctx.ident(param.name.id).0 == "self")
+                .and_then(|param| ctx.symbols.get_variable(Some(scope_id), param.name))
+                .and_then(|var_id| ctx.symbols.get_value(var_id)),
+            Err(_) => None,
+        };
         ctx.symbols.exit_function(scope_id);
         self.active_functions.remove(&type_id);
-        res
+        Ok((res?, self_out))
     }
 
     fn __interpret_function__(
@@ -1084,6 +1158,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
             }
 
             if self.context.get_constant_value(predicate) == 1 {
+                self.charge_loop_iterations(1, node.location)?;
                 self.interpret_expr(program, node.body, ctx)?;
             } else {
                 break Ok(());
@@ -1103,29 +1178,38 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
             });
         }
 
-        ctx.symbols.enter_block(node.scope_id);
-        ctx.symbols.set_variable(node.scope_id, node.variable, start)?;
+        let is_u32 = match &*start.borrow() {
+            CheckedValue::Uint(_, UintWidth::U32) => true,
+            CheckedValue::Felt(_) => false,
+            _ => {
+                return Err(Error::UncertainLoopCondition {
+                    loop_location: node.location,
+                });
+            }
+        };
 
-        loop {
-            let var_id = ctx.symbols.get_variable(Some(node.scope_id), &node.variable).unwrap();
-            let var_value = ctx.symbols.get_value(var_id).unwrap();
-            let value_f = var_value.to_value();
-            if self.context.get_constant_value(value_f) < self.context.get_constant_value(end_f) {
-                self.interpret_expr(program, node.body, ctx)?;
-                let next = self.context.get_constant_value(value_f) + 1;
-                let value = match &*var_value.borrow() {
-                    CheckedValue::Uint(_, UintWidth::U32) => {
-                        CheckedValueRef::from_u32(self.context.op_const_u32(u32::try_from(next).expect("u32 loop variable overflowed")))
-                    }
-                    CheckedValue::Felt(_) => CheckedValueRef::from_felt(self.context.op_const(next)),
-                    _ => unreachable!("for-loop variable must be Felt or u32"),
+        let start_val = self.context.get_constant_value(start.to_value());
+        let end_val = self.context.get_constant_value(end_f);
+        self.charge_loop_iterations(end_val.saturating_sub(start_val), node.location)?;
+
+        ctx.symbols.enter_block(node.scope_id);
+        let result = (|| -> Result<()> {
+            for current in start_val..end_val {
+                let value = if is_u32 {
+                    let current_u32 = u32::try_from(current).map_err(|_| Error::ArithmeticOverflow {
+                        location: Some(node.location),
+                    })?;
+                    CheckedValueRef::from_u32(self.context.op_const_u32(current_u32))
+                } else {
+                    CheckedValueRef::from_felt(self.context.op_const(current))
                 };
                 ctx.symbols.set_variable(node.scope_id, node.variable, value)?;
-            } else {
-                ctx.symbols.exit_block();
-                break Ok(());
+                self.interpret_expr(program, node.body, ctx)?;
             }
-        }
+            Ok(())
+        })();
+        ctx.symbols.exit_block();
+        result
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -1167,7 +1251,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         });
                     }
                     self.context
-                        .assert_true(condition, Box::leak(message.clone().unwrap_or_default().into_boxed_str()));
+                        .assert_true(condition, intern_assert_message(message.as_deref()));
                 }
                 CheckedIntrinsicStmtNode::AssertEq {
                     left,
@@ -1192,7 +1276,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                     }
 
                     self.context
-                        .assert_eq(lhs, rhs, Box::leak(message.clone().unwrap_or_default().into_boxed_str()));
+                        .assert_eq(lhs, rhs, intern_assert_message(message.as_deref()));
                 }
                 CheckedIntrinsicStmtNode::ClearEntireTree { .. } => {
                     let _result = self.context.clear_entire_tree();
@@ -1401,7 +1485,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         lhs: &[F; 8],
         rhs: &CheckedValueRef<F>,
         operator: BinaryOperator,
-        location: Location,
+        location: Option<Location>,
         width: UintWidth,
     ) -> Result<CheckedValue<F>> {
         use BinaryOperator::*;
@@ -1445,7 +1529,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                                 carry = sum >> 32;
                                 sum as u32
                             });
-                            if carry != 0 { return Err(Error::ArithmeticOverflow { location: Some(location) }); }
+                            if carry != 0 { return Err(Error::ArithmeticOverflow { location }); }
                             Some(limbs)
                         }
                         Sub => {
@@ -1455,7 +1539,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                                 borrow = (difference < 0) as i64;
                                 difference as u32
                             });
-                            if borrow != 0 { return Err(Error::ArithmeticOverflow { location: Some(location) }); }
+                            if borrow != 0 { return Err(Error::ArithmeticOverflow { location }); }
                             Some(limbs)
                         }
                         Mul => {
@@ -1470,7 +1554,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                                 product[i + N] = carry as u32;
                             }
                             if product[N..].iter().any(|limb| *limb != 0) {
-                                return Err(Error::ArithmeticOverflow { location: Some(location) });
+                                return Err(Error::ArithmeticOverflow { location });
                             }
                             Some(std::array::from_fn(|i| product[i]))
                         }
@@ -1479,7 +1563,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         BitXor => Some(std::array::from_fn(|i| a[i] ^ b[i])),
                         Div | Mod => {
                             if b.iter().all(|limb| *limb == 0) {
-                                return Err(Error::DivisionByZero { location: Some(location) });
+                                return Err(Error::DivisionByZero { location });
                             }
                             let mut quotient = [0u32; N];
                             let mut remainder = vec![0u32; N + 1];
@@ -1567,28 +1651,6 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         Ok(CheckedValue::Bool(boolean))
     }
 
-    /// Compound assignment on a wide uint (the u32 lane stays in the scalar
-    /// match below to keep its native op graph).
-    fn uint_compound<const N: usize>(&mut self, lhs: &[F; 8], rhs: &[F; 8], operator: AssignmentOperator, _width: UintWidth) -> CheckedValue<F> {
-        use AssignmentOperator::*;
-        let left: [F; N] = std::array::from_fn(|i| lhs[i].clone());
-        let right: [F; N] = std::array::from_fn(|i| rhs[i].clone());
-        let result = match operator {
-            AddAssign => self.context.op_uint_add(left, right),
-            SubAssign => self.context.op_uint_sub(left, right),
-            MulAssign => self.context.op_uint_mul(left, right),
-            BitAndAssign => self.context.op_uint_and(left, right),
-            BitOrAssign => self.context.op_uint_or(left, right),
-            BitXorAssign => self.context.op_uint_xor(left, right),
-            DivAssign => self.context.op_uint_div_rem(left, right).0,
-            ModAssign => self.context.op_uint_div_rem(left, right).1,
-            BitShlAssign => self.context.op_uint_shl(left, rhs[0].clone()),
-            BitShrAssign => self.context.op_uint_shr(left, rhs[0].clone()),
-            _ => unreachable!("type checker admitted an unsupported uint compound assignment"),
-        };
-        self.checked_from_active(result, _width)
-    }
-
     #[instrument(level = "debug", skip_all)]
     pub fn interpret_value(
         &mut self,
@@ -1625,14 +1687,16 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                     limit: MAX_MATERIALIZED_ARRAY_ELEMENTS as u64,
                     location: Some(*location),
                 })?;
+                let elem_footprint = Self::value_node_footprint(program[*element].ty(), &ctx.symbols);
+                self.charge_materialized((count as u64).saturating_mul(elem_footprint), Some(*location))?;
                 let mut values = Vec::new();
                 values.try_reserve_exact(count).map_err(|_| Error::ArrayAllocationFailed {
                     length: count,
                     location: Some(*location),
                 })?;
-                self.charge_materialized(count as u64, Some(*location))?;
+                let value = self.interpret_expr(program, *element, ctx)?;
                 for _ in 0..count {
-                    values.push(self.interpret_expr(program, *element, ctx)?);
+                    values.push(value.clone());
                 }
                 CheckedValue::Array(*type_id, values)
             }
@@ -1753,7 +1817,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                 let operator = binary_node.operator;
                 let location = binary_node.location;
                 let rhs = rhs_value;
-                return dispatch_uint_width!(self, *width, interpret_wide_uint_binary(limbs, rhs, operator, location));
+                return dispatch_uint_width!(self, *width, interpret_wide_uint_binary(limbs, rhs, operator, Some(location)));
             }
         }
 
@@ -1850,18 +1914,22 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
             _ => {}
         }
 
-        // Wide-uint compound assignments (u32 keeps the scalar arms below so
-        // its native op graph is unchanged).
-        if let (CheckedValue::Uint(l, width), CheckedValue::Uint(r, _)) = (&*old_value.borrow(), &*value.borrow()) {
-            if *width != UintWidth::U32 && operator != Eq {
-                let new_value = CheckedValueRef::new_rc(dispatch_uint_width!(self, *width, uint_compound(l, r, operator)));
-                return Ok(CheckedValueRef::<F>::select(
-                    &mut self.context,
-                    &new_value,
-                    original,
-                    &|ctx: &mut C, n: &F, o: &F| ctx.cset(o.clone(), n.clone()),
-                ));
-            }
+        let wide_lhs = match (&*old_value.borrow(), &*value.borrow()) {
+            (CheckedValue::Uint(l, width), CheckedValue::Uint(_, _)) if *width != UintWidth::U32 && operator != Eq => Some((l.clone(), *width)),
+            _ => None,
+        };
+        if let Some((l, width)) = wide_lhs {
+            let new_value = CheckedValueRef::new_rc(dispatch_uint_width!(
+                self,
+                width,
+                interpret_wide_uint_binary(&l, &value, Self::compound_to_binary(operator), None)
+            )?);
+            return Ok(CheckedValueRef::<F>::select(
+                &mut self.context,
+                &new_value,
+                original,
+                &|ctx: &mut C, n: &F, o: &F| ctx.cset(o.clone(), n.clone()),
+            ));
         }
 
         let new_value = match (&*old_value.borrow(), &*value.borrow(), operator) {
@@ -2111,17 +2179,33 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                     CheckedIntrinsicExprNode::MemTransmute { data, target_type, location } => {
                         let data = self.interpret_expr(program, data.clone(), ctx)?;
                         let felts = data.to_felts();
-                        let expected = self.calculate_type_size(*target_type, ctx);
+                        let expected = self
+                            .checked_type_size(*target_type, ctx, &mut HashSet::new())
+                            .ok_or_else(|| Error::SemaError(SemaError::InvalidGenericArguments {
+                                location: *location,
+                                expected: "a sized type".to_string(),
+                                found: ctx.debug_type(*target_type),
+                            }))?;
                         if felts.len() != expected {
                             return Err(Error::TransmuteSizeMismatch { expected, actual: felts.len(), location: Some(*location) });
                         }
-                        self.charge_materialized(Self::zero_sized_array_footprint(*target_type, ctx), Some(*location))?;
-                        let value = CheckedValueRef::decode_felts(&felts, ctx, *target_type);
+                        self.charge_materialized(Self::value_node_footprint(*target_type, &ctx.symbols), Some(*location))?;
+                        let value = CheckedValueRef::decode_felts(&felts, ctx, *target_type).ok_or(Error::TransmuteSizeMismatch {
+                            expected,
+                            actual: felts.len(),
+                            location: Some(*location),
+                        })?;
                         self.validate_decoded_value(&value, *location)?;
                         return Ok(value);
                     }
-                    CheckedIntrinsicExprNode::MemSizeOf { query_type: ty, .. } => {
-                        let size = self.calculate_type_size(ty.clone(), ctx);
+                    CheckedIntrinsicExprNode::MemSizeOf { query_type: ty, location, .. } => {
+                        let size = self
+                            .checked_type_size(*ty, ctx, &mut HashSet::new())
+                            .ok_or_else(|| Error::SemaError(SemaError::InvalidGenericArguments {
+                                location: *location,
+                                expected: "a sized type".to_string(),
+                                found: ctx.debug_type(*ty),
+                            }))?;
                         return Ok(CheckedValueRef::from_felt(self.context.op_const(size as u64)));
                     }
                     CheckedIntrinsicExprNode::StorageReadRange {
@@ -2189,15 +2273,24 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         type_id,
                         location,
                     } => {
-                        let contract_id = self.interpret_expr(program, contract_id.clone(), ctx)?.to_felt();
-                        let method_id = self.interpret_expr(program, method_id.clone(), ctx)?.to_felt();
-                        let inputs = self.interpret_expr(program, *inputs, ctx)?.to_vec();
-                        let output_size = self.calculate_type_size(type_id.clone(), ctx);
-                        let outputs =
-                            self.context
-                                .cinvoke_external_contract_function_sync(contract_id, method_id, inputs, output_size.try_into().unwrap());
-                        self.charge_materialized(Self::zero_sized_array_footprint(*type_id, ctx), None)?;
-                        let value = CheckedValueRef::decode_felts(&outputs, ctx, type_id.clone());
+                        let (contract_id, method_id, inputs) =
+                            self.eval_invoke_args(program, *contract_id, *method_id, *inputs, *location, ctx)?;
+                        let output_size = self
+                            .checked_type_size(*type_id, ctx, &mut HashSet::new())
+                            .ok_or(Error::ArithmeticOverflow { location: Some(*location) })?;
+                        let output_len = output_size
+                            .try_into()
+                            .map_err(|_| Error::ArithmeticOverflow { location: Some(*location) })?;
+                        let output_footprint = Self::value_node_footprint(*type_id, &ctx.symbols);
+                        self.charge_materialized(output_footprint, Some(*location))?;
+                        let outputs = self
+                            .context
+                            .cinvoke_external_contract_function_sync(contract_id, method_id, inputs, output_len);
+                        let value = CheckedValueRef::decode_felts(&outputs, ctx, type_id.clone()).ok_or(Error::TransmuteSizeMismatch {
+                            expected: output_size,
+                            actual: outputs.len(),
+                            location: Some(*location),
+                        })?;
                         self.validate_decoded_value(&value, *location)?;
                         return Ok(value);
                     }
@@ -2208,9 +2301,8 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         type_id,
                         location,
                     } => {
-                        let contract_id = self.interpret_expr(program, contract_id.clone(), ctx)?.to_felt();
-                        let method_id = self.interpret_expr(program, method_id.clone(), ctx)?.to_felt();
-                        let inputs = self.interpret_expr(program, *inputs, ctx)?.to_vec();
+                        let (contract_id, method_id, inputs) =
+                            self.eval_invoke_args(program, *contract_id, *method_id, *inputs, *location, ctx)?;
                         self.context.cinvoke_external_contract_function_deferred(contract_id, method_id, inputs);
                         return Ok(CheckedValueRef::new_rc(CheckedValue::Type(type_id.clone())));
                     }
@@ -2281,8 +2373,17 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         type_id,
                         location,
                     } => {
+                        let checkpoint_ty = program.exprs[*checkpoint_id].ty();
                         let checkpoint_id = self.interpret_expr(program, checkpoint_id.clone(), ctx)?;
-                        let checkpoint_id_value = checkpoint_id.to_felts().first().unwrap().clone();
+                        let checkpoint_id_value = checkpoint_id
+                            .to_felts()
+                            .into_iter()
+                            .next()
+                            .ok_or(Error::SemaError(SemaError::TypeMismatch {
+                                location: *location,
+                                expected: vec![],
+                                found: checkpoint_ty,
+                            }))?;
                         let stats = self.context.get_checkpoint_stats(checkpoint_id_value);
                         return Ok(CheckedValueRef::from_vec(type_id.clone(), stats));
                     }
@@ -2610,8 +2711,25 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         let value = source.to_value();
         if let Some(width) = target_width {
             if width != UintWidth::U32 {
-                // from_felt decomposes and asserts canonicality; the u32 lane
-                // keeps its explicit range check below.
+                match &*source.borrow() {
+                    CheckedValue::Uint(limbs, UintWidth::U32) => {
+                        let zero = self.context.op_const_u32(0);
+                        let low = limbs[0].clone();
+                        return Ok(CheckedValue::Uint(
+                            std::array::from_fn(|i| if i == 0 { low.clone() } else { zero.clone() }),
+                            width,
+                        ));
+                    }
+                    CheckedValue::Bool(flag) => {
+                        let zero = self.context.op_const_u32(0);
+                        let low = self.context.op_cast_u32(flag.clone());
+                        return Ok(CheckedValue::Uint(
+                            std::array::from_fn(|i| if i == 0 { low.clone() } else { zero.clone() }),
+                            width,
+                        ));
+                    }
+                    _ => {}
+                }
                 return Ok(dispatch_uint_width!(self, width, uint_from_felt(&value)));
             }
         }
@@ -2676,11 +2794,40 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         ctx: &mut TypeCheckerVisitorContext<F, C>,
     ) -> Result<ControlState<CheckedValueRef<F>>> {
         let f = self.interpret_expr(program, call_node.callee, ctx)?;
-        let mut parameters = Vec::new();
-        for arg in once(&call_node.receiver).chain(call_node.args.iter()) {
+        let callee_ty = f.type_id();
+        let takes_mut_self = ctx.symbols[callee_ty]
+            .parameters()
+            .first()
+            .is_some_and(|param| param.qualifier.is_mutable && ctx.ident(param.name.id).0 == "self");
+
+        let mut receiver_place = None;
+        let receiver_value = if takes_mut_self {
+            let mut path = Vec::new();
+            if let Some((value, var_id)) = self.try_interpret_place(program, &program[call_node.receiver], &mut path, ctx)? {
+                receiver_place = Some((var_id, path));
+                value
+            } else {
+                self.interpret_expr(program, call_node.receiver, ctx)?
+            }
+        } else {
+            self.interpret_expr(program, call_node.receiver, ctx)?
+        };
+
+        let mut parameters = Vec::with_capacity(1 + call_node.args.len());
+        parameters.push(receiver_value);
+        for arg in call_node.args.iter() {
             parameters.push(self.interpret_expr(program, arg.clone(), ctx)?);
         }
-        return self.interpret_function(program, f.type_id(), parameters, ctx);
+        let (result, self_out) = self.interpret_function_with_self_out(program, callee_ty, parameters, ctx)?;
+        if let (Some((var_id, path)), Some(updated_self)) = (receiver_place, self_out) {
+            if ctx.symbols[var_id].qualifier.is_mutable {
+                let mut variable_value = ctx.symbols.get_value(var_id).unwrap();
+                let mut index_condition = vec![];
+                variable_value.set_path(&mut self.context, &path, &mut index_condition, updated_self)?;
+                ctx.symbols.set_value(var_id, variable_value)?;
+            }
+        }
+        Ok(result)
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -2706,10 +2853,13 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         let mut path: Vec<IndexPath<F>> = vec![];
         let mut index_condition = vec![];
 
-        let (old_value, var_id) = self.interpret_assignment_target(program, node, &program[node.target], &mut path, ctx)?;
+        let (old_value, var_id) = self
+            .try_interpret_place(program, &program[node.target], &mut path, ctx)?
+            .expect("typechecked assignment target must be a place");
 
         let new_value = self.interpret_assignment_value(program, &old_value, node.operator, value, ctx).map_err(|error| match error {
             Error::ArithmeticOverflow { location: None } => Error::ArithmeticOverflow { location: Some(node.location) },
+            Error::DivisionByZero { location: None } => Error::DivisionByZero { location: Some(node.location) },
             other => other,
         })?;
 
@@ -2721,113 +2871,72 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         Ok(())
     }
 
-    fn interpret_assignment_target(
+    fn try_interpret_place(
         &mut self,
         program: &CheckedProgram<F>,
-        node: &CheckedAssignmentNode,
         expr_node: &CheckedExprNode<F>,
         path: &mut Vec<IndexPath<F>>,
         ctx: &mut TypeCheckerVisitorContext<F, C>,
-    ) -> Result<(CheckedValueRef<F>, VarId)> {
+    ) -> Result<Option<(CheckedValueRef<F>, VarId)>> {
         match expr_node {
-            CheckedExprNode::Path(path_node) => self.interpret_path_assignment(program, node, path_node, path, ctx),
-            CheckedExprNode::MemberAccess(member_access_node) => self.interpret_member_assignment(program, node, member_access_node, path, ctx),
-            CheckedExprNode::IndexAccess(index_access_node) => self.interpret_index_assignment(program, node, index_access_node, path, ctx),
-            CheckedExprNode::TupleAccess(tuple_access_node) => self.interpret_tuple_assignment(program, node, tuple_access_node, path, ctx),
-            _ => unreachable!(),
-        }
-    }
-
-    fn interpret_index_assignment(
-        &mut self,
-        program: &CheckedProgram<F>,
-        node: &CheckedAssignmentNode,
-        index_access_node: &CheckedIndexAccessNode,
-        path: &mut Vec<IndexPath<F>>,
-        ctx: &mut TypeCheckerVisitorContext<F, C>,
-    ) -> Result<(CheckedValueRef<F>, VarId)> {
-        let (inner_value, inner_var_id) = self.interpret_assignment_target(program, node, &program[index_access_node.target], path, ctx)?;
-
-        let index_felt = self.interpret_expr(program, index_access_node.index, ctx)?.to_felt();
-        let constant_in_bounds = self.is_constant(index_felt) && matches!(&*inner_value.borrow(), CheckedValue::Array(_, items) if self.context.get_constant_value(index_felt) < items.len() as u64);
-        let index_felt = if self.in_logical_rhs && !constant_in_bounds {
-            let gate = self.context.get_current_condition();
-            self.context.op_select(gate, index_felt, F::from(0))
-        } else {
-            index_felt
-        };
-
-        // Keep assignment-target lookup consistent with ordinary index reads:
-        // `get_path` asserts on a constant out-of-bounds index, so turn that
-        // user error into a diagnostic before descending into the target.
-        if let CheckedValue::Array(_, values) = &*inner_value.borrow() {
-            if values.is_empty() && !self.is_constant(index_felt.clone()) {
-                return Err(Error::EmptyArrayIndex { location: Some(index_access_node.location) });
+            CheckedExprNode::Path(path_node) => {
+                let Some(var_id) = path_node.variable else {
+                    return Ok(None);
+                };
+                Ok(ctx.symbols.get_value(var_id).map(|val| (val, var_id)))
             }
-            if self.is_constant(index_felt.clone()) {
-                let index_value = self.context.get_constant_value(index_felt.clone());
-                let length = values.len();
-                let length_value = u64::try_from(length).expect("array length fits in u64");
-                if index_value >= length_value {
-                    return Err(Error::IndexOutOfBounds {
-                        index: usize::try_from(index_value).unwrap_or(usize::MAX),
-                        length,
-                        location: Some(index_access_node.location),
-                    });
+            CheckedExprNode::MemberAccess(member_access_node) => {
+                let Some((inner_value, inner_var_id)) = self.try_interpret_place(program, &program[member_access_node.target], path, ctx)? else {
+                    return Ok(None);
+                };
+                let index = IndexPath::Normal(member_access_node.field.id.into());
+                path.push(index.clone());
+                Ok(Some((inner_value.get_path(&mut self.context, &[index]).unwrap(), inner_var_id)))
+            }
+            CheckedExprNode::TupleAccess(tuple_access_node) => {
+                let Some((tuple_value, tuple_var_id)) = self.try_interpret_place(program, &program[tuple_access_node.target], path, ctx)? else {
+                    return Ok(None);
+                };
+                let index = IndexPath::Normal(tuple_access_node.index);
+                path.push(index.clone());
+                Ok(Some((tuple_value.get_path(&mut self.context, &[index]).unwrap(), tuple_var_id)))
+            }
+            CheckedExprNode::IndexAccess(index_access_node) => {
+                let Some((inner_value, inner_var_id)) = self.try_interpret_place(program, &program[index_access_node.target], path, ctx)? else {
+                    return Ok(None);
+                };
+                let index_felt = self.interpret_expr(program, index_access_node.index, ctx)?.to_felt();
+                let constant_in_bounds = self.is_constant(index_felt)
+                    && matches!(&*inner_value.borrow(), CheckedValue::Array(_, items) if self.context.get_constant_value(index_felt) < items.len() as u64);
+                let index_felt = if self.in_logical_rhs && !constant_in_bounds {
+                    let gate = self.context.get_current_condition();
+                    self.context.op_select(gate, index_felt, F::from(0))
+                } else {
+                    index_felt
+                };
+                if let CheckedValue::Array(_, values) = &*inner_value.borrow() {
+                    if values.is_empty() && !self.is_constant(index_felt.clone()) {
+                        return Err(Error::EmptyArrayIndex { location: Some(index_access_node.location) });
+                    }
+                    if self.is_constant(index_felt.clone()) {
+                        let index_value = self.context.get_constant_value(index_felt.clone());
+                        let length = values.len();
+                        let length_value = u64::try_from(length).expect("array length fits in u64");
+                        if index_value >= length_value {
+                            return Err(Error::IndexOutOfBounds {
+                                index: usize::try_from(index_value).unwrap_or(usize::MAX),
+                                length,
+                                location: Some(index_access_node.location),
+                            });
+                        }
+                    }
                 }
+                let index = IndexPath::Felt(index_felt);
+                path.push(index.clone());
+                Ok(Some((inner_value.get_path(&mut self.context, &[index]).unwrap(), inner_var_id)))
             }
+            _ => Ok(None),
         }
-
-        let index = IndexPath::Felt(index_felt);
-        path.push(index.clone());
-
-        Ok((inner_value.get_path(&mut self.context, &[index]).unwrap(), inner_var_id))
-    }
-
-    fn interpret_tuple_assignment(
-        &mut self,
-        program: &CheckedProgram<F>,
-        node: &CheckedAssignmentNode,
-        tuple_access_node: &CheckedTupleAccessNode,
-        path: &mut Vec<IndexPath<F>>,
-        ctx: &mut TypeCheckerVisitorContext<F, C>,
-    ) -> Result<(CheckedValueRef<F>, VarId)> {
-        let (tuple_value, tuple_var_id) = self.interpret_assignment_target(program, node, &program[tuple_access_node.target], path, ctx)?;
-
-        let index = IndexPath::Normal(tuple_access_node.index);
-        path.push(index.clone());
-
-        let element_value = tuple_value.get_path(&mut self.context, &[index]).unwrap();
-
-        Ok((element_value, tuple_var_id))
-    }
-
-    fn interpret_member_assignment(
-        &mut self,
-        program: &CheckedProgram<F>,
-        node: &CheckedAssignmentNode,
-        member_access_node: &CheckedMemberAccessNode,
-        path: &mut Vec<IndexPath<F>>,
-        ctx: &mut TypeCheckerVisitorContext<F, C>,
-    ) -> Result<(CheckedValueRef<F>, VarId)> {
-        let (inner_value, inner_var_id) = self.interpret_assignment_target(program, node, &program[member_access_node.target], path, ctx)?;
-
-        let index = IndexPath::Normal(member_access_node.field.id.into());
-        path.push(index.clone());
-
-        Ok((inner_value.get_path(&mut self.context, &[index]).unwrap(), inner_var_id))
-    }
-
-    fn interpret_path_assignment(
-        &mut self,
-        _program: &CheckedProgram<F>,
-        _node: &CheckedAssignmentNode,
-        path_node: &CheckedPathNode,
-        _path: &mut Vec<IndexPath<F>>,
-        ctx: &mut TypeCheckerVisitorContext<F, C>,
-    ) -> Result<(CheckedValueRef<F>, VarId)> {
-        let var_id = path_node.variable.unwrap();
-        Ok((ctx.symbols.get_value(var_id).unwrap(), var_id))
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -3708,6 +3817,16 @@ fn main() -> Felt {
 
             let _ = fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn intern_assert_message_reuses_entries_and_handles_empty() {
+        assert_eq!(intern_assert_message(None), "");
+        assert_eq!(intern_assert_message(Some("")), "");
+        let first = intern_assert_message(Some("reused assert message"));
+        let second = intern_assert_message(Some("reused assert message"));
+        assert_eq!(first, "reused assert message");
+        assert!(std::ptr::eq(first, second));
     }
 }
 

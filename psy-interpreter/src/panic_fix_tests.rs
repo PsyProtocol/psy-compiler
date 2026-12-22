@@ -268,18 +268,20 @@ fn b18_u32_pow_overflow_is_arithmetic_overflow() {
     );
 }
 
-/// `2^192 mod p = 1`, which fits u32. The precheck must follow `u32_exp`
-/// (field pow, then the u32 range), not integer `checked_pow`. The stub std
-/// keeps this off a backup checkout the parser cannot load.
+/// Goldilocks field wraparounds such as `2^192` and `(2^32 - 1)^3` exceed
+/// `u32::MAX` and must report ArithmeticOverflow per `semantics::u32_exp`.
 #[test]
 fn b18_u32_pow_field_residue_fits() {
-    let source = "fn main() { let value = 2u32 ** 192u32; assert_eq(value, 1u32, \"pow\"); }";
-    match crate::exec_edge_tests::exec_source_with_stub_std("b18_u32_pow_field_residue", source) {
-        Ok(()) => {}
-        Err(message) => panic!("[b18_u32_pow_field_residue] expected success, got:\n{message}"),
-    }
-    let source = "fn main() { let value = 4294967295u32 ** 3u32; assert_eq(value, 1u32, \"pow\"); }";
-    crate::exec_edge_tests::exec_source_with_stub_std("b18_u32_pow_large_residue", source).expect("field residue fits u32");
+    expect_runtime_error(
+        "b18_u32_pow_field_residue",
+        "fn main() { let value = 2u32 ** 192u32; assert_eq(value, 1u32, \"pow\"); }",
+        "ArithmeticOverflow",
+    );
+    expect_runtime_error(
+        "b18_u32_pow_large_residue",
+        "fn main() { let value = 4294967295u32 ** 3u32; assert_eq(value, 1u32, \"pow\"); }",
+        "ArithmeticOverflow",
+    );
 }
 
 /// Non-overflowing u32 powers keep working (regression guard for the
@@ -969,4 +971,106 @@ fn storage_width_distinguishes_void_from_an_unresolved_type() {
     let Outcome::Accept(c) = compile("fn main() {}", "storage_width") else { panic!("valid source rejected") };
     assert_eq!(c.interpreter.checked_type_size(VOID_TYPE, &c.ctx, &mut HashSet::new()), Some(0));
     assert_eq!(c.interpreter.checked_type_size(UNKOWN_TYPE, &c.ctx, &mut HashSet::new()), None);
+}
+
+#[test]
+fn immutable_aggregate_and_projection_assignments_rejected_at_typecheck() {
+    let cases = [
+        (
+            "imm_struct_reassign",
+            "struct Vault { pub balance: Felt } fn main() { let s = Vault { balance: 10 }; let other = Vault { balance: 20 }; s = other; }",
+        ),
+        (
+            "imm_struct_field",
+            "struct Vault { pub balance: Felt } fn main() { let s = Vault { balance: 10 }; s.balance = 0; }",
+        ),
+        (
+            "imm_array_index",
+            "fn main() { let a = [1, 2]; let i = 0; a[i] = 9; }",
+        ),
+        (
+            "imm_tuple_field",
+            "fn main() { let t = (1, 2); t.0 = 9; }",
+        ),
+        (
+            "imm_uncalled_fn",
+            "struct Vault { pub balance: Felt } fn dead() { let s = Vault { balance: 10 }; s.balance = 0; } fn main() {}",
+        ),
+    ];
+    for (name, source) in cases {
+        expect_reject(name, source, "ImmutableVariable");
+    }
+}
+
+#[test]
+fn mutable_aggregate_and_projection_assignments_accepted() {
+    let source = r#"
+struct Vault { pub balance: Felt }
+fn main() {
+    let mut s = Vault { balance: 10 };
+    let other = Vault { balance: 20 };
+    s = other;
+    s.balance = 0;
+    let mut a = [1, 2];
+    let i = 0;
+    a[i] = 9;
+    let mut t = (1, 2);
+    t.0 = 5;
+    assert_eq(s.balance, 0);
+    assert_eq(a[0], 9);
+    assert_eq(t.0, 5);
+}
+"#;
+    assert_eq!(run_main(source, "mut_aggregate_assign"), Ok(None));
+}
+
+#[test]
+fn invalid_assignment_targets_and_struct_literals_return_diagnostics() {
+    expect_reject("assign_literal", "fn main() { 1 = 2; }", "InvalidAssignmentTarget");
+    expect_reject("assign_call", "fn foo() -> Felt { return 1; } fn main() { foo() = 2; }", "InvalidAssignmentTarget");
+    expect_reject(
+        "assign_struct_call",
+        "struct Vault { pub balance: Felt } fn foo() -> Vault { return Vault { balance: 1 }; } fn main() { foo() = Vault { balance: 2 }; }",
+        "InvalidAssignmentTarget",
+    );
+    expect_reject(
+        "struct_compound_assign",
+        "struct Vault { pub balance: Felt } fn main() { let mut s = Vault { balance: 10 }; let other = Vault { balance: 20 }; s += other; }",
+        "UnresolvedMember",
+    );
+    expect_reject(
+        "struct_unknown_field",
+        "struct Vault { pub balance: Felt } fn main() { let s = Vault { missing: 1 }; }",
+        "UnresolvedMember",
+    );
+    expect_reject(
+        "struct_non_struct_target",
+        "fn main() { let s = Felt { balance: 1 }; }",
+        "TypeMismatch",
+    );
+}
+
+#[test]
+fn overloaded_compound_assignment_checks_mutability_and_target() {
+    let base = r#"
+struct Counter { pub n: Felt }
+impl Counter {
+    pub fn add_assign(self: Self, rhs: Self) { let _sum = self.n + rhs.n; }
+}
+fn make_counter() -> Counter { return Counter { n: 1 }; }
+"#;
+    expect_reject(
+        "imm_overloaded_add_assign",
+        &format!("{base}\nfn main() {{ let c = Counter {{ n: 1 }}; c += Counter {{ n: 2 }}; }}"),
+        "ImmutableVariable",
+    );
+    expect_reject(
+        "temp_overloaded_add_assign",
+        &format!("{base}\nfn main() {{ make_counter() += Counter {{ n: 2 }}; }}"),
+        "InvalidAssignmentTarget",
+    );
+    expect_accept(
+        "mut_overloaded_add_assign",
+        &format!("{base}\nfn main() {{ let mut c = Counter {{ n: 1 }}; c += Counter {{ n: 2 }}; }}"),
+    );
 }

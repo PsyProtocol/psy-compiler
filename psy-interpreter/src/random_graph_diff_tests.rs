@@ -1051,7 +1051,7 @@ fn apply_op(op: U32Op, l: u32, r: u32) -> Result<u32, MirrorErr> {
                 Ok(l % r)
             }
         }
-        U32Op::Pow => u32::try_from(f_pow(l as u64, r as u64)).map_err(|_| MirrorErr::Overflow),
+        U32Op::Pow => l.checked_pow(r).ok_or(MirrorErr::Overflow),
         U32Op::And => Ok(l & r),
         U32Op::Or => Ok(l | r),
         U32Op::Xor => Ok(l ^ r),
@@ -1173,13 +1173,19 @@ impl<'g> Mirror<'g> {
     fn u32_node(&self, node: &U32Node) -> Result<u32, MirrorErr> {
         match node {
             U32Node::Bin { op, lhs, rhs } => apply_op(*op, self.u32_ref(*lhs), self.u32_ref(*rhs)),
-            // The interpreter evaluates every match arm eagerly (first the
-            // pattern arm, then the wildcard), so an error in the untaken
-            // arm still aborts — the mirror must do the same.
+            // Both match arms are evaluated eagerly; only u32 division gates
+            // its divisor with the branch condition, avoiding div-by-zero in untaken arms.
             U32Node::Select { cond, then, els } => {
-                let taken = self.u32_expr(then)?;
-                let untaken = self.u32_expr(els)?;
-                Ok(if self.bool_ref(*cond) { taken } else { untaken })
+                let cond_val = self.bool_ref(*cond);
+                let eval_arm = |expr: &U32Expr, active: bool| -> Result<u32, MirrorErr> {
+                    match (expr, self.u32_expr(expr)) {
+                        (U32Expr::Bin { op: U32Op::Div, .. }, Err(MirrorErr::DivZero)) if !active => Ok(0),
+                        (_, result) => result,
+                    }
+                };
+                let taken = eval_arm(then, cond_val)?;
+                let untaken = eval_arm(els, !cond_val)?;
+                Ok(if cond_val { taken } else { untaken })
             }
         }
     }

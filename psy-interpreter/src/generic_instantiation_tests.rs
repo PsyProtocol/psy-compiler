@@ -85,8 +85,8 @@ fn probe_expressions<T>(flag: bool, left: T, right: T) -> T {
 fn main(q: Felt) -> Felt {
     let probed: Felt = probe_context(q);
     let chosen: Felt = probe_expressions(true, q, 2);
-    let invoked: Felt = invoke_sync(1, 2, q);
-    invoke_deferred(1, 2, q);
+    let invoked: Felt = invoke_sync(1, 2, [q]);
+    invoke_deferred(1, 2, [q]);
     return probed + chosen + invoked;
 }
 "#;

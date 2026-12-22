@@ -345,6 +345,27 @@ impl<F: Clone + From<u32> + ContextFelt> SymbolTable<F> {
         self.module_stack.last().cloned()
     }
 
+    pub fn is_in_same_module(&self, scope_id: ScopeId) -> bool {
+        self.current_module_id().is_some() && self.module_of_scope(scope_id) == self.current_module_id()
+    }
+
+    pub fn module_of_scope(&self, mut scope_id: ScopeId) -> Option<ModuleId> {
+        loop {
+            if self[scope_id].kind == ScopeKind::Module {
+                return self.modules.iter().find(|m| m.scope_id == scope_id).map(|m| m.id);
+            }
+            scope_id = self[scope_id].parent?;
+        }
+    }
+
+    pub fn push_module_context(&mut self, module_id: ModuleId) {
+        self.module_stack.push(module_id);
+    }
+
+    pub fn pop_module_context(&mut self) {
+        self.module_stack.pop();
+    }
+
     pub fn is_module_visible(&self, module_id: ModuleId) -> bool {
         let module = &self[module_id];
         if module.visibility == Visibility::Public {
