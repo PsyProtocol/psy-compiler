@@ -601,7 +601,15 @@ impl<'a> StorageProcessor<'a> {
             {
                 1
             }
-            UncheckedType::Array(elem_ty, _, _) => self.count_maps_in_type(elem_ty, scope_module, ctx, visiting),
+            UncheckedType::Array(elem_ty, size, _) => {
+                let elem_maps = self.count_maps_in_type(elem_ty, scope_module, ctx, visiting);
+                let repeat = match size {
+                    ConstValue::Felt(n) => usize::try_from(*n).unwrap_or(usize::MAX),
+                    ConstValue::U32(n) => *n as usize,
+                    ConstValue::Bool(_) => 1,
+                };
+                elem_maps.saturating_mul(repeat)
+            }
             UncheckedType::Path(path) => {
                 if path.root.is_some() {
                     if let Some((target_mod, target_ident)) = Self::resolve_module_path(ctx.program(), path, scope_module) {
@@ -3454,8 +3462,32 @@ mod tests {
         ctx.alloc_definition(DefinitionNode::Struct(inner));
         ctx.alloc_definition(DefinitionNode::Struct(holder.clone()));
 
-        // m -> 1, Map nested inside a non-Map generic -> 1, array of structs -> 0.
+        // m -> 1, Map nested inside a non-Map generic -> 1, array of plain structs -> 0.
         assert_eq!(processor.count_maps_in_struct(&holder, &mut ctx), 2);
+
+        // Arrays of maps and arrays of map-bearing structs multiply by array length
+        // and saturate instead of overflowing.
+        let map_holder_field = ty_map(&mut ctx);
+        let map_holder = strukt(&mut ctx, "MapHolder", vec![("m", map_holder_field.clone())], vec![]);
+        ctx.alloc_definition(DefinitionNode::Struct(map_holder));
+        let map_holder_ty = ty_basic(&mut ctx, "MapHolder");
+        let array_owner = strukt(
+            &mut ctx,
+            "ArrayOwner",
+            vec![
+                ("maps", UncheckedType::Array(Box::new(map_holder_field), ConstValue::U32(3), loc())),
+                ("holders", UncheckedType::Array(Box::new(map_holder_ty), ConstValue::Felt(4), loc())),
+            ],
+            vec![],
+        );
+        ctx.alloc_definition(DefinitionNode::Struct(array_owner.clone()));
+        assert_eq!(processor.count_maps_in_struct(&array_owner, &mut ctx), 7);
+
+        let huge_array_ty = UncheckedType::Array(Box::new(ty_map(&mut ctx)), ConstValue::Felt(u64::MAX), loc());
+        assert_eq!(
+            processor.count_maps_in_type(&huge_array_ty, None, &mut ctx, &mut HashSet::new()),
+            usize::MAX
+        );
 
         // A struct cycle terminates through the visiting guard.
         let cyc_b = ty_basic(&mut ctx, "CycB");
