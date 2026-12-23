@@ -545,6 +545,31 @@ mod tests {
     }
 
     #[test]
+    fn inspect_primitive_scalar_rejects_unknown_and_does_not_mutate_type_vars() {
+        let (tc, mut ctx) = setup_checker();
+        assert_eq!(tc.inspect_primitive_scalar(crate::UNKOWN_TYPE, &ctx), None);
+        assert_eq!(tc.inspect_primitive_scalar(FELT_TYPE, &ctx), Some(FELT_TYPE));
+        assert_eq!(tc.inspect_primitive_scalar(crate::BOOL_TYPE, &ctx), Some(crate::BOOL_TYPE));
+        assert_eq!(tc.inspect_primitive_scalar(crate::U64_TYPE, &ctx), Some(crate::U64_TYPE));
+
+        let tv_unconstrained = add_type_var(&mut ctx, 520);
+        assert_eq!(tc.inspect_primitive_scalar(tv_unconstrained, &ctx), None);
+        assert!(!tc.infcx.has_equations());
+        assert_eq!(tc.infcx.probe(tv_unconstrained), None);
+
+        let scope = ctx.symbols.primitive_scope_id();
+        let tv_u32 = ctx
+            .symbols
+            .add_type_variable(
+                ScopeKind::Function,
+                CheckedGenericParameter::new(IdentId(521), vec![crate::U32_TYPE], scope, Location::default()),
+            )
+            .unwrap();
+        assert_eq!(tc.inspect_primitive_scalar(tv_u32, &ctx), Some(crate::U32_TYPE));
+        assert!(!tc.infcx.has_equations());
+    }
+
+    #[test]
     fn substitute_all_rejects_cyclic_type_variable_bindings() {
         let (mut tc, mut ctx) = setup_checker();
         let t0 = add_type_var(&mut ctx, 520);

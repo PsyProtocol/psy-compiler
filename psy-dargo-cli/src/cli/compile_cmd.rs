@@ -63,7 +63,9 @@ pub fn compile_workspace_full(workspace: &Workspace, compile_options: &CompileOp
     );
     let extractor = AbiExtractor::new(compile_options.contract_name.clone().unwrap_or_else(|| "contract".to_string()));
     let (state_tree_height, abi) = if compile_options.debug {
-        let state_tree_height = extractor.compute_state_tree_height(&mut interpret_result.ctx.program);
+        let state_tree_height = extractor
+            .compute_state_tree_height(&mut interpret_result.ctx.program)
+            .map_err(|e| crate::errors::CliError::Generic(e.to_string()))?;
         (state_tree_height, None)
     } else {
         let abi = extractor
@@ -146,7 +148,8 @@ pub fn compile_source_workspace_full(workspace: &ResolvedSourceWorkspace, compil
         &interpret_result.compile_results,
     );
     let state_tree_height = AbiExtractor::new(compile_options.contract_name.clone().unwrap_or_else(|| "contract".to_string()))
-        .compute_state_tree_height(&mut interpret_result.ctx.program);
+        .compute_state_tree_height(&mut interpret_result.ctx.program)
+        .map_err(|e| crate::errors::CliError::Generic(e.to_string()))?;
     validate_static_state_accesses(state_tree_height, &interpret_result.compile_results)?;
 
     Ok(CompilationResult {

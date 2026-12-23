@@ -432,19 +432,22 @@ pub fn compile_dargo_project(project_json: &str) -> String {
             };
 
             let compile_results_for_metadata = result.compile_results.clone();
-            let (state_tree_height, abi_result) =
+            let (state_tree_height_result, abi_result) =
                 extract_abi_and_height(&mut result, &compile_results_for_metadata, abi_contract_name.as_deref());
-            if let Err(error) = validate_state_tree_height(state_tree_height) {
-                return serialize_result(JsCompileResult {
-                    success: false,
-                    error: Some(error),
-                    error_offset: None,
-                    entry_path: Some(root_entry_path.display().to_string()),
-                    compile_results: None,
-                    contract_code: None,
-                    abi: None,
-                });
-            }
+            let state_tree_height = match state_tree_height_result.and_then(|height| validate_state_tree_height(height).map(|()| height)) {
+                Ok(height) => height,
+                Err(error) => {
+                    return serialize_result(JsCompileResult {
+                        success: false,
+                        error: Some(error),
+                        error_offset: None,
+                        entry_path: Some(root_entry_path.display().to_string()),
+                        compile_results: None,
+                        contract_code: None,
+                        abi: None,
+                    });
+                }
+            };
             let contract_code = match extract_contract_code(&compile_results_for_metadata, state_tree_height) {
                 Ok(value) => Some(value),
                 Err(error) => {
@@ -983,8 +986,10 @@ fn interpret_vfs_project(files: Vec<(PathBuf, String)>, entry_path: PathBuf, req
             };
 
             let compile_results_for_metadata = result.compile_results.clone();
-            let (state_tree_height, abi_result) = extract_abi_and_height(&mut result, &compile_results_for_metadata, None);
-            let contract_code = extract_contract_code(&compile_results_for_metadata, state_tree_height).ok();
+            let (state_tree_height_result, abi_result) = extract_abi_and_height(&mut result, &compile_results_for_metadata, None);
+            let contract_code = state_tree_height_result
+                .ok()
+                .and_then(|state_tree_height| extract_contract_code(&compile_results_for_metadata, state_tree_height).ok());
             let abi_value = abi_result
                 .ok()
                 .and_then(|abi| {
@@ -1091,19 +1096,22 @@ fn compile_vfs_project_with_contract(
             };
 
             let compile_results_for_metadata = result.compile_results.clone();
-            let (state_tree_height, abi_result) =
+            let (state_tree_height_result, abi_result) =
                 extract_abi_and_height(&mut result, &compile_results_for_metadata, abi_contract_name.as_deref());
-            if let Err(error) = validate_state_tree_height(state_tree_height) {
-                return serialize_result(JsCompileResult {
-                    success: false,
-                    error: Some(error),
-                    error_offset: None,
-                    entry_path: Some(entry_path.display().to_string()),
-                    compile_results: None,
-                    contract_code: None,
-                    abi: None,
-                });
-            }
+            let state_tree_height = match state_tree_height_result.and_then(|height| validate_state_tree_height(height).map(|()| height)) {
+                Ok(height) => height,
+                Err(error) => {
+                    return serialize_result(JsCompileResult {
+                        success: false,
+                        error: Some(error),
+                        error_offset: None,
+                        entry_path: Some(entry_path.display().to_string()),
+                        compile_results: None,
+                        contract_code: None,
+                        abi: None,
+                    });
+                }
+            };
             let contract_code = match extract_contract_code(&compile_results_for_metadata, state_tree_height) {
                 Ok(value) => Some(value),
                 Err(error) => {
@@ -1366,7 +1374,7 @@ fn extract_abi_and_height(
     result: &mut psy_interpreter::InterpretResult,
     compile_results: &[DPNFunctionCircuitDefinition],
     contract_name: Option<&str>,
-) -> (u16, Result<Abi, String>) {
+) -> (Result<u16, String>, Result<Abi, String>) {
     let extractor = AbiExtractor::new(contract_name.unwrap_or("contract").to_string());
     match extractor.extract_contract_abi(
         &mut result.ctx.program,
@@ -1374,9 +1382,11 @@ fn extract_abi_and_height(
             .iter()
             .map(|function| (function.name.as_str(), function.method_id, function.is_view_function())),
     ) {
-        Ok(abi) => (abi.contract.state_tree_height, Ok(abi)),
+        Ok(abi) => (Ok(abi.contract.state_tree_height), Ok(abi)),
         Err(error) => {
-            let height = extractor.compute_state_tree_height(&mut result.ctx.program);
+            let height = extractor
+                .compute_state_tree_height(&mut result.ctx.program)
+                .map_err(|height_err| height_err.to_string());
             (height, Err(error.to_string()))
         }
     }
@@ -3948,7 +3958,8 @@ impl SmallRef {
             name: "missing_from_program".to_string(),
             ..interpreted_prog.compile_results[0].clone()
         };
-        let (_height, abi_err) = extract_abi_and_height(&mut interpreted_prog, &[fake_circuit], None);
+        let (height_res, abi_err) = extract_abi_and_height(&mut interpreted_prog, &[fake_circuit], None);
+        assert_eq!(height_res, Ok(4));
         assert!(abi_err.is_err());
 
         assert!(validate_state_tree_height(0).is_err());

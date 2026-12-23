@@ -81,6 +81,13 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrimitiveScalarCheck {
+    Scalar(TypeId),
+    DeferredTypeVar(TypeId),
+    NonScalar,
+}
+
 pub(crate) fn validate_sized_type<F, C>(
     ty: TypeId,
     location: Location,
@@ -382,7 +389,8 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
                 ctx.add_type_reference(type_id, member_access_node.field.location, false);
 
                 let visibility = ctx.symbols[type_id].visibility();
-                if !(visibility.is_public() || self.typecheck_member_access(member_access_node.target, ctx)) {
+                let method_scope = ctx.symbols[type_id].scope_id();
+                if !(visibility.is_public() || self.typecheck_member_access(member_access_node.target, method_scope, ctx)) {
                     return Err(Error::MemberNotPublic {
                         location: member_access_node.location,
                         ty: type_id,
@@ -414,7 +422,9 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
             member_name: member_access_node.field.id,
         })?;
         ctx.add_type_reference(*field_type, member_access_node.field.location, false);
-        if !(visibility.is_public() || self.typecheck_member_access(member_access_node.target, ctx)) {
+        let struct_def_ty = self.poly_of(type_id, ctx).unwrap_or(type_id);
+        let struct_scope = ctx.symbols[struct_def_ty].scope_id();
+        if !(visibility.is_public() || self.typecheck_member_access(member_access_node.target, struct_scope, ctx)) {
             return Err(Error::MemberNotPublic {
                 location: member_access_node.location,
                 ty: type_id,
@@ -1683,25 +1693,10 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
         }
 
         if matches!(binary_node.operator, BinaryOperator::Eq | BinaryOperator::Neq) {
-            // Primitive equality keeps builtin semantics. For other types, route to `eq`
-            // trait method. Const-typed operands carry the Const TypeId, so
-            // compare through to their underlying types.
-            let effective_lhs_ty = match &ctx.symbols[lhs_ty] {
-                Type::Const(const_node) => const_node.ty,
-                _ => lhs_ty,
-            };
-            let effective_rhs_ty = match &ctx.symbols[rhs_ty] {
-                Type::Const(const_node) => const_node.ty,
-                _ => rhs_ty,
-            };
-            if (self.unify(lhs_ty, rhs_ty, ctx) || self.unify(effective_lhs_ty, effective_rhs_ty, ctx))
-                && (self.unify(effective_lhs_ty, BOOL_TYPE, ctx)
-                    || self.unify(effective_lhs_ty, FELT_TYPE, ctx)
-                    || self.unify(effective_lhs_ty, U32_TYPE, ctx)
-                    || self.unify(effective_lhs_ty, U64_TYPE, ctx)
-                    || self.unify(effective_lhs_ty, U128_TYPE, ctx)
-                    || self.unify(effective_lhs_ty, U256_TYPE, ctx))
-            {
+            // Primitive equality keeps builtin semantics without mutating type
+            // variables. Generic type variables without an explicit `eq` bound
+            // are deferred to monomorphization; Type::Unknown never passes.
+            if self.can_use_builtin_equality(lhs_ty, rhs_ty, binary_node.location, ctx) {
                 return Ok(CheckedExprNode::Binary(CheckedBinaryNode {
                     lhs: self.program.exprs.alloc_item(checked_lhs),
                     operator: binary_node.operator,
@@ -2301,6 +2296,31 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
             });
         }
 
+        let is_mut_self = ctx.symbols[callee_ty]
+            .parameters()
+            .first()
+            .is_some_and(|param| param.qualifier.is_mutable && ctx.ident(param.name.id).0 == "self");
+        if !is_type_receiver && is_mut_self {
+            let mut root_expr = &receiver;
+            let receiver_var = loop {
+                match root_expr {
+                    CheckedExprNode::Path(path) => break path.variable,
+                    CheckedExprNode::MemberAccess(member) => root_expr = &self.program[member.target],
+                    CheckedExprNode::IndexAccess(index) => root_expr = &self.program[index.target],
+                    CheckedExprNode::TupleAccess(tuple) => root_expr = &self.program[tuple.target],
+                    _ => break None,
+                }
+            };
+            if let Some(var_id) = receiver_var {
+                if !ctx.symbols[var_id].qualifier.is_mutable {
+                    return Err(Error::ImmutableVariable {
+                        location: call_node.location,
+                        variable: ctx.symbols[var_id].name.id,
+                    });
+                }
+            }
+        }
+
         for (i, arg) in args.iter().enumerate() {
             if !self.unify(signature.parameters[i + arg_offset], arg.ty(), ctx) {
                 return Err(Error::TypeMismatch {
@@ -2373,31 +2393,22 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
             self.visit_expr(cast_node.value, ctx)?
         };
         let src_type = src_expr.ty();
-
-        if !(src_type.uint_width().map_or(false, |w| w != UintWidth::U32) && target_type == BOOL_TYPE)
-            && (self.unify(src_type, FELT_TYPE, ctx) || self.unify(src_type, BOOL_TYPE, ctx)
-                || self.unify(src_type, U32_TYPE, ctx) || self.unify(src_type, U64_TYPE, ctx)
-                || self.unify(src_type, U128_TYPE, ctx) || self.unify(src_type, U256_TYPE, ctx))
-            && (self.unify(target_type, FELT_TYPE, ctx) || self.unify(target_type, BOOL_TYPE, ctx)
-                || self.unify(target_type, U32_TYPE, ctx) || self.unify(target_type, U64_TYPE, ctx)
-                || self.unify(target_type, U128_TYPE, ctx) || self.unify(target_type, U256_TYPE, ctx))
-        {
+        if self.is_valid_cast_without_mutating(src_type, target_type, ctx) {
             return Ok(CheckedExprNode::Cast(CheckedCastNode {
                 value: self.program.exprs.alloc_item(src_expr),
                 target_type,
                 location: cast_node.location,
             }));
-        } else {
-            return Err(Error::InvalidCast {
-                location: cast_node.location,
-                expected: "a cast between Felt, bool, and the uint types".to_string(),
-                found: format!(
-                    "{} as {}",
-                    ctx.ident(ctx.symbols[src_type].name()),
-                    ctx.ident(ctx.symbols[target_type].name())
-                ),
-            });
-        };
+        }
+        Err(Error::InvalidCast {
+            location: cast_node.location,
+            expected: "a cast between Felt, bool, and the uint types".to_string(),
+            found: format!(
+                "{} as {}",
+                ctx.ident(ctx.symbols[src_type].name()),
+                ctx.ident(ctx.symbols[target_type].name())
+            ),
+        })
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -2711,16 +2722,10 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
                 let lhs_ty = checked_lhs.ty();
                 let rhs_ty = checked_rhs.ty();
 
-                // Primitive equality keeps builtin semantics. For other types, route to `eq`
-                // trait method.
-                let checked_eq = if self.unify(lhs_ty, rhs_ty, ctx)
-                    && (self.unify(lhs_ty, BOOL_TYPE, ctx)
-                        || self.unify(lhs_ty, FELT_TYPE, ctx)
-                        || self.unify(lhs_ty, U32_TYPE, ctx)
-                        || self.unify(lhs_ty, U64_TYPE, ctx)
-                        || self.unify(lhs_ty, U128_TYPE, ctx)
-                        || self.unify(lhs_ty, U256_TYPE, ctx))
-                {
+                // Primitive equality keeps builtin semantics without mutating
+                // type variables. Generic type variables without an explicit `eq`
+                // bound are deferred to monomorphization; Type::Unknown never passes.
+                let checked_eq = if self.can_use_builtin_equality(lhs_ty, rhs_ty, location, ctx) {
                     CheckedExprNode::Binary(CheckedBinaryNode {
                         lhs: self.program.exprs.alloc_item(checked_lhs),
                         operator: BinaryOperator::Eq,
@@ -2808,6 +2813,16 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
 
         let implementor_type_id = self.typecheck(&impl_node.ty, ctx)?;
         let implementor_poly_type_id = self.poly_of(implementor_type_id, ctx).unwrap();
+        if matches!(ctx.symbols[implementor_poly_type_id], Type::Struct(_))
+            && !ctx.symbols.is_in_same_module(ctx.symbols[implementor_poly_type_id].scope_id())
+        {
+            self.infcx.exit_context();
+            ctx.symbols.end_scope();
+            return Err(Error::InherentImplOutsideModule {
+                location: impl_node.location,
+                ty: implementor_poly_type_id,
+            });
+        }
         // Allow specialized impl headers such as `impl StorageRef<Felt> { ... }`.
         // Ambiguous overlaps are validated during impl lookup/registration.
 
@@ -4159,11 +4174,153 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
     }
 
     #[instrument(level = "debug", skip_all)]
-    fn typecheck_member_access(&mut self, receiver: ExprId, ctx: &TypeCheckerVisitorContext<F, C>) -> bool {
-        ctx.symbols
-            .find(None, vec![ScopeKind::Impl], |s| s.kind.eq(&ScopeKind::ImplMethod).then_some(true))
-            .is_some()
+    fn typecheck_member_access(
+        &mut self,
+        receiver: ExprId,
+        owner_scope_id: ScopeId,
+        ctx: &TypeCheckerVisitorContext<F, C>,
+    ) -> bool {
+        ctx.symbols.is_in_same_module(owner_scope_id)
+            && ctx
+                .symbols
+                .find(None, vec![ScopeKind::Impl], |s| s.kind.eq(&ScopeKind::ImplMethod).then_some(true))
+                .is_some()
             && ctx.expression(receiver).as_path().map(|x| x.is_receiver()).unwrap_or(false)
+    }
+
+    pub(crate) fn inspect_primitive_scalar(
+        &self,
+        ty: TypeId,
+        ctx: &TypeCheckerVisitorContext<F, C>,
+    ) -> Option<TypeId> {
+        match self.inspect_primitive_scalar_or_deferred(ty, ctx) {
+            PrimitiveScalarCheck::Scalar(scalar) => Some(scalar),
+            PrimitiveScalarCheck::DeferredTypeVar(_) | PrimitiveScalarCheck::NonScalar => None,
+        }
+    }
+
+    pub(crate) fn inspect_primitive_scalar_or_deferred(
+        &self,
+        mut ty: TypeId,
+        ctx: &TypeCheckerVisitorContext<F, C>,
+    ) -> PrimitiveScalarCheck {
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(ty) {
+                return PrimitiveScalarCheck::NonScalar;
+            }
+            if let Some(bound) = self.infcx.probe(ty) {
+                ty = bound;
+                continue;
+            }
+            match &ctx.symbols[ty] {
+                Type::Felt => return PrimitiveScalarCheck::Scalar(FELT_TYPE),
+                Type::Bool => return PrimitiveScalarCheck::Scalar(BOOL_TYPE),
+                Type::Uint(width) => return PrimitiveScalarCheck::Scalar(uint_type_id(*width)),
+                Type::Const(const_node) => {
+                    ty = const_node.ty;
+                }
+                Type::TypeVariable(generic_param) => {
+                    let mut scalar = None;
+                    for &constraint in &generic_param.constraints {
+                        if let PrimitiveScalarCheck::Scalar(constrained_scalar) =
+                            self.inspect_primitive_scalar_or_deferred(constraint, ctx)
+                        {
+                            if scalar.is_some_and(|prev| prev != constrained_scalar) {
+                                return PrimitiveScalarCheck::NonScalar;
+                            }
+                            scalar = Some(constrained_scalar);
+                        }
+                    }
+                    return match scalar {
+                        Some(s) => PrimitiveScalarCheck::Scalar(s),
+                        None => PrimitiveScalarCheck::DeferredTypeVar(ty),
+                    };
+                }
+                _ => return PrimitiveScalarCheck::NonScalar,
+            }
+        }
+    }
+
+    fn type_var_allows_scalar_in(
+        &mut self,
+        tv: TypeId,
+        candidates: &[TypeId],
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> bool {
+        candidates.iter().any(|&scalar| self.satisfies_constraint(scalar, tv, ctx))
+    }
+
+    pub(crate) fn is_valid_cast_without_mutating(
+        &mut self,
+        src_type: TypeId,
+        target_type: TypeId,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> bool {
+        const ALL_SCALARS: [TypeId; 6] = [FELT_TYPE, BOOL_TYPE, U32_TYPE, U64_TYPE, U128_TYPE, U256_TYPE];
+        const BOOL_CASTABLE_SRCS: [TypeId; 3] = [FELT_TYPE, BOOL_TYPE, U32_TYPE];
+        const WIDE_UINT_TARGETS: [TypeId; 5] = [FELT_TYPE, U32_TYPE, U64_TYPE, U128_TYPE, U256_TYPE];
+        match (
+            self.inspect_primitive_scalar_or_deferred(src_type, ctx),
+            self.inspect_primitive_scalar_or_deferred(target_type, ctx),
+        ) {
+            (PrimitiveScalarCheck::Scalar(src_scalar), PrimitiveScalarCheck::Scalar(target_scalar)) => {
+                !(src_scalar.uint_width().is_some_and(|w| w != UintWidth::U32) && target_scalar == BOOL_TYPE)
+            }
+            (PrimitiveScalarCheck::DeferredTypeVar(src_tv), PrimitiveScalarCheck::Scalar(target_scalar)) => {
+                let candidates = if target_scalar == BOOL_TYPE {
+                    &BOOL_CASTABLE_SRCS[..]
+                } else {
+                    &ALL_SCALARS[..]
+                };
+                self.type_var_allows_scalar_in(src_tv, candidates, ctx)
+            }
+            (PrimitiveScalarCheck::Scalar(src_scalar), PrimitiveScalarCheck::DeferredTypeVar(target_tv)) => {
+                let candidates = if src_scalar.uint_width().is_some_and(|w| w != UintWidth::U32) {
+                    &WIDE_UINT_TARGETS[..]
+                } else {
+                    &ALL_SCALARS[..]
+                };
+                self.type_var_allows_scalar_in(target_tv, candidates, ctx)
+            }
+            (PrimitiveScalarCheck::DeferredTypeVar(src_tv), PrimitiveScalarCheck::DeferredTypeVar(target_tv)) => {
+                self.type_var_allows_scalar_in(src_tv, &ALL_SCALARS, ctx)
+                    && self.type_var_allows_scalar_in(target_tv, &ALL_SCALARS, ctx)
+            }
+            _ => false,
+        }
+    }
+
+    fn can_use_builtin_equality(
+        &mut self,
+        lhs_ty: TypeId,
+        rhs_ty: TypeId,
+        location: Location,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> bool {
+        const ALL_SCALARS: [TypeId; 6] = [FELT_TYPE, BOOL_TYPE, U32_TYPE, U64_TYPE, U128_TYPE, U256_TYPE];
+        match (
+            self.inspect_primitive_scalar_or_deferred(lhs_ty, ctx),
+            self.inspect_primitive_scalar_or_deferred(rhs_ty, ctx),
+        ) {
+            (PrimitiveScalarCheck::Scalar(l), PrimitiveScalarCheck::Scalar(r)) => l == r,
+            (PrimitiveScalarCheck::DeferredTypeVar(l), PrimitiveScalarCheck::DeferredTypeVar(r)) if l == r => {
+                self.type_var_allows_scalar_in(l, &ALL_SCALARS, ctx) && {
+                    let eq_ident = Identifier::new(ctx.intern("eq"), location);
+                    self.find_member(lhs_ty, None, Some(location), eq_ident, Some(&[lhs_ty, rhs_ty]), ctx)
+                        .is_err()
+                }
+            }
+            (PrimitiveScalarCheck::DeferredTypeVar(tv), PrimitiveScalarCheck::Scalar(scalar))
+            | (PrimitiveScalarCheck::Scalar(scalar), PrimitiveScalarCheck::DeferredTypeVar(tv)) => {
+                self.satisfies_constraint(scalar, tv, ctx) && {
+                    let eq_ident = Identifier::new(ctx.intern("eq"), location);
+                    self.find_member(lhs_ty, None, Some(location), eq_ident, Some(&[lhs_ty, rhs_ty]), ctx)
+                        .is_err()
+                }
+            }
+            _ => false,
+        }
     }
 
     /// Whether a parameter's type variable is used as an array length in the

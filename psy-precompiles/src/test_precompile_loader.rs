@@ -115,7 +115,9 @@ fn compile_contract_to_temp_dir(contract: &ContractConfigGoldilocks) -> Result<(
         );
 
         let extractor = AbiExtractor::new(contract.contract_name.clone());
-        let inferred_height = extractor.compute_state_tree_height(&mut interpret_result.ctx.program);
+        let inferred_height = extractor
+            .compute_state_tree_height(&mut interpret_result.ctx.program)
+            .map_err(|e| anyhow::anyhow!(e))?;
         let state_tree_height = match contract.declared_state_tree_height {
             Some(declared) => {
                 if inferred_height > u16::from(declared) || declared > 32 {

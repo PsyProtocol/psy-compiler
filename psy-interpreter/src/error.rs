@@ -337,6 +337,15 @@ pub fn lowering_sema_error<F: Clone + From<u32> + ContextFelt, C>(error: &psy_se
             format!("{} not public.", ctx.debug_type(ty.clone())),
             &ctx.program,
         )),
+        SemaError::InherentImplOutsideModule { location, ty } => report_or_fallback(build_report(
+            location.clone(),
+            "InherentImplOutsideModule",
+            format!(
+                "inherent impl for {} must be in the same module as its struct definition.",
+                ctx.debug_type(ty.clone())
+            ),
+            &ctx.program,
+        )),
         SemaError::IndexOutOfBounds { location, index, length } => report_or_fallback(build_report(
             location.clone(),
             "IndexOutOfBounds",
@@ -541,6 +550,17 @@ pub fn typecheck_error_to_diagnostic<F: Clone + From<u32> + ContextFelt, C>(
             )
         }
 
+        SemaError::InherentImplOutsideModule { location, ty } => (
+            Some(span_to_range(
+                location,
+                ctx.program.file_resolver.resolve_content(&location.file_id).unwrap_or_default(),
+            )),
+            ctx.program.file_resolver.resolve_path(&location.file_id),
+            format!(
+                "Inherent impl for {} must be in the same module as its struct definition.",
+                ctx.debug_type(*ty)
+            ),
+        ),
         SemaError::InvalidCast { location, expected, found } => (
             Some(span_to_range(
                 location,

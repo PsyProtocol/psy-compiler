@@ -216,7 +216,7 @@ impl S {
 }
 
 fn main() -> u32 {
-    let s = S { x: 1u32 };
+    let mut s = S { x: 1u32 };
     return s.inc().inc().get();
 }
 "#;
@@ -246,7 +246,7 @@ impl S {
     }
 }
 fn main() -> u32 {
-    let s = S { x: 1u32 };
+    let mut s = S { x: 1u32 };
     return s.inc().get();
 }
 "#;
@@ -271,8 +271,8 @@ impl S {
     }
 }
 fn main() -> u32 {
-    let s = S { x: 1u32 };
-    let s2 = s.inc();
+    let mut s = S { x: 1u32 };
+    let mut s2 = s.inc();
     let s3 = s2.inc();
     return s3.get();
 }

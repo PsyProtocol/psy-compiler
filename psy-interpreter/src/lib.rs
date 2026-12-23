@@ -153,7 +153,9 @@ fn compile_loaded(sources: &[(PathBuf, String)], entry: &Path, contract_name: Op
 
 fn contract_output_from_interpret(result: &mut InterpretResult) -> anyhow::Result<ContractOutput> {
     let extractor = psy_abi::AbiExtractor::new("contract".to_string());
-    let state_tree_height = extractor.compute_state_tree_height(&mut result.ctx.program);
+    let state_tree_height = extractor
+        .compute_state_tree_height(&mut result.ctx.program)
+        .map_err(|error| anyhow::anyhow!(error))?;
     let method_metadata = result
         .compile_results
         .iter()
@@ -2044,6 +2046,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         let value = if is_current {
                             self.context.imt_get_value(key, base_offset, capacity)
                         } else {
+                            self.assert_other_user_is_not_self(user_id);
                             self.context
                                 .imt_get_other_user_value(contract_state_tree_height, user_id, contract_id, key, base_offset, capacity)
                         };
@@ -2077,6 +2080,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         let user_id = self.interpret_expr(program, user_id.clone(), ctx)?.to_felt();
                         let contract_id = self.interpret_expr(program, contract_id.clone(), ctx)?.to_felt();
                         let slot_index = self.interpret_expr(program, slot_index.clone(), ctx)?.to_felt();
+                        self.assert_other_user_is_not_self(user_id);
                         CheckedValueRef::from_vec(
                             type_id.clone(),
                             self.context
@@ -2135,6 +2139,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         let present = if is_current {
                             self.context.imt_contains(key, base_offset, capacity)
                         } else {
+                            self.assert_other_user_is_not_self(user_id);
                             self.context
                                 .imt_contains_other_user(contract_state_tree_height, user_id, contract_id, key, base_offset, capacity)
                         };
@@ -2151,6 +2156,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         let user_id = self.interpret_expr(program, user_id.clone(), ctx)?.to_felt();
                         let contract_id = self.interpret_expr(program, contract_id.clone(), ctx)?.to_felt();
                         let offset = self.interpret_expr(program, offset.clone(), ctx)?.to_felt();
+                        self.assert_other_user_is_not_self(user_id);
                         let value = self.context.op_get_state_felt(contract_state_tree_height, contract_id, user_id, offset);
                         return Ok(CheckedValueRef::from_felt(value));
                     }
@@ -2264,6 +2270,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         if self.is_constant(length) && length_value == 0 {
                             return Ok(CheckedValueRef::from_vec(UNKOWN_TYPE, Vec::new()));
                         }
+                        self.assert_other_user_is_not_self(user_id);
                         let values =
                             self.context
                                 .get_other_user_contract_state_range_at(contract_state_tree_height, user_id, contract_id, offset, length);
@@ -3158,6 +3165,15 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         Ok(())
     }
 
+    fn assert_other_user_is_not_self(&mut self, user_id: F) {
+        if self.context.get_op_type(user_id) != DPNOpType::GetUserId {
+            let current_user_id = self.context.get_user_id();
+            let is_other_user = self.context.op_neq(user_id, current_user_id);
+            self.context
+                .assert_true(is_other_user, "other-user state read must not alias current user_id");
+        }
+    }
+
     pub fn is_constant(&self, value: F) -> bool {
         let constant_types = [
             DPNOpType::Constant,
@@ -3235,8 +3251,13 @@ mod tests {
             graph.add_edge(entry.clone(), dependency.clone());
             let mut result = interpret_virtual_files(
                 Some(name.into()), methods, graph, vec![
-                    (entry.clone(), Arc::from(format!("{source} impl dependency::Second {{ #[contract::view_method] pub fn foreign() -> Felt {{ 3 }} }}"))),
-                    (dependency, Arc::from("#[contract] pub struct Second { pub other: Felt, }")),
+                    (entry.clone(), Arc::from(source.to_string())),
+                    (
+                        dependency,
+                        Arc::from(
+                            "#[contract] pub struct Second { pub other: Felt, } impl Second { #[contract::view_method] pub fn foreign() -> Felt { 3 } }",
+                        ),
+                    ),
                 ],
             )?;
             let artifact = contract_output_from_interpret(&mut result)?.to_compilation_artifact();

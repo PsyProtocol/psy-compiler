@@ -134,19 +134,19 @@ impl AbiExtractor {
     /// wire ids, not slot magnitudes, and would silently underestimate
     /// contracts with large dynamically-indexed arrays (e.g. `[T;
     /// 16_777_216]`).
-    pub fn compute_state_tree_height<F: Clone + From<u32> + Debug>(&self, program: &mut Program<F>) -> u16 {
+    pub fn compute_state_tree_height<F: Clone + From<u32> + Debug>(
+        &self,
+        program: &mut Program<F>,
+    ) -> Result<u16, psy_common::Error> {
         let ctx = DefaultVisitorContext::<F, ()>::new(program);
         let contract_struct = self.find_contract_struct(&ctx);
-        let Ok(struct_nodes) = self.collect_struct_nodes(&ctx) else {
-            return state_tree_height_for_total_felts(0);
+        let struct_nodes = self.collect_struct_nodes(&ctx)?;
+        let struct_layouts = self.compute_struct_layouts(&ctx, &struct_nodes)?;
+        let total_virtual_felts = match contract_struct {
+            Some(sn) => self.extract_canonical_state(&ctx, sn, &struct_nodes, &struct_layouts)?.2,
+            None => 0,
         };
-        let Ok(struct_layouts) = self.compute_struct_layouts(&ctx, &struct_nodes) else {
-            return state_tree_height_for_total_felts(0);
-        };
-        let (_, _, total_virtual_felts) = contract_struct
-            .and_then(|sn| self.extract_canonical_state(&ctx, sn, &struct_nodes, &struct_layouts).ok())
-            .unwrap_or_else(|| (Vec::new(), Vec::new(), 0));
-        state_tree_height_for_total_felts(total_virtual_felts)
+        Ok(state_tree_height_for_total_felts(total_virtual_felts))
     }
 
     pub fn extract_contract_abi<F: Clone + From<u32> + Debug, I, S>(
@@ -158,7 +158,7 @@ impl AbiExtractor {
         I: IntoIterator<Item = (S, u32, bool)>,
         S: Into<String>,
     {
-        let state_tree_height = self.compute_state_tree_height(program);
+        let state_tree_height = self.compute_state_tree_height(program)?;
         let method_metadata: HashMap<String, (u32, bool)> = methods
             .into_iter()
             .map(|(name, method_id, is_view)| (name.into(), (method_id, is_view)))
@@ -1477,8 +1477,8 @@ mod tests {
         program.defs.alloc_item(DefinitionNode::Struct(inner));
         program.defs.alloc_item(DefinitionNode::Struct(contract));
 
-        let mut extractor = AbiExtractor::new("Wrapped".into());
-        assert_eq!(extractor.compute_state_tree_height(&mut program), 8);
+        let extractor = AbiExtractor::new("Wrapped".into());
+        assert_eq!(extractor.compute_state_tree_height(&mut program).unwrap(), 8);
     }
 
     #[test]
@@ -1959,7 +1959,7 @@ mod tests {
     fn empty_program_has_minimum_tree_height_and_fallback_contract_name() {
         let mut program = Program::<u32>::new();
         let extractor = AbiExtractor::new("Fallback".into());
-        assert_eq!(extractor.compute_state_tree_height(&mut program), 4);
+        assert_eq!(extractor.compute_state_tree_height(&mut program).unwrap(), 4);
         let abi = extractor.extract_abi(&mut program, 4, &HashMap::new()).unwrap();
         assert_eq!(abi.contract.name, "Fallback");
         assert!(abi.contract.state.is_empty());
@@ -1989,7 +1989,7 @@ mod tests {
             is_generated: false,
         }));
         let extractor = AbiExtractor::new("Holder".into());
-        let height = extractor.compute_state_tree_height(program);
+        let height = extractor.compute_state_tree_height(program).expect("compute state tree height");
         extractor.extract_abi(program, height, &HashMap::new()).expect("extract abi")
     }
 
@@ -2307,7 +2307,8 @@ mod tuple_layout_tests {
         }));
 
         let extractor = AbiExtractor::new("CyclicHolder".into());
-        assert_eq!(extractor.compute_state_tree_height(&mut program), 4);
+        let height_err = extractor.compute_state_tree_height(&mut program).unwrap_err();
+        assert!(height_err.to_string().contains("cyclic type alias"), "{height_err}");
         let err = extractor.extract_abi(&mut program, 4, &HashMap::new()).unwrap_err();
         assert!(err.to_string().contains("cyclic type alias"), "{err}");
 
@@ -2551,7 +2552,8 @@ mod tuple_layout_tests {
         dup_program.defs.alloc_item(DefinitionNode::Struct(s1));
         dup_program.defs.alloc_item(DefinitionNode::Struct(s2));
         let extractor = AbiExtractor::new("C".into());
-        assert_eq!(extractor.compute_state_tree_height(&mut dup_program), 4);
+        let height_err = extractor.compute_state_tree_height(&mut dup_program).unwrap_err();
+        assert!(height_err.to_string().contains("duplicate struct name 'Shared'"), "{height_err}");
         let err = extractor.extract_abi(&mut dup_program, 4, &HashMap::new()).unwrap_err();
         assert!(err.to_string().contains("duplicate struct name 'Shared'"), "{err}");
 
@@ -2987,5 +2989,102 @@ mod tuple_layout_tests {
             .function_to_canonical_method(&ctx, &func, 1, true, &BTreeMap::new(), &HashMap::new())
             .unwrap_err();
         assert!(err.to_string().contains("input felt count overflow"), "{err}");
+    }
+
+    #[test]
+    fn compute_state_tree_height_propagates_struct_cycle_and_size_overflow() {
+        use psy_ast::Visibility;
+
+        let loc = Location::default();
+
+        // 1. Cyclic struct layout must return Err rather than silently returning height 4.
+        let mut cyclic_program = Program::<u32>::new();
+        let node_id = cyclic_program.interner.intern_ident("Node");
+        let next_id = cyclic_program.interner.intern_ident("next");
+        let contract_attr = cyclic_program.interner.intern_ident("contract");
+        cyclic_program.defs.alloc_item(DefinitionNode::Struct(StructNode {
+            name: Identifier::new(node_id, loc),
+            generic_parameters: vec![],
+            fields: vec![(
+                Identifier::new(next_id, loc),
+                StructField {
+                    ty: UncheckedType::Basic(Identifier::new(node_id, loc)),
+                    attrs: vec![],
+                    visibility: Visibility::Public,
+                    comments: vec![],
+                    location: loc,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            attrs: vec![AttrNode {
+                path: vec![],
+                name: Identifier::new(contract_attr, loc),
+                properties: vec![],
+                location: loc,
+            }],
+            visibility: Visibility::Public,
+            comments: vec![],
+            location: loc,
+            is_generated: false,
+        }));
+        let extractor = AbiExtractor::new("Node".into());
+        let cycle_err = extractor.compute_state_tree_height(&mut cyclic_program).unwrap_err();
+        assert!(cycle_err.to_string().contains("recursive struct"), "{cycle_err}");
+
+        // 2. Overflowing state footprint must return Err rather than silently returning height 4.
+        let mut overflow_program = Program::<u32>::new();
+        let felt_id = overflow_program.interner.intern_ident("Felt");
+        let huge_id = overflow_program.interner.intern_ident("Huge");
+        let a_id = overflow_program.interner.intern_ident("a");
+        let b_id = overflow_program.interner.intern_ident("b");
+        let overflow_contract_attr = overflow_program.interner.intern_ident("contract");
+        let half_plus_one = (u64::MAX / 2) + 1;
+        let huge_arr = UncheckedType::Array(
+            Box::new(UncheckedType::Basic(Identifier::new(felt_id, loc))),
+            ConstValue::Felt(half_plus_one),
+            loc,
+        );
+        overflow_program.defs.alloc_item(DefinitionNode::Struct(StructNode {
+            name: Identifier::new(huge_id, loc),
+            generic_parameters: vec![],
+            fields: vec![
+                (
+                    Identifier::new(a_id, loc),
+                    StructField {
+                        ty: huge_arr.clone(),
+                        attrs: vec![],
+                        visibility: Visibility::Public,
+                        comments: vec![],
+                        location: loc,
+                    },
+                ),
+                (
+                    Identifier::new(b_id, loc),
+                    StructField {
+                        ty: huge_arr,
+                        attrs: vec![],
+                        visibility: Visibility::Public,
+                        comments: vec![],
+                        location: loc,
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            attrs: vec![AttrNode {
+                path: vec![],
+                name: Identifier::new(overflow_contract_attr, loc),
+                properties: vec![],
+                location: loc,
+            }],
+            visibility: Visibility::Public,
+            comments: vec![],
+            location: loc,
+            is_generated: false,
+        }));
+        let overflow_extractor = AbiExtractor::new("Huge".into());
+        let overflow_err = overflow_extractor.compute_state_tree_height(&mut overflow_program).unwrap_err();
+        assert!(overflow_err.to_string().contains("overflow"), "{overflow_err}");
     }
 }

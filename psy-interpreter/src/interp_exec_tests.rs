@@ -4881,3 +4881,277 @@ fn resolver_and_arithmetic_edge_paths_report_clean_diagnostics() {
         expect_failure(label, src, needle);
     }
 }
+
+#[test]
+fn immutable_receiver_calling_mut_self_method_rejected() {
+    let immutable_local = r#"
+        struct Vault { pub bal: Felt }
+        impl Vault {
+            pub fn set_bal(mut self: Self, next: Felt) {
+                assert(next > 0, "positive");
+                self.bal = next;
+            }
+        }
+        fn main() -> Felt {
+            let v = Vault { bal: 1 };
+            v.set_bal(9);
+            return v.bal;
+        }
+    "#;
+    expect_failure("immutable_local_mut_self", immutable_local, "ImmutableVariable");
+
+    let immutable_field = r#"
+        struct Vault { pub bal: Felt }
+        impl Vault {
+            pub fn set_bal(mut self: Self, next: Felt) {
+                self.bal = next;
+            }
+        }
+        struct Wrap { pub v: Vault }
+        fn main() -> Felt {
+            let w = Wrap { v: Vault { bal: 1 } };
+            w.v.set_bal(9);
+            return w.v.bal;
+        }
+    "#;
+    expect_failure("immutable_field_mut_self", immutable_field, "ImmutableVariable");
+
+    let immutable_param = r#"
+        struct Vault { pub bal: Felt }
+        impl Vault {
+            pub fn set_bal(mut self: Self, next: Felt) {
+                self.bal = next;
+            }
+        }
+        fn bump(v: Vault) -> Felt {
+            v.set_bal(9);
+            return v.bal;
+        }
+        fn main() -> Felt {
+            return bump(Vault { bal: 1 });
+        }
+    "#;
+    expect_failure("immutable_param_mut_self", immutable_param, "ImmutableVariable");
+
+    let mutable_local = r#"
+        struct Vault { pub bal: Felt }
+        impl Vault {
+            pub fn set_bal(mut self: Self, next: Felt) {
+                self.bal = next;
+            }
+        }
+        fn main() -> Felt {
+            let mut v = Vault { bal: 1 };
+            v.set_bal(9);
+            return v.bal;
+        }
+    "#;
+    assert_eq!(eval_main_vm(mutable_local, "mutable_local_mut_self", &[]), vec![9]);
+}
+
+#[test]
+fn generic_cast_eq_and_assert_eq_do_not_bind_type_variables() {
+    let generic_cast = r#"
+        struct Tag { pub x: Felt }
+        fn bad_cast<T>(x: T) -> Felt {
+            return x as Felt;
+        }
+        fn main() -> Felt {
+            return bad_cast::<Tag>(Tag { x: 1 });
+        }
+    "#;
+    expect_failure("generic_cast_rejected", generic_cast, "InvalidCast");
+
+    let generic_eq = r#"
+        struct Tag { pub x: Felt }
+        fn bad_eq<T>(a: T, b: T) -> bool {
+            return a == b;
+        }
+        fn main() -> bool {
+            return bad_eq::<Tag>(Tag { x: 1 }, Tag { x: 2 });
+        }
+    "#;
+    expect_failure("generic_eq_rejected", generic_eq, "UnresolvedMember");
+
+    let generic_assert_eq = r#"
+        struct Tag { pub x: Felt }
+        fn bad_assert_eq<T>(a: T, b: T) {
+            assert_eq(a, b, "same");
+        }
+        fn main() {
+            bad_assert_eq::<Tag>(Tag { x: 1 }, Tag { x: 2 });
+        }
+    "#;
+    expect_failure("generic_assert_eq_rejected", generic_assert_eq, "UnresolvedMember");
+
+    let generic_trait_eq_and_const_cast = r#"
+        trait CustomEq<Rhs> {
+            pub fn eq(self: Self, rhs: Rhs) -> bool;
+        }
+        struct Boxed { pub v: Felt }
+        impl CustomEq<Boxed> for Boxed {
+            pub fn eq(self: Self, rhs: Boxed) -> bool {
+                return self.v == rhs.v;
+            }
+        }
+        fn check_eq<T: CustomEq<T>>(a: T, b: T) -> bool {
+            assert_eq(a, b, "must match");
+            return a == b;
+        }
+        fn widen_const<N: u32>() -> Felt {
+            return N as Felt;
+        }
+        fn eq_does_not_bind_t_to_bool<T>(a: T, b: T) -> T {
+            let same = a == b;
+            assert(same, "same");
+            return a;
+        }
+        fn main() -> Felt {
+            let ok = check_eq::<Boxed>(Boxed { v: 5 }, Boxed { v: 5 });
+            assert(ok, "eq true");
+            let kept: u32 = eq_does_not_bind_t_to_bool::<u32>(3u32, 3u32);
+            assert_eq(kept, 3u32, "u32 preserved");
+            return widen_const::<7u32>();
+        }
+    "#;
+    assert_eq!(eval_main_vm(generic_trait_eq_and_const_cast, "generic_trait_eq_const_cast", &[]), vec![7]);
+}
+
+#[test]
+fn other_user_state_reads_guard_dynamic_and_aliased_user_id() {
+    let source = r#"
+        use std::prelude::*;
+
+        #[contract]
+        #[derive(Storage)]
+        pub struct Vault {
+            pub bal: Felt,
+            pub balances: Map<Felt, Felt, 4u32>,
+        }
+
+        #[contract::view_method]
+        pub fn read_dynamic(target_user: Felt) -> Felt {
+            let other = VaultRef::new(ContractMetadata::new(get_contract_id(), target_user));
+            return other.bal.get();
+        }
+
+        #[contract::view_method]
+        pub fn read_aliased_branch(other_user: Felt, use_self: bool) -> Felt {
+            let mut target = other_user;
+            if use_self {
+                target = get_user_id();
+            };
+            let h: Hash = imt_get_other_user(4, target, get_contract_id(), get_user_public_key_hash(), 4, 4);
+            let exists: bool = imt_contains_other_user(4, target, get_contract_id(), get_user_public_key_hash(), 4, 4);
+            let slot: Hash = get_other_user_contract_state_hash_at(4, target, get_contract_id(), 0);
+            return h[0] + (exists as Felt) + slot[0];
+        }
+
+        #[contract::view_method]
+        pub fn read_direct_self() -> Felt {
+            let self_uid: Felt = get_user_id();
+            let current = VaultRef::new(ContractMetadata::new(get_contract_id(), self_uid));
+            return current.bal.get();
+        }
+    "#;
+
+    let defs = match run_with(
+        source,
+        "other_user_alias_guard",
+        Some("Vault"),
+        &["read_dynamic", "read_aliased_branch", "read_direct_self"],
+        true,
+    ) {
+        Outcome::Executed(defs) => defs,
+        other => panic!("expected contract compilation to succeed, got: {other:?}"),
+    };
+
+    let dynamic = defs.iter().find(|d| d.name == "read_dynamic").expect("read_dynamic");
+    assert!(
+        dynamic
+            .assertions
+            .iter()
+            .any(|a| a.message.contains("other-user state read must not alias current user_id")),
+        "dynamic target_user storage read must emit non-self assertion: {:?}",
+        dynamic.assertions
+    );
+
+    let aliased = defs.iter().find(|d| d.name == "read_aliased_branch").expect("read_aliased_branch");
+    let alias_assert_count = aliased
+        .assertions
+        .iter()
+        .filter(|a| a.message.contains("other-user state read must not alias current user_id"))
+        .count();
+    assert!(
+        alias_assert_count >= 3,
+        "aliased IMT/hash other-user reads must each emit non-self assertion, got {alias_assert_count}: {:?}",
+        aliased.assertions
+    );
+
+    let direct_self = defs.iter().find(|d| d.name == "read_direct_self").expect("read_direct_self");
+    assert!(
+        !direct_self
+            .assertions
+            .iter()
+            .any(|a| a.message.contains("other-user state read must not alias current user_id")),
+        "direct get_user_id() read must route to live self-user state without other-user assertion: {:?}",
+        direct_self.assertions
+    );
+}
+
+#[test]
+fn issue_144_contract_rejects_second_map_and_admits_single_namespaced_map() {
+    let two_maps_source = r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct TwoMaps {
+            pub first: Map<Hash, Hash, 64u32>,
+            pub second: Map<Hash, Hash, 64u32>,
+        }
+
+        #[contract::method]
+        pub fn write_both(k: Hash, v: Hash) {
+            let state = TwoMapsRef::new(ContractMetadata::current());
+            state.first.set(k, v);
+            state.second.set(k, v);
+        }
+    "#;
+    match run_with(two_maps_source, "two_maps_rejected", Some("TwoMaps"), &["write_both"], true) {
+        Outcome::Failed(err) => {
+            assert!(
+                err.contains("Only one Map is currently supported per contract")
+                    && err.contains("NamespacedMap"),
+                "unexpected preprocess error: {err}"
+            );
+        }
+        other => panic!("expected two-Map contract to fail preprocessing, got: {other:?}"),
+    }
+
+    let namespaced_source = r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct SingleNamespacedMap {
+            pub entries: NamespacedMap<Hash, Hash, 64u32>,
+        }
+
+        #[contract::method]
+        pub fn write_two_namespaces(k: Hash, v1: Hash, v2: Hash) {
+            let state = SingleNamespacedMapRef::new(ContractMetadata::current());
+            state.entries.set(1, k, v1);
+            state.entries.set(2, k, v2);
+        }
+    "#;
+    match run_with(
+        namespaced_source,
+        "single_namespaced_map_ok",
+        Some("SingleNamespacedMap"),
+        &["write_two_namespaces"],
+        true,
+    ) {
+        Outcome::Executed(defs) => {
+            assert_eq!(defs.len(), 1);
+            assert_eq!(defs[0].name, "write_two_namespaces");
+        }
+        other => panic!("expected single NamespacedMap contract to succeed, got: {other:?}"),
+    }
+}

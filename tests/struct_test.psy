@@ -79,7 +79,7 @@ fn main() {
 
     let min_a_b: Felt = min(a, b);
     let max2_a_b: Felt = max_2(a, b);
-    let person: Person = Person {
+    let mut person: Person = Person {
         year_of_birth: 1990,
         age_height: ([1, 1], [1, 1]),
     };

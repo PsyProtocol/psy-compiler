@@ -2972,7 +2972,7 @@ impl<'a, F: Clone + From<u32> + ContextFelt + 'static, C> AstVisitor<F, C> for S
             let total_maps = self.count_maps_in_struct(&s, ctx);
             if total_maps > 1 {
                 return Err(psy_common::Error::Message(format!(
-                    "Only one Map is currently supported per contract. Found {} map fields in contract '{}'",
+                    "Only one Map is currently supported per contract. Found {} map fields in contract '{}'; use NamespacedMap<K, V, C> to share one physical IMT region across multiple logical maps",
                     total_maps,
                     ctx.ident(s.name.id)
                 )).into());

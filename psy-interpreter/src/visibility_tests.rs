@@ -774,3 +774,91 @@ fn main() {
 "#,
     );
 }
+
+#[test]
+fn external_impl_on_foreign_struct_is_rejected() {
+    expect_accept(
+        "same_module_impl_and_cross_module_public_field",
+        r#"
+mod vault {
+    pub struct Vault {
+        pub open: Felt,
+        secret: Felt,
+    }
+
+    impl Vault {
+        pub fn reveal(self: Self) -> Felt {
+            return self.secret;
+        }
+    }
+
+    pub fn make() -> Vault {
+        return Vault { open: 3, secret: 7 };
+    }
+}
+
+fn main() -> Felt {
+    let v = vault::make();
+    return v.open + v.reveal();
+}
+"#,
+    );
+
+    expect_reject(
+        "external_inherent_impl_foreign_struct",
+        r#"
+mod vault {
+    pub struct Vault {
+        secret: Felt,
+    }
+
+    pub fn make() -> Vault {
+        return Vault { secret: 7 };
+    }
+}
+
+impl vault::Vault {
+    pub fn leak(self: Self) -> Felt {
+        return self.secret;
+    }
+}
+
+fn main() -> Felt {
+    let v = vault::make();
+    return v.leak();
+}
+"#,
+        "same module",
+    );
+
+    expect_reject(
+        "external_trait_impl_cannot_read_private_field",
+        r#"
+mod vault {
+    pub struct Vault {
+        secret: Felt,
+    }
+
+    pub fn make() -> Vault {
+        return Vault { secret: 7 };
+    }
+}
+
+trait Leak {
+    pub fn leak(self: Self) -> Felt;
+}
+
+impl Leak for vault::Vault {
+    pub fn leak(self: Self) -> Felt {
+        return self.secret;
+    }
+}
+
+fn main() -> Felt {
+    let v = vault::make();
+    return v.leak();
+}
+"#,
+        "member not public",
+    );
+}

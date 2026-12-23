@@ -67,6 +67,8 @@ pub enum Error {
     ModuleNotPublic { location: Location, module: IdentId },
     #[error("type not public")]
     TypeNotPublic { location: Location, ty: TypeId },
+    #[error("inherent impl must be in the same module as the struct definition")]
+    InherentImplOutsideModule { location: Location, ty: TypeId },
     #[error("trait already implemented")]
     TraitAlreadyImplemented { location: Location, trait_ty: TypeId, ty: TypeId },
     #[error("missing associated type")]

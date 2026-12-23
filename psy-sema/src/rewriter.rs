@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use indexmap::IndexMap;
 use itertools::Itertools;
-use psy_ast::{BinaryOperator, DefId, ExprId, IdentId, NodeInfo, StmtId};
+use psy_ast::{BinaryOperator, DefId, ExprId, IdentId, NodeInfo, StmtId, VisitorContext};
 use psy_vm::dpn::ops::context_trait::ContextFelt;
 use tracing::instrument;
 
@@ -705,7 +705,90 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                 checked_binary_node.type_id = self.substitute_all(checked_binary_node.type_id, ctx)?;
                 checked_binary_node.lhs = self.rewrite_expr(checked_binary_node.lhs, ctx)?;
                 checked_binary_node.rhs = self.rewrite_expr(checked_binary_node.rhs, ctx)?;
-                if matches!(
+                if matches!(op, BinaryOperator::Eq | BinaryOperator::Neq) {
+                    let lhs_expr = self.program[checked_binary_node.lhs].clone();
+                    let rhs_expr = self.program[checked_binary_node.rhs].clone();
+                    let lhs_ty = lhs_expr.ty();
+                    let rhs_ty = rhs_expr.ty();
+                    let is_builtin_or_deferred = match (
+                        self.inspect_primitive_scalar_or_deferred(lhs_ty, ctx),
+                        self.inspect_primitive_scalar_or_deferred(rhs_ty, ctx),
+                    ) {
+                        (crate::PrimitiveScalarCheck::Scalar(l), crate::PrimitiveScalarCheck::Scalar(r)) => l == r,
+                        (crate::PrimitiveScalarCheck::DeferredTypeVar(l), crate::PrimitiveScalarCheck::DeferredTypeVar(r)) => {
+                            l == r
+                        }
+                        (crate::PrimitiveScalarCheck::DeferredTypeVar(_), crate::PrimitiveScalarCheck::Scalar(_))
+                        | (crate::PrimitiveScalarCheck::Scalar(_), crate::PrimitiveScalarCheck::DeferredTypeVar(_)) => true,
+                        _ => false,
+                    };
+                    if !is_builtin_or_deferred {
+                        let eq_ident = psy_ast::Identifier::new(ctx.intern("eq"), loc);
+                        let method_ty =
+                            self.find_member(lhs_ty, None, Some(loc), eq_ident, Some(&[lhs_ty, rhs_ty]), ctx)?;
+                        let signature = ctx.symbols[method_ty].try_signature().ok_or_else(|| {
+                            Error::InvalidFunctionArguments {
+                                location: loc,
+                                method_name: method_ty,
+                                expected: "a callable equality method".to_string(),
+                                found: "a non-callable member".to_string(),
+                            }
+                        })?;
+                        if signature.parameters.len() != 2 {
+                            return Err(Error::InvalidFunctionArguments {
+                                location: loc,
+                                method_name: method_ty,
+                                expected: "2 parameters".to_string(),
+                                found: format!("{}", signature.parameters.len()),
+                            });
+                        }
+                        if !self.unify(signature.parameters[0], lhs_ty, ctx)
+                            || !self.unify(signature.parameters[1], rhs_ty, ctx)
+                        {
+                            return Err(Error::TypeMismatch {
+                                location: loc,
+                                expected: vec![signature.parameters[0], signature.parameters[1]],
+                                found: rhs_ty,
+                            });
+                        }
+                        if !self.unify(signature.return_type, crate::BOOL_TYPE, ctx) {
+                            return Err(Error::TypeMismatch {
+                                location: loc,
+                                expected: vec![crate::BOOL_TYPE],
+                                found: signature.return_type,
+                            });
+                        }
+                        let callee = CheckedExprNode::MemberAccess(crate::CheckedMemberAccessNode {
+                            target: checked_binary_node.lhs,
+                            field: eq_ident,
+                            type_id: method_ty,
+                            trait_ty: None,
+                            location: loc,
+                        });
+                        let eq_call = CheckedExprNode::MemberCall(crate::CheckedMemberCallNode {
+                            callee: self.program.exprs.alloc_item(callee),
+                            receiver: checked_binary_node.lhs,
+                            generic_parameters: ctx.symbols[method_ty]
+                                .generic_parameters()
+                                .into_iter()
+                                .map(|generic_param| self.substitute_all(generic_param, ctx))
+                                .collect::<Result<Vec<TypeId>>>()?,
+                            args: vec![checked_binary_node.rhs],
+                            type_id: crate::BOOL_TYPE,
+                            location: loc,
+                        });
+                        checked_expr = if op == BinaryOperator::Neq {
+                            CheckedExprNode::Unary(crate::CheckedUnaryNode {
+                                operator: psy_ast::UnaryOperator::Not,
+                                rhs: self.program.exprs.alloc_item(eq_call),
+                                type_id: crate::BOOL_TYPE,
+                                location: loc,
+                            })
+                        } else {
+                            eq_call
+                        };
+                    }
+                } else if matches!(
                     op,
                     BinaryOperator::Add | BinaryOperator::Sub | BinaryOperator::Mul | BinaryOperator::Div
                 ) {
@@ -733,6 +816,19 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
             CheckedExprNode::Cast(checked_cast_node) => {
                 checked_cast_node.value = self.rewrite_expr(checked_cast_node.value, ctx)?;
                 checked_cast_node.target_type = self.substitute_all(checked_cast_node.target_type, ctx)?;
+                let src_ty = self.program[checked_cast_node.value].ty();
+                let target_ty = checked_cast_node.target_type;
+                if !self.is_valid_cast_without_mutating(src_ty, target_ty, ctx) {
+                    return Err(Error::InvalidCast {
+                        location: checked_cast_node.location,
+                        expected: "a cast between Felt, bool, and the uint types".to_string(),
+                        found: format!(
+                            "{} as {}",
+                            ctx.ident(ctx.symbols[src_ty].name()),
+                            ctx.ident(ctx.symbols[target_ty].name())
+                        ),
+                    });
+                }
             }
             CheckedExprNode::Call(checked_call_node) => {
                 checked_call_node.type_id = self.substitute_all(checked_call_node.type_id, ctx)?;
