@@ -29,9 +29,9 @@ use psy_abi::Abi;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-// Same default genesis deployer user id as gen_deploy_json: 0 is reserved, so
-// genesis precompiles can never be updated by an on-chain deployer.
-const DEFAULT_DEPLOYER: u64 = 0;
+// Same default genesis deployer user id as gen_deploy_json: GOVERNANCE_USER_ID
+// (1_114_112) so genesis precompiles can only be upgraded by governance.
+const DEFAULT_DEPLOYER: u64 = 1_114_112;
 
 const ALLOWED_CIRCUITS_KEYS: [&str; 5] = [
     "signatures",

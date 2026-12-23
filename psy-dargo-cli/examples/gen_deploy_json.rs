@@ -25,9 +25,9 @@ use psy_prover::session::gen_contract_deploy_and_circuits_for_functions;
 use psy_vm::dpn::vm::def::DPNFunctionCircuitDefinition;
 use serde::Deserialize;
 
-// Default genesis deployer user id: 0 is reserved, so genesis precompiles can
-// never be updated by an on-chain deployer.
-const DEFAULT_DEPLOYER: u64 = 0;
+// Default genesis deployer user id: GOVERNANCE_USER_ID (1_114_112) so genesis
+// precompiles can only be upgraded by governance multisig.
+const DEFAULT_DEPLOYER: u64 = 1_114_112;
 const DEFAULT_STATE_TREE_HEIGHT: u8 = 32;
 
 #[derive(Deserialize)]
