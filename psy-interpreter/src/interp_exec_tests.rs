@@ -5100,7 +5100,7 @@ fn other_user_state_reads_guard_dynamic_and_aliased_user_id() {
 }
 
 #[test]
-fn issue_144_contract_rejects_second_map_and_admits_single_namespaced_map() {
+fn contract_rejects_second_map_and_admits_single_namespaced_map() {
     let two_maps_source = r#"
         #[contract]
         #[derive(Storage)]
@@ -5154,4 +5154,79 @@ fn issue_144_contract_rejects_second_map_and_admits_single_namespaced_map() {
         }
         other => panic!("expected single NamespacedMap contract to succeed, got: {other:?}"),
     }
+}
+
+#[test]
+fn const_wide_uint_cast_to_bool_returns_invalid_cast_without_panic() {
+    let bad_u64 = r#"
+        const X: u64 = 1u64;
+        fn main() -> bool {
+            return X as bool;
+        }
+    "#;
+    match run_with(bad_u64, "const_u64_as_bool", None, &["main"], false) {
+        Outcome::Failed(err) => {
+            assert!(
+                err.contains("InvalidCast") && err.contains("u64 as bool"),
+                "expected InvalidCast with 'u64 as bool', got: {err}"
+            );
+        }
+        other => panic!("expected InvalidCast failure for const u64 as bool, got: {other:?}"),
+    }
+
+    let bad_u128 = r#"
+        const X: u128 = 1u128;
+        fn main() -> bool {
+            return X as bool;
+        }
+    "#;
+    match run_with(bad_u128, "const_u128_as_bool", None, &["main"], false) {
+        Outcome::Failed(err) => {
+            assert!(
+                err.contains("InvalidCast") && err.contains("u128 as bool"),
+                "expected InvalidCast with 'u128 as bool', got: {err}"
+            );
+        }
+        other => panic!("expected InvalidCast failure for const u128 as bool, got: {other:?}"),
+    }
+
+    let valid_casts = r#"
+        const X: u64 = 1u64;
+        const Y: u32 = 1u32;
+        fn main() -> Felt {
+            let a: u32 = X as u32;
+            let b: Felt = X as Felt;
+            let c: u128 = X as u128;
+            let d: bool = Y as bool;
+            assert(a == 1u32);
+            assert(c == 1u128);
+            assert(d);
+            return b;
+        }
+    "#;
+    match run_with(valid_casts, "valid_const_int_casts", None, &["main"], false) {
+        Outcome::Executed(defs) => assert_eq!(defs.len(), 1),
+        other => panic!("expected valid const integer casts to succeed, got: {other:?}"),
+    }
+}
+
+#[test]
+fn cyclic_generic_bounds_in_cast_and_eq_do_not_stack_overflow() {
+    let cyclic = r#"
+        fn cmp<T: U, U: T>(a: T, b: U) -> bool {
+            return a == b;
+        }
+        fn cast_cycle<T: U, U: T>(a: T) -> Felt {
+            return a as Felt;
+        }
+        fn main() -> Felt {
+            return 0;
+        }
+    "#;
+    // Must terminate cleanly (either structured sema error or success) without stack overflow.
+    let outcome = run_with(cyclic, "cyclic_generic_bounds", None, &["main"], false);
+    assert!(
+        matches!(outcome, Outcome::Failed(_) | Outcome::Executed(_)),
+        "expected clean termination for cyclic generic bounds, got: {outcome:?}"
+    );
 }

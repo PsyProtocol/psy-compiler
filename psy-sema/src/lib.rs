@@ -2400,14 +2400,18 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
                 location: cast_node.location,
             }));
         }
+        let display_src = match self.inspect_primitive_scalar_or_deferred(src_type, ctx) {
+            PrimitiveScalarCheck::Scalar(scalar) => ctx.ident(ctx.symbols[scalar].name()),
+            _ => ctx.ident(ctx.symbols[src_type].name()),
+        };
+        let display_target = match self.inspect_primitive_scalar_or_deferred(target_type, ctx) {
+            PrimitiveScalarCheck::Scalar(scalar) => ctx.ident(ctx.symbols[scalar].name()),
+            _ => ctx.ident(ctx.symbols[target_type].name()),
+        };
         Err(Error::InvalidCast {
             location: cast_node.location,
             expected: "a cast between Felt, bool, and the uint types".to_string(),
-            found: format!(
-                "{} as {}",
-                ctx.ident(ctx.symbols[src_type].name()),
-                ctx.ident(ctx.symbols[target_type].name())
-            ),
+            found: format!("{} as {}", display_src, display_target),
         })
     }
 
@@ -4201,45 +4205,66 @@ impl<F: Clone + From<u32> + ContextFelt, C> TypeChecker<F, C> {
 
     pub(crate) fn inspect_primitive_scalar_or_deferred(
         &self,
-        mut ty: TypeId,
+        ty: TypeId,
         ctx: &TypeCheckerVisitorContext<F, C>,
     ) -> PrimitiveScalarCheck {
         let mut seen = HashSet::new();
-        loop {
+        self.inspect_primitive_scalar_or_deferred_inner(ty, ctx, &mut seen)
+    }
+
+    fn inspect_primitive_scalar_or_deferred_inner(
+        &self,
+        mut ty: TypeId,
+        ctx: &TypeCheckerVisitorContext<F, C>,
+        seen: &mut HashSet<TypeId>,
+    ) -> PrimitiveScalarCheck {
+        let mut entered = Vec::new();
+        let result = loop {
             if !seen.insert(ty) {
-                return PrimitiveScalarCheck::NonScalar;
+                break PrimitiveScalarCheck::NonScalar;
             }
+            entered.push(ty);
             if let Some(bound) = self.infcx.probe(ty) {
                 ty = bound;
                 continue;
             }
             match &ctx.symbols[ty] {
-                Type::Felt => return PrimitiveScalarCheck::Scalar(FELT_TYPE),
-                Type::Bool => return PrimitiveScalarCheck::Scalar(BOOL_TYPE),
-                Type::Uint(width) => return PrimitiveScalarCheck::Scalar(uint_type_id(*width)),
+                Type::Felt => break PrimitiveScalarCheck::Scalar(FELT_TYPE),
+                Type::Bool => break PrimitiveScalarCheck::Scalar(BOOL_TYPE),
+                Type::Uint(width) => break PrimitiveScalarCheck::Scalar(uint_type_id(*width)),
                 Type::Const(const_node) => {
                     ty = const_node.ty;
                 }
                 Type::TypeVariable(generic_param) => {
                     let mut scalar = None;
+                    let mut has_conflict = false;
                     for &constraint in &generic_param.constraints {
                         if let PrimitiveScalarCheck::Scalar(constrained_scalar) =
-                            self.inspect_primitive_scalar_or_deferred(constraint, ctx)
+                            self.inspect_primitive_scalar_or_deferred_inner(constraint, ctx, seen)
                         {
                             if scalar.is_some_and(|prev| prev != constrained_scalar) {
-                                return PrimitiveScalarCheck::NonScalar;
+                                has_conflict = true;
+                                break;
                             }
                             scalar = Some(constrained_scalar);
                         }
                     }
-                    return match scalar {
-                        Some(s) => PrimitiveScalarCheck::Scalar(s),
-                        None => PrimitiveScalarCheck::DeferredTypeVar(ty),
+                    break if has_conflict {
+                        PrimitiveScalarCheck::NonScalar
+                    } else {
+                        match scalar {
+                            Some(s) => PrimitiveScalarCheck::Scalar(s),
+                            None => PrimitiveScalarCheck::DeferredTypeVar(ty),
+                        }
                     };
                 }
-                _ => return PrimitiveScalarCheck::NonScalar,
+                _ => break PrimitiveScalarCheck::NonScalar,
             }
+        };
+        for visited in entered {
+            seen.remove(&visited);
         }
+        result
     }
 
     fn type_var_allows_scalar_in(

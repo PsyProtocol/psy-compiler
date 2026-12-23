@@ -2728,7 +2728,21 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                     Some(target) if target.limb_count() > src_width.limb_count() => CheckedValue::Uint(limbs.clone(), target),
                     Some(target) => dispatch_uint_width!(self, *src_width, uint_narrow(limbs, target)),
                     None if cast_node.target_type == FELT_TYPE => dispatch_uint_width!(self, *src_width, uint_to_felt(limbs)),
-                    _ => unreachable!("unsupported wide uint cast target: {:?}", cast_node.target_type),
+                    _ => {
+                        let unwrap_const = |mut ty: TypeId| {
+                            while let Type::Const(const_node) = &ctx.symbols[ty] {
+                                ty = const_node.ty;
+                            }
+                            ty
+                        };
+                        let src_name = ctx.ident(ctx.symbols[unwrap_const(program[cast_node.value].ty())].name());
+                        let target_name = ctx.ident(ctx.symbols[unwrap_const(cast_node.target_type)].name());
+                        return Err(Error::SemaError(psy_sema::Error::InvalidCast {
+                            location: cast_node.location,
+                            expected: "a cast between Felt, bool, and the uint types".to_string(),
+                            found: format!("{} as {}", src_name, target_name),
+                        }));
+                    }
                 });
             }
         }

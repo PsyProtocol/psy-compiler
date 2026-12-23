@@ -819,14 +819,18 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                 let src_ty = self.program[checked_cast_node.value].ty();
                 let target_ty = checked_cast_node.target_type;
                 if !self.is_valid_cast_without_mutating(src_ty, target_ty, ctx) {
+                    let display_src = match self.inspect_primitive_scalar_or_deferred(src_ty, ctx) {
+                        crate::PrimitiveScalarCheck::Scalar(scalar) => ctx.ident(ctx.symbols[scalar].name()),
+                        _ => ctx.ident(ctx.symbols[src_ty].name()),
+                    };
+                    let display_target = match self.inspect_primitive_scalar_or_deferred(target_ty, ctx) {
+                        crate::PrimitiveScalarCheck::Scalar(scalar) => ctx.ident(ctx.symbols[scalar].name()),
+                        _ => ctx.ident(ctx.symbols[target_ty].name()),
+                    };
                     return Err(Error::InvalidCast {
                         location: checked_cast_node.location,
                         expected: "a cast between Felt, bool, and the uint types".to_string(),
-                        found: format!(
-                            "{} as {}",
-                            ctx.ident(ctx.symbols[src_ty].name()),
-                            ctx.ident(ctx.symbols[target_ty].name())
-                        ),
+                        found: format!("{} as {}", display_src, display_target),
                     });
                 }
             }
