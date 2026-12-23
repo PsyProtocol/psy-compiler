@@ -1087,7 +1087,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         parameters: Vec<CheckedValueRef<F>>,
         ctx: &mut TypeCheckerVisitorContext<F, C>,
     ) -> Result<ControlState<CheckedValueRef<F>>> {
-        Ok(self.interpret_function_with_self_out(program, type_id, parameters, ctx)?.0)
+        Ok(self.interpret_function_with_self_out(program, type_id, parameters, None, ctx)?.0)
     }
 
     fn interpret_function_with_self_out(
@@ -1095,8 +1095,10 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         program: &CheckedProgram<F>,
         type_id: TypeId,
         parameters: Vec<CheckedValueRef<F>>,
+        call_location: Option<Location>,
         ctx: &mut TypeCheckerVisitorContext<F, C>,
     ) -> Result<(ControlState<CheckedValueRef<F>>, Option<CheckedValueRef<F>>)> {
+        self.validate_storage_ref_write(type_id, &parameters, call_location, ctx)?;
         let location = ctx.symbols[type_id].as_function().map(|function| function.location);
         if !self.active_functions.insert(type_id) {
             return Err(Error::UnsupportedRecursion { location });
@@ -2821,7 +2823,9 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         for arg in call_node.args.iter() {
             parameters.push(self.interpret_expr(program, arg.clone(), ctx)?);
         }
-        return self.interpret_function(program, f.type_id(), parameters, ctx);
+        return self
+            .interpret_function_with_self_out(program, f.type_id(), parameters, Some(call_node.location), ctx)
+            .map(|(result, _)| result);
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -2856,7 +2860,8 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         for arg in call_node.args.iter() {
             parameters.push(self.interpret_expr(program, arg.clone(), ctx)?);
         }
-        let (result, self_out) = self.interpret_function_with_self_out(program, callee_ty, parameters, ctx)?;
+        let (result, self_out) =
+            self.interpret_function_with_self_out(program, callee_ty, parameters, Some(call_node.location), ctx)?;
         if let (Some((var_id, path)), Some(updated_self)) = (receiver_place, self_out) {
             if ctx.symbols[var_id].qualifier.is_mutable {
                 let mut variable_value = ctx.symbols.get_value(var_id).unwrap();
@@ -3175,6 +3180,148 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn is_std_storage_module(scope_id: ScopeId, ctx: &TypeCheckerVisitorContext<F, C>) -> bool {
+        let Some(module_id) = ctx.symbols.module_of_scope(scope_id) else {
+            return false;
+        };
+        ctx.program.is_module_std(module_id) && ctx.ident(ctx.symbols[module_id].name.id).0 == "storage"
+    }
+
+    fn is_std_storage_struct(ty: TypeId, expected_names: &[&str], ctx: &TypeCheckerVisitorContext<F, C>) -> bool {
+        let Type::Struct(s) = &ctx.symbols[ty] else {
+            return false;
+        };
+        Self::is_std_storage_module(s.scope_id, ctx) && expected_names.contains(&ctx.ident(s.name.id).0.as_str())
+    }
+
+    fn is_storage_ref_write_method(name: &str) -> bool {
+        matches!(
+            name,
+            "set"
+                | "insert"
+                | "insert_ns"
+                | "set_ns"
+                | "set_value"
+                | "eq_assign"
+                | "add_assign"
+                | "sub_assign"
+                | "mul_assign"
+                | "div_assign"
+                | "rem_assign"
+                | "bitand_assign"
+                | "bitor_assign"
+                | "bitxor_assign"
+                | "shl_assign"
+                | "shr_assign"
+        )
+    }
+
+    fn is_generated_ref_write_method(
+        func: &CheckedFunctionNode,
+        self_ty: TypeId,
+        ctx: &TypeCheckerVisitorContext<F, C>,
+    ) -> bool {
+        let Type::Struct(self_struct) = &ctx.symbols[self_ty] else {
+            return false;
+        };
+        let func_name = func.name.id;
+        ctx.program.defs.iter().any(|def| {
+            let (is_generated, ty, body) = match def {
+                DefinitionNode::Impl(node) => (node.is_generated, &node.ty, &node.body),
+                DefinitionNode::TraitImpl(node) => (node.is_generated, &node.ty, &node.body),
+                _ => return false,
+            };
+            if !is_generated || !matches!(ty, UncheckedType::Basic(ident) if ident.id == self_struct.name.id) {
+                return false;
+            }
+            body.iter().any(|&def_id| {
+                matches!(
+                    &ctx.program.defs[def_id],
+                    DefinitionNode::Function(f) if f.name.id == func_name && f.location == func.location
+                )
+            })
+        })
+    }
+
+    fn is_current_metadata_fields(
+        &self,
+        fields: &IndexMap<Identifier, CheckedValueRef<F>>,
+        ctx: &TypeCheckerVisitorContext<F, C>,
+    ) -> bool {
+        let mut contract_id = None;
+        let mut user_id = None;
+        for (name, val) in fields {
+            let felt = match &*val.borrow() {
+                CheckedValue::Felt(f) => Some(*f),
+                _ => None,
+            };
+            match ctx.ident(name.id).0.as_str() {
+                "contract_id" => contract_id = felt,
+                "user_id" => user_id = felt,
+                _ => {}
+            }
+        }
+        matches!(
+            (contract_id, user_id),
+            (Some(cid), Some(uid))
+                if self.context.get_op_type(cid) == DPNOpType::GetContractId
+                    && self.context.get_op_type(uid) == DPNOpType::GetUserId
+        )
+    }
+
+    fn has_foreign_metadata(&self, value: &CheckedValueRef<F>, ctx: &TypeCheckerVisitorContext<F, C>) -> bool {
+        match &*value.borrow() {
+            CheckedValue::Struct(ty, fields) => {
+                if Self::is_std_storage_struct(*ty, &["ContractMetadata"], ctx) {
+                    return !self.is_current_metadata_fields(fields, ctx);
+                }
+                fields.values().any(|field| self.has_foreign_metadata(field, ctx))
+            }
+            CheckedValue::Array(_, elements) => elements.iter().any(|elem| self.has_foreign_metadata(elem, ctx)),
+            CheckedValue::Tuple { elements, .. } => elements.iter().any(|(_, elem)| self.has_foreign_metadata(elem, ctx)),
+            _ => false,
+        }
+    }
+
+    fn validate_storage_ref_write(
+        &self,
+        func_type_id: TypeId,
+        args: &[CheckedValueRef<F>],
+        call_location: Option<Location>,
+        ctx: &TypeCheckerVisitorContext<F, C>,
+    ) -> Result<()> {
+        let Some(self_val) = args.first() else {
+            return Ok(());
+        };
+        let Some(func) = ctx.symbols[func_type_id].as_function() else {
+            return Ok(());
+        };
+        let Some(first_param) = func.parameters.first() else {
+            return Ok(());
+        };
+        if ctx.ident(first_param.name.id).0 != "self" {
+            return Ok(());
+        }
+        let method_name = ctx.ident(func.name.id).0.as_str();
+        if !Self::is_storage_ref_write_method(method_name) {
+            return Ok(());
+        }
+        let self_ty = self_val.type_id();
+        let is_std_ref_write = Self::is_std_storage_module(func.scope_id, ctx)
+            && Self::is_std_storage_struct(self_ty, &["StorageRef", "ArrayRef", "MapRef", "NamespacedMapRef"], ctx);
+        let is_checked_write = is_std_ref_write
+            || (matches!(method_name, "set" | "eq_assign") && Self::is_generated_ref_write_method(func, self_ty, ctx));
+        if !is_checked_write {
+            return Ok(());
+        }
+        if self.has_foreign_metadata(self_val, ctx) {
+            return Err(Error::ForeignStorageWrite {
+                location: call_location.or(Some(func.location)),
+            });
         }
         Ok(())
     }

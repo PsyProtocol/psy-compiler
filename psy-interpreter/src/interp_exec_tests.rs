@@ -5230,3 +5230,254 @@ fn cyclic_generic_bounds_in_cast_and_eq_do_not_stack_overflow() {
         "expected clean termination for cyclic generic bounds, got: {outcome:?}"
     );
 }
+
+#[test]
+fn foreign_storage_ref_writes_and_compound_assignments_are_rejected() {
+    let cases: &[(&str, &str)] = &[
+        ("assign_felt", "other.alice = 1;"),
+        ("add_assign_felt", "other.alice += 1;"),
+        ("sub_assign_felt", "other.alice -= 1;"),
+        ("set_felt", "other.alice.set(1);"),
+        ("assign_from_local", "other.alice = local.bob;"),
+        ("assign_same_contract_other_user", "let o = PairRef::new(ContractMetadata::new(get_contract_id(), other_uid)); o.alice = 1;"),
+        ("assign_other_contract_same_user", "let o = PairRef::new(ContractMetadata::new(other_cid, get_user_id())); o.alice = 1;"),
+        ("alias_assign", "let r = other.alice; r = 1;"),
+        ("alias_compound", "let r = other.alice; r += 1;"),
+        ("alias_set", "let r = other.alice; r.set(1);"),
+        ("helper_call", "write_slot(other.alice);"),
+        ("generic_copy_dest", "copy(other.alice, local.bob);"),
+        ("if_merged_ref", "let r = if cond { local.alice } else { other.alice }; r = 1;"),
+        ("ufcs_set", "<StorageRef<Felt>>::set(other.alice, 1);"),
+        ("trait_ufcs_eq_assign", "<StorageRef<Felt> as EqAssign<Felt>>::eq_assign(other.alice, 1);"),
+        ("struct_literal_meta", "let m = ContractMetadata { contract_state_tree_height: get_contract_state_tree_height(other_cid), contract_id: other_cid, user_id: other_uid }; let r = StorageRef::<Felt> { offset: 0, metadata: m }; r.set(1);"),
+        ("array_of_refs_assign", "let refs: [StorageRef<Felt>; 2] = [local.alice, other.bob]; refs = [1, 2];"),
+        ("mutated_metadata", "let mut r = local.alice; r.metadata = ContractMetadata::new(other_cid, other_uid); r.set(1);"),
+        ("dead_branch_assign", "if false { other.alice = 1; };"),
+        ("array_assign", "other.arr = [1, 2];"),
+        ("array_set", "other.arr.set([1, 2]);"),
+        ("array_index_assign", "other.arr[0] = 1;"),
+        ("array_index_add_assign", "other.arr[0] += 1;"),
+        ("array_index_set", "other.arr[0].set(1);"),
+        ("array_dynamic_index_assign", "other.arr.index(idx) = 1;"),
+        ("whole_struct_assign", "other = Pair { alice: 1, bob: 2, arr: [3, 4], inner: Inner { score: 5 } };"),
+        ("whole_struct_set", "other.set(Pair { alice: 1, bob: 2, arr: [3, 4], inner: Inner { score: 5 } });"),
+        ("nested_ref_field_assign", "other.inner.score = 1;"),
+        ("nested_ref_assign", "other.inner = Inner { score: 1 };"),
+    ];
+
+    for (label, stmt) in cases {
+        let source = format!(
+            r#"
+            #[derive(Storage)]
+            pub struct Inner {{
+                pub score: Felt,
+            }}
+
+            #[contract]
+            #[derive(Storage)]
+            pub struct Pair {{
+                pub alice: Felt,
+                pub bob: Felt,
+                pub arr: [Felt; 2],
+                #[ref]
+                pub inner: Inner,
+            }}
+
+            fn write_slot(r: StorageRef<Felt>) {{
+                r.set(7);
+            }}
+
+            fn copy<T: Storage>(dst: StorageRef<T>, src: StorageRef<T>) {{
+                dst = src;
+            }}
+
+            #[contract::contract_method]
+            pub fn run(other_cid: Felt, other_uid: Felt, idx: Felt, cond: bool) {{
+                let local = PairRef::new(ContractMetadata::current());
+                let other = PairRef::new(ContractMetadata::new(other_cid, other_uid));
+                {stmt}
+            }}
+            "#
+        );
+        expect_failure_with(label, &source, Some("Pair"), &["run"], "ForeignStorageWrite");
+    }
+
+    let map_cases: &[(&str, &str)] = &[
+        ("map_insert", "other.map.insert(key, val);"),
+        ("map_set", "other.map.set(key, val);"),
+        ("map_insert_ns", "other.map.insert_ns(1, key, val);"),
+        ("map_set_ns", "other.map.set_ns(1, key, val);"),
+        ("map_u64_set_value", "other_u64.values.set_value(key, 5u64);"),
+        ("map_u128_set_value", "other_u128.values.set_value(key, 5u128);"),
+        ("map_u256_set_value", "other_u256.values.set_value(key, 5u256);"),
+        ("ns_map_insert", "other_ns.ns.insert(1, key, val);"),
+        ("ns_map_set", "other_ns.ns.set(1, key, val);"),
+        ("ns_map_u64_set_value", "other_ns_u64.ns.set_value(1, key, 5u64);"),
+    ];
+
+    for (label, stmt) in map_cases {
+        let source = format!(
+            r#"
+            #[contract]
+            #[derive(Storage)]
+            pub struct MapStore {{
+                pub map: Map<Hash, Hash, 4u32>,
+            }}
+
+            #[contract]
+            #[derive(Storage)]
+            pub struct U64MapStore {{
+                pub values: Map<Hash, u64, 4u32>,
+            }}
+
+            #[contract]
+            #[derive(Storage)]
+            pub struct U128MapStore {{
+                pub values: Map<Hash, u128, 4u32>,
+            }}
+
+            #[contract]
+            #[derive(Storage)]
+            pub struct U256MapStore {{
+                pub values: Map<Hash, u256, 4u32>,
+            }}
+
+            #[contract]
+            #[derive(Storage)]
+            pub struct NsMapStore {{
+                pub ns: NamespacedMap<Hash, Hash, 4u32>,
+            }}
+
+            #[contract]
+            #[derive(Storage)]
+            pub struct NsU64MapStore {{
+                pub ns: NamespacedMap<Hash, u64, 4u32>,
+            }}
+
+            #[contract::contract_method]
+            pub fn run(other_cid: Felt, other_uid: Felt, key: Hash, val: Hash) {{
+                let other = MapStoreRef::new(ContractMetadata::new(other_cid, other_uid));
+                let other_u64 = U64MapStoreRef::new(ContractMetadata::new(other_cid, other_uid));
+                let other_u128 = U128MapStoreRef::new(ContractMetadata::new(other_cid, other_uid));
+                let other_u256 = U256MapStoreRef::new(ContractMetadata::new(other_cid, other_uid));
+                let other_ns = NsMapStoreRef::new(ContractMetadata::new(other_cid, other_uid));
+                let other_ns_u64 = NsU64MapStoreRef::new(ContractMetadata::new(other_cid, other_uid));
+                {stmt}
+            }}
+            "#
+        );
+        expect_failure_with(label, &source, Some("MapStore"), &["run"], "ForeignStorageWrite");
+    }
+
+    let remove_source = r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct MapStore {
+            pub map: Map<Hash, Hash, 4u32>,
+        }
+
+        #[contract::contract_method]
+        pub fn run(other_cid: Felt, other_uid: Felt, key: Hash) {
+            let other = MapStoreRef::new(ContractMetadata::new(other_cid, other_uid));
+            other.map.remove(key);
+        }
+    "#;
+    expect_failure_with("map_remove", remove_source, Some("MapStore"), &["run"], "unresolved member");
+
+    let raw_ns_source = r#"
+        #[contract]
+        #[derive(Storage)]
+        pub struct MapStore {
+            pub map: Map<Hash, Hash, 4u32>,
+        }
+
+        #[contract::contract_method]
+        pub fn run(other_cid: Felt, other_uid: Felt, key: Hash, val: Hash) {
+            let raw: StorageRef<NamespacedMap<Hash, Hash, 4u32>> =
+                StorageRef::new(0, ContractMetadata::new(other_cid, other_uid));
+            raw.insert(1, key, val);
+        }
+    "#;
+    expect_failure_with("storage_ref_ns_map_insert", raw_ns_source, Some("MapStore"), &["run"], "unresolved member");
+}
+
+#[test]
+fn self_storage_writes_and_foreign_storage_reads_succeed() {
+    let source = r#"
+        #[derive(Storage)]
+        pub struct Inner {
+            pub score: Felt,
+        }
+
+        #[contract]
+        #[derive(Storage)]
+        pub struct Pair {
+            pub alice: Felt,
+            pub bob: Felt,
+            pub arr: [Felt; 2],
+            #[ref]
+            pub inner: Inner,
+        }
+
+        #[contract]
+        #[derive(Storage)]
+        pub struct MapStore {
+            pub map: Map<Hash, Hash, 4u32>,
+        }
+
+        #[contract]
+        #[derive(Storage)]
+        pub struct NsMapStore {
+            pub ns: NamespacedMap<Hash, Hash, 4u32>,
+        }
+
+        fn copy<T: Storage>(dst: StorageRef<T>, src: StorageRef<T>) {
+            dst = src;
+        }
+
+        #[contract::contract_method]
+        pub fn run(other_cid: Felt, other_uid: Felt, key: Hash, val: Hash) -> Felt {
+            let local = PairRef::new(ContractMetadata::current());
+            let other = PairRef::new(ContractMetadata::new(other_cid, other_uid));
+            let self_via_new = PairRef::new(ContractMetadata::new(get_contract_id(), get_user_id()));
+
+            local.alice = 1;
+            local.alice += 2;
+            local.alice.set(3);
+            local.arr = [1, 2];
+            local.arr[0] = 4;
+            local.arr[0] += 5;
+            local.inner.score = 6;
+            local.inner = Inner { score: 7 };
+            local = Pair { alice: 8, bob: 9, arr: [10, 11], inner: Inner { score: 12 } };
+            self_via_new.alice = 13;
+
+            local.alice = other.bob;
+            local.alice += other.bob;
+            copy(local.bob, other.alice);
+
+            let local_map = MapStoreRef::new(ContractMetadata::current());
+            let other_map = MapStoreRef::new(ContractMetadata::new(other_cid, other_uid));
+            local_map.map.insert(key, val);
+            local_map.map.set_ns(1, key, val);
+
+            let local_ns = NsMapStoreRef::new(ContractMetadata::current());
+            let other_ns = NsMapStoreRef::new(ContractMetadata::new(other_cid, other_uid));
+            local_ns.ns.insert(1, key, val);
+
+            let a = other.alice.get();
+            let b = other.arr[0].get();
+            let c = other.arr.get()[1];
+            let d = other.inner.score.get();
+            let e = other_map.map.get(key)[0];
+            let f = other_map.map.contains(key) as Felt;
+            let g = other_map.map.get_ns(1, key)[0];
+            let h = other_ns.ns.get(1, key)[0];
+            a + b + c + d + e + f + g + h
+        }
+    "#;
+    match run_with(source, "self_writes_and_foreign_reads", Some("Pair"), &["run"], true) {
+        Outcome::Executed(defs) => assert_eq!(defs.len(), 1),
+        other => panic!("expected self writes and foreign reads to compile cleanly, got: {other:?}"),
+    }
+}

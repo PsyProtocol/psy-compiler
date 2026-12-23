@@ -42,6 +42,8 @@ pub enum Error {
     InvalidStorageWriteType { location: Location },
     #[error("StorageWriteWidthMismatch: expected {expected} felts, got {actual}")]
     StorageWriteWidthMismatch { expected: usize, actual: usize, location: Option<Location> },
+    #[error("ForeignStorageWrite: cannot write through a storage reference targeting another contract or user")]
+    ForeignStorageWrite { location: Option<Location> },
     #[error("TransmuteSizeMismatch: expected {expected} felts, got {actual}")]
     TransmuteSizeMismatch { expected: usize, actual: usize, location: Option<Location> },
     #[error("ArrayAllocationFailed: cannot reserve storage for {length} array elements")]
@@ -660,6 +662,14 @@ pub fn lowering_interpreter_error<F: Clone + From<u32> + ContextFelt, C>(error: 
                 report_or_fallback(build_report(*location, "StorageWriteWidthMismatch", msg, &ctx.program))
             } else {
                 msg
+            }
+        }
+        Error::ForeignStorageWrite { location } => {
+            let msg = "Cannot write through a storage reference targeting another contract or user.";
+            if let Some(location) = location {
+                report_or_fallback(build_report(*location, "ForeignStorageWrite", msg, &ctx.program))
+            } else {
+                msg.to_string()
             }
         }
         Error::TransmuteSizeMismatch { expected, actual, location } => {
