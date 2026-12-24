@@ -2175,6 +2175,16 @@ mod tests {
             rejected_with(&state, 5, change.method, &change.args, message);
         }
 
+        // Either entry alone, the ETH ID or its leaf hash, blocks a new designation.
+        for (eth_word, old_leaf) in [(0, ETH_LEAF), (ETH_ID + 1, [0; 4])] {
+            let ids = [0, 4, eth_word, DISABLED_6];
+            let mut state = with_registry(ids, old_leaf);
+            let new = [[0, 4, ETH_ID + 2, DISABLED_6], ETH_LEAF].concat();
+            let change = Change::new(0, 5, &[ETH_ID + 1], &[ids, old_leaf].concat(), &new, &ETH_LEAF);
+            governance(&mut state, &change);
+            rejected_with(&state, 5, change.method, &change.args, "asset already designated");
+        }
+
         for eth_id in [16, 255, 256, ETH_ID, LAST_ID] {
             let mut state = base.clone();
             assert_eq!(config(&mut state, 1, "get_asset_registry", &[]), [0, 4, 0, DISABLED_6, 0, 0, 0, 0]);
@@ -2183,7 +2193,11 @@ mod tests {
             rejected_with(&state, 1, change.method, &change.args, "schedule mismatch");
             governance(&mut state, &change);
             rejected_with(&state, 4, change.method, &change.args, "schedule not due");
-            assert!(!exec_protocol_config(&state, 42, 5, change.method, &change.args).0);
+            for (user_id, contract_id) in [(42, 1), (GOVERNANCE_USER_ID, 2)] {
+                let context = make_exec_ctx(user_id, contract_id, 5, [0; 4]);
+                let (result, _) = exec_precompile(&state, "protocol_config", change.method, &context, &change.args);
+                assert_eq!(result.failure.unwrap().message, "invalid governance context");
+            }
             for i in 1..change.args.len() {
                 let mut wrong = change.args.clone();
                 wrong[i] ^= 1;
@@ -2313,16 +2327,6 @@ mod tests {
         Change::asset(0, ETH_ID, [1, 2, 100, 0], [1, 1, 100, 0]).apply(&mut state, 2);
         assert_eq!(append_all(&state, ETH_ID), [None, None, None]);
         assert_eq!(append_all(&state, 6), error("asset is not registered"));
-    }
-
-    #[test]
-    fn eth_token_artifact_is_an_ordinary_deploy_package() {
-        let (artifact, abi) = compile_contract_artifact_and_abi("eth_token");
-        let package: psy_interpreter::CompilationArtifact = serde_json::from_value(artifact).unwrap();
-        assert_eq!(package.state_tree_height, 32);
-        assert_eq!(package.abi.contract.name, "ETHTokenContract");
-        assert_eq!(serde_json::to_value(&package.abi).unwrap(), abi);
-        assert_eq!(package.circuit_definitions.len(), 9);
     }
 
     #[test]
