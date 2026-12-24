@@ -22,7 +22,7 @@ use crate::{
     errors::Result,
 };
 
-/// Compile the program and its secret execution trace
+/// Arguments for dargo compile
 #[derive(Debug, Clone, Args)]
 pub struct CompileCommand {
     #[clap(flatten)]
@@ -47,10 +47,13 @@ struct CompilationArtifact {
     abi: Abi,
 }
 
-/// Parse and compile the entire workspace, then report errors.
-/// This is the main entry point used by all other commands that need
-/// compilation.
+/// Compile the workspace and cache fingerprints for the emitted artifact.
 pub fn compile_workspace_full(workspace: &Workspace, compile_options: &CompileOptions) -> Result<CompilationResult> {
+    compile_workspace(workspace, compile_options, true)
+}
+
+// Execution and documentation build their own circuits after compilation.
+pub(super) fn compile_workspace(workspace: &Workspace, compile_options: &CompileOptions, cache_fingerprints: bool) -> Result<CompilationResult> {
     let crate_path_graph = super::resolve_crate_path_graph(workspace, compile_options.entry_path.clone());
     let method_names = resolve_workspace_method_names(workspace, compile_options)?;
 
@@ -86,15 +89,16 @@ pub fn compile_workspace_full(workspace: &Workspace, compile_options: &CompileOp
         println!("compile_result: {:?}", interpret_result.compile_results);
         println!("state_tree_height: {state_tree_height}");
     } else if let Some(abi) = abi {
-        save_build_artifact_to_file(
-            &CompilationArtifact {
-                state_tree_height,
-                circuit_definitions: interpret_result.compile_results.clone(),
-                abi,
-            },
-            &workspace.package.name.to_string(),
-            &workspace.target_dir,
-        )?;
+        let name = workspace.package.name.to_string();
+        let artifact = CompilationArtifact {
+            state_tree_height,
+            circuit_definitions: interpret_result.compile_results.clone(),
+            abi,
+        };
+        save_build_artifact_to_file(&artifact, &name, &workspace.target_dir)?;
+        if cache_fingerprints {
+            super::method_cache::warm(&workspace.target_dir, &name, state_tree_height, artifact.circuit_definitions)?;
+        }
     }
 
     Ok(CompilationResult {
@@ -764,13 +768,15 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn compile_command_run_writes_the_workspace_artifact_in_default_mode() {
+    fn compile_command_writes_artifact_and_caches_fingerprints() {
         let (workspace, dir) = manifest_workspace("fn main(a: Felt) -> Felt { return a + 1; }", "run_cmd");
         let artifact_path = workspace.target_dir.join(format!("{}.json", workspace.package.name));
 
+        let cache = workspace.target_dir.join("cache");
         super::run(CompileCommand { compile_options: CompileOptions::default() }, workspace)
             .expect("the compile command must compile the workspace and write the artifact");
 
+        assert_eq!(fs::read_dir(cache).unwrap().count(), 1);
         assert!(artifact_path.is_file(), "non-debug compiles must write the workspace artifact");
         let artifact = fs::read_to_string(&artifact_path).expect("artifact must be readable");
         assert!(artifact.contains("\"main\""), "artifact must embed the compiled method: {artifact}");

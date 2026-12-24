@@ -31,6 +31,9 @@ kvq = { workspace = true }
 psy_prover = { workspace = true, default-features = false }
 serde_cbor = { workspace = true }
 zstd = "0.13.3"
+sha2.workspace = true
+hex.workspace = true
+tempfile.workspace = true
 
 [features]
 # default = ["is_sync"]
@@ -43,5 +46,3 @@ is_sync = [
 num-traits = { workspace = true }
 insta = { workspace = true }
 serial_test = { workspace = true }
-sha2 = { workspace = true }
-hex = { workspace = true }
