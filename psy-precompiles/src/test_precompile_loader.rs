@@ -18,13 +18,13 @@ use psy_config::{ContractConfigGoldilocks, PrecompilesBuildConfigGoldilocks};
 use psy_vm::dpn::vm::def::DPNFunctionCircuitDefinition;
 
 use crate::{
-    DEPOSIT_TREE_CONTRACT_ID, ETH_TOKEN_CONTRACT_ID, FAUCET_CONTRACT_ID,
-    PROTOCOL_CONFIG_CONTRACT_ID, TOKEN_CONTRACT_ID, USDT_TOKEN_CONTRACT_ID,
-    WITHDRAWAL_TREE_CONTRACT_ID,
+    DEPOSIT_TREE_CONTRACT_ID, FAUCET_CONTRACT_ID, PROTOCOL_CONFIG_CONTRACT_ID,
+    TOKEN_CONTRACT_ID, USDT_TOKEN_CONTRACT_ID, WITHDRAWAL_TREE_CONTRACT_ID,
 };
 
 struct PrecompileEntry {
-    id: u32,
+    /// `None` for ETH: its ID is assigned when it is deployed.
+    id: Option<u32>,
     name: &'static str,
     cache: &'static OnceLock<Vec<DPNFunctionCircuitDefinition>>,
 }
@@ -38,13 +38,13 @@ static FAUCET_FUNCTIONS_ONCE: OnceLock<Vec<DPNFunctionCircuitDefinition>> = Once
 static ETH_TOKEN_FUNCTIONS_ONCE: OnceLock<Vec<DPNFunctionCircuitDefinition>> = OnceLock::new();
 
 const PRECOMPILES: &[PrecompileEntry] = &[
-    PrecompileEntry { id: TOKEN_CONTRACT_ID, name: "token", cache: &TOKEN_FUNCTIONS_ONCE },
-    PrecompileEntry { id: PROTOCOL_CONFIG_CONTRACT_ID, name: "protocol_config", cache: &PROTOCOL_CONFIG_FUNCTIONS_ONCE },
-    PrecompileEntry { id: DEPOSIT_TREE_CONTRACT_ID, name: "deposit_tree", cache: &DEPOSIT_TREE_FUNCTIONS_ONCE },
-    PrecompileEntry { id: WITHDRAWAL_TREE_CONTRACT_ID, name: "withdrawal_tree", cache: &WITHDRAWAL_TREE_FUNCTIONS_ONCE },
-    PrecompileEntry { id: USDT_TOKEN_CONTRACT_ID, name: "usdt_token", cache: &USDT_TOKEN_FUNCTIONS_ONCE },
-    PrecompileEntry { id: FAUCET_CONTRACT_ID, name: "faucet", cache: &FAUCET_FUNCTIONS_ONCE },
-    PrecompileEntry { id: ETH_TOKEN_CONTRACT_ID, name: "eth_token", cache: &ETH_TOKEN_FUNCTIONS_ONCE },
+    PrecompileEntry { id: Some(TOKEN_CONTRACT_ID), name: "token", cache: &TOKEN_FUNCTIONS_ONCE },
+    PrecompileEntry { id: Some(PROTOCOL_CONFIG_CONTRACT_ID), name: "protocol_config", cache: &PROTOCOL_CONFIG_FUNCTIONS_ONCE },
+    PrecompileEntry { id: Some(DEPOSIT_TREE_CONTRACT_ID), name: "deposit_tree", cache: &DEPOSIT_TREE_FUNCTIONS_ONCE },
+    PrecompileEntry { id: Some(WITHDRAWAL_TREE_CONTRACT_ID), name: "withdrawal_tree", cache: &WITHDRAWAL_TREE_FUNCTIONS_ONCE },
+    PrecompileEntry { id: Some(USDT_TOKEN_CONTRACT_ID), name: "usdt_token", cache: &USDT_TOKEN_FUNCTIONS_ONCE },
+    PrecompileEntry { id: Some(FAUCET_CONTRACT_ID), name: "faucet", cache: &FAUCET_FUNCTIONS_ONCE },
+    PrecompileEntry { id: None, name: "eth_token", cache: &ETH_TOKEN_FUNCTIONS_ONCE },
 ];
 
 // `psy-package` mutates `DARGO_STD_PATH` when unset during manifest resolution.
@@ -69,7 +69,7 @@ fn load_config() -> &'static PrecompilesBuildConfigGoldilocks {
                 contract.name, expected.name,
                 "precompiles.json index {index} contract name drifted from lib.rs constants"
             );
-            assert_eq!(index as u32, expected.id);
+            assert!(expected.id.is_none_or(|id| id == index as u32));
         }
         config
     })
@@ -215,8 +215,12 @@ fn load_contract_functions(contract_name: &str) -> Vec<DPNFunctionCircuitDefinit
 
 /// Get precompiled contract functions by contract ID.
 pub(crate) fn get_precompiled_contract_functions(contract_id: u32) -> Option<&'static Vec<DPNFunctionCircuitDefinition>> {
-    let entry = PRECOMPILES.iter().find(|entry| entry.id == contract_id)?;
-    Some(entry.cache.get_or_init(|| load_contract_functions(entry.name)))
+    let entry = PRECOMPILES.iter().find(|entry| entry.id == Some(contract_id))?;
+    Some(contract_functions(entry))
+}
+
+fn contract_functions(entry: &'static PrecompileEntry) -> &'static Vec<DPNFunctionCircuitDefinition> {
+    entry.cache.get_or_init(|| load_contract_functions(entry.name))
 }
 
 /// Get contract ID by name.
@@ -224,7 +228,7 @@ pub(crate) fn get_contract_id_by_name(contract_name: &str) -> Option<u32> {
     PRECOMPILES
         .iter()
         .find(|entry| entry.name == contract_name)
-        .map(|entry| entry.id)
+        .and_then(|entry| entry.id)
 }
 
 /// Get a specific function from a contract by name.
@@ -232,9 +236,8 @@ pub(crate) fn get_precompiled_contract_function_by_name(
     contract_name: &str,
     method_name: &str,
 ) -> Option<&'static DPNFunctionCircuitDefinition> {
-    let contract_id = get_contract_id_by_name(contract_name)?;
-    let functions = get_precompiled_contract_functions(contract_id)?;
-    functions.iter().find(|f| f.name == method_name)
+    let entry = PRECOMPILES.iter().find(|entry| entry.name == contract_name)?;
+    contract_functions(entry).iter().find(|f| f.name == method_name)
 }
 
 /// List all available contract names.

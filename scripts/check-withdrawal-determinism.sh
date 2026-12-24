@@ -12,18 +12,21 @@ echo "Determinism evidence: $work"
 for run in 1 2 3; do
   dir="$work/run-$run"
   mkdir -p "$dir"
-  cp "$root/psy-precompiles/withdrawal_tree/Dargo.toml" "$dir/"
-  cp -R "$root/psy-precompiles/withdrawal_tree/src" "$dir/"
+  for package in withdrawal_tree protocol_config; do
+    mkdir "$dir/$package"
+    cp "$root/psy-precompiles/$package/Dargo.toml" "$dir/$package/"
+    cp -R "$root/psy-precompiles/$package/src" "$dir/$package/"
+  done
   (
-    cd "$dir"
+    cd "$dir/withdrawal_tree"
     DARGO_STD_PATH="$root/psy-std/std.psy" "$compiler" compile \
       --contract-name=PsyWithdrawalTreeContractRef \
       --method-names get_root get_chain_root \
       append_withdrawal batch_append_withdrawals_2 batch_append_withdrawals_5 \
-      >compile.log 2>&1
+      >"$dir/compile.log" 2>&1
   ) || { echo "Compilation failed; see $dir/compile.log" >&2; exit 1; }
-  test -s "$dir/target/withdrawal_tree.json"
-  if ! cmp -s "$work/run-1/target/withdrawal_tree.json" "$dir/target/withdrawal_tree.json"; then
+  test -s "$dir/withdrawal_tree/target/withdrawal_tree.json"
+  if ! cmp -s "$work/run-1/withdrawal_tree/target/withdrawal_tree.json" "$dir/withdrawal_tree/target/withdrawal_tree.json"; then
     echo "FAIL: withdrawal artifacts differ between runs 1 and $run; see $work" >&2
     exit 1
   fi

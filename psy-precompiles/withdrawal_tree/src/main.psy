@@ -1,4 +1,5 @@
 use std::prelude::*;
+use protocol_config::ProtocolConfigRef;
 
 #[derive(Event)]
 pub struct WithdrawalLeafAppended {
@@ -30,9 +31,8 @@ impl PsyWithdrawalTreeContractRef {
     // Must match the token contract's state_map field offset (after note_root + last_path[20]).
     fn token_state_map_offset() -> Felt { 8589934680 }
     fn withdrawal_record_namespace() -> Felt { 6 }
-    fn token_contract_id() -> Felt { 0 }
-    fn usdt_token_contract_id() -> Felt { 4 }
-    fn eth_token_contract_id() -> Felt { 6 }
+    fn protocol_config_contract_id() -> Felt { 1 }
+    fn governance_user_id() -> Felt { 1114112 }
     fn withdrawal_record_key(nonce: u256) -> Hash {
         let limbs = u256_to_le_words(nonce);
         hash([
@@ -194,12 +194,13 @@ impl PsyWithdrawalTreeContractRef {
         nonce: u256
     ) -> (Felt, u256, u256, u256) {
         assert(destination_chain_index < 256, "destination chain index out of range (0-255)");
-        assert(
-            token_contract_id == Self::token_contract_id()
-                || token_contract_id == Self::usdt_token_contract_id()
-                || token_contract_id == Self::eth_token_contract_id(),
-            "unsupported withdrawal token contract"
-        );
+        // The burn already checked pauses, limit and route. A paused asset must
+        // still append, or its burned withdrawals would be stuck.
+        let config = ProtocolConfigRef::new(ContractMetadata::new(
+            Self::protocol_config_contract_id(),
+            Self::governance_user_id(),
+        ));
+        assert(config.read_asset(token_contract_id)[1] != 0, "asset is not configured");
 
         let leaf_hash_hash: Hash = Self::compute_withdrawal_leaf_hash(
             sender_user_id,

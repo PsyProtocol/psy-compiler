@@ -2,3 +2,6 @@
 name = "withdrawal_tree"
 type = "bin"
 authors = [""]
+
+[dependencies]
+protocol_config = { path = "../protocol_config" }

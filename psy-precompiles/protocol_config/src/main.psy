@@ -29,8 +29,28 @@ impl ProtocolConfigRef {
         parts
     }
 
+    // Entry 0 is [PSY id, USDT id, ETH id + 1, disabled id + 1], zero when empty.
+    // Entry 1 is the approved ETH contract leaf hash. Genesis or an upgrade writes
+    // the initial entries; an absent registry fails the distinct-id check.
+    fn registry(self: Self) -> [Hash; 2] {
+        let ids = self.config.get(6, [0, 0, 0, 0]);
+        assert(ids[0] < 16777216 && ids[1] < 16777216 && ids[2] <= 16777216 && ids[3] <= 16777216, "invalid asset registry");
+        let distinct = ids[0] != ids[1]
+            && ids[2] != ids[0] + 1 && ids[2] != ids[1] + 1
+            && ids[3] != ids[0] + 1 && ids[3] != ids[1] + 1
+            && (ids[2] == 0 || ids[2] != ids[3]);
+        assert(distinct, "invalid asset registry");
+        [ids, self.config.get(6, [1, 0, 0, 0])]
+    }
+
+    fn assert_registered(self: Self, asset_id: Felt) {
+        assert(asset_id < 16777216, "asset id out of range");
+        let ids = self.registry()[0];
+        assert(asset_id == ids[0] || asset_id == ids[1] || asset_id + 1 == ids[2], "asset is not registered");
+    }
+
     pub fn read_asset(self: Self, asset_id: Felt) -> Hash {
-        assert(asset_id < 16, "asset id out of range");
+        self.assert_registered(asset_id);
         let asset = self.config.get(2, [asset_id, 0, 0, 0]);
         assert(asset == Self::zero() || (asset[0] < 16 && (asset[1] == 1 || asset[1] == 2) && asset[3] == 0), "invalid asset");
         asset
@@ -46,7 +66,8 @@ impl ProtocolConfigRef {
     }
 
     fn route(self: Self, asset_id: Felt, chain_index: Felt) -> Hash {
-        assert(asset_id < 16 && chain_index < 256, "route key out of range");
+        self.assert_registered(asset_id);
+        assert(chain_index < 256, "route key out of range");
         let word = self.config.get(3, [asset_id, chain_index, 0, 0]);
         assert(word[0] < 281474976710656 && word[1] < 281474976710656, "invalid packed route");
         assert(word[2] < 8589934592 && word[3] < 4294967296, "invalid route limb");
@@ -250,5 +271,32 @@ impl ProtocolConfigRef {
         ]);
         c.clear(schedule_id, op, true);
         c.config.set(5, Self::zero(), [paused, 0, 0, 0]);
+    }
+
+    #[contract_method]
+    pub fn get_asset_registry() -> [Hash; 2] {
+        Self::governance().registry()
+    }
+
+    #[contract_method]
+    pub fn designate_asset(schedule_id: Felt, asset_id: Felt, leaf_hash: Hash, salt: Hash) {
+        let c = Self::governance();
+        let old = c.registry();
+        let ids = old[0];
+        assert(ids[2] == 0 && old[1] == Self::zero(), "asset already designated");
+        assert(asset_id < 16777216, "asset id out of range");
+        assert(asset_id != ids[0] && asset_id != ids[1] && asset_id + 1 != ids[3], "asset id is reserved or disabled");
+        assert(leaf_hash != Self::zero(), "empty contract leaf hash");
+        let next: Hash = [ids[0], ids[1], asset_id + 1, ids[3]];
+        let pk = get_user_public_key_hash();
+        let op = hash([
+            0x50535943, get_user_id(), get_contract_id(), pk[0], pk[1], pk[2], pk[3], 5, schedule_id, asset_id,
+            ids[0], ids[1], ids[2], ids[3], old[1][0], old[1][1], old[1][2], old[1][3],
+            next[0], next[1], next[2], next[3], leaf_hash[0], leaf_hash[1], leaf_hash[2], leaf_hash[3],
+            salt[0], salt[1], salt[2], salt[3]
+        ]);
+        c.clear(schedule_id, op, true);
+        c.config.set(6, [0, 0, 0, 0], next);
+        c.config.set(6, [1, 0, 0, 0], leaf_hash);
     }
 }

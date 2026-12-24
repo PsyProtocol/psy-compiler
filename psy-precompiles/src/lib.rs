@@ -4,7 +4,6 @@ pub const DEPOSIT_TREE_CONTRACT_ID: u32 = 2;
 pub const WITHDRAWAL_TREE_CONTRACT_ID: u32 = 3;
 pub const USDT_TOKEN_CONTRACT_ID: u32 = 4;
 pub const FAUCET_CONTRACT_ID: u32 = 5;
-pub const ETH_TOKEN_CONTRACT_ID: u32 = 6;
 
 #[cfg(test)]
 mod test_precompile_loader;
@@ -63,6 +62,28 @@ mod tests {
     }
 
     const GOVERNANCE_USER_ID: u64 = 1_114_112;
+    // Test-only ETH IDs. The real ID is assigned when ETH is deployed.
+    const ETH_ID: u64 = 1671;
+    const ETH_LEAF: [u64; 4] = [91, 92, 93, 94];
+    const LAST_ID: u64 = 0xff_ffff;
+    // Registry word for the user contract that testnet must never use as an asset.
+    const DISABLED_6: u64 = 7;
+
+    fn with_registry(ids: [u64; 4], leaf: [u64; 4]) -> InMemoryStateBackend {
+        let mut state = InMemoryStateBackend::new();
+        state.set_imt(GOVERNANCE_USER_ID, 1, poseidon(&[6, 0, 0, 0, 0]), ids);
+        state.set_imt(GOVERNANCE_USER_ID, 1, poseidon(&[6, 1, 0, 0, 0]), leaf);
+        state
+    }
+
+    /// Testnet at the upgrade height: PSY and USDT only, contract 6 disabled.
+    fn testnet_registry() -> InMemoryStateBackend {
+        with_registry([0, 4, 0, DISABLED_6], [0; 4])
+    }
+
+    fn registry_with_eth(eth_id: u64) -> InMemoryStateBackend {
+        with_registry([0, 4, eth_id + 1, DISABLED_6], ETH_LEAF)
+    }
 
     fn exec_protocol_config(
         state: &InMemoryStateBackend,
@@ -109,6 +130,12 @@ mod tests {
         assert!(err.is_some());
     }
 
+    fn rejected_with(state: &InMemoryStateBackend, cp: u64, method: &str, args: &[u64], message: &str) {
+        let (ok, _, err, _) = exec_protocol_config(state, GOVERNANCE_USER_ID, cp, method, args);
+        assert!(!ok, "unexpected success: {method}({args:?}) at {cp}");
+        assert_eq!(err.as_deref(), Some(message), "{method}({args:?}) at {cp}");
+    }
+
     // Build commitments independently of the contract, using only the VM's Poseidon primitive.
     fn poseidon(words: &[u64]) -> [u64; 4] {
         use psy_vm::dpn::{
@@ -138,6 +165,7 @@ mod tests {
                 2 => "set_asset",
                 3 => "set_route",
                 4 => "set_global_pause",
+                5 => "designate_asset",
                 _ => unreachable!(),
             };
             let preimage = [&[0x50535943, GOVERNANCE_USER_ID, 1][..], &GOVERNANCE_KEY, &[tag, slot], ids, old, new, &SALT].concat();
@@ -152,6 +180,12 @@ mod tests {
             let [authority, status, limit, tail] = new;
             assert_eq!(tail, 0);
             Self::new(slot, 2, &[id], &old, &new, &[authority, status - 1, limit])
+        }
+
+        fn designate(slot: u64, id: u64, leaf: [u64; 4]) -> Self {
+            let old = [0, 4, 0, DISABLED_6, 0, 0, 0, 0];
+            let new = [&[0, 4, id + 1, DISABLED_6][..], &leaf].concat();
+            Self::new(slot, 5, &[id], &old, &new, &leaf)
         }
 
         fn route(slot: u64, id: u64, chain: u64, old_enabled: bool, old: [u64; 8], new_enabled: bool, new: [u64; 8]) -> Self {
@@ -188,7 +222,7 @@ mod tests {
 
     #[test]
     fn protocol_config_independent_slots_cancel_overwrite_reuse_and_height_zero() {
-        let mut state = InMemoryStateBackend::new();
+        let mut state = testnet_registry();
         let first = Change::asset(0, 0, [0; 4], [1, 1, 100, 0]);
         let second = Change::asset(63, 4, [0; 4], [0, 1, 200, 0]);
         rejected(&state, 0, "schedule", &[64, 1, 2, 3, 4, 0]);
@@ -218,7 +252,7 @@ mod tests {
 
     #[test]
     fn protocol_config_binds_salt_params_and_old_storage() {
-        let mut state = InMemoryStateBackend::new();
+        let mut state = testnet_registry();
         let a = Change::asset(2, 4, [0; 4], [1, 1, 100, 0]);
         let b = Change::asset(3, 4, [0; 4], [1, 1, 200, 0]);
         a.schedule(&mut state, 1, 2);
@@ -309,8 +343,8 @@ mod tests {
 
     #[test]
     fn protocol_config_extreme_address_and_disable() {
-        let mut state = InMemoryStateBackend::new();
-        let op = Change::route(0, 15, 255, false, [0; 8], true, MAX_ADDRESS);
+        let mut state = registry_with_eth(LAST_ID);
+        let op = Change::route(0, LAST_ID, 255, false, [0; 8], true, MAX_ADDRESS);
         op.schedule(&mut state, 0, 0);
         for i in 4..7 {
             let mut invalid = op.args.clone();
@@ -318,23 +352,23 @@ mod tests {
             rejected(&state, 0, op.method, &invalid);
         }
         op.execute(&mut state, 0);
-        assert_eq!(config(&mut state, 0, "get_route", &[15, 255]), [0xffff_ffff_ffff, 0xffff_ffff_ffff, 0x1_ffff_ffff, 0xffff_ffff]);
-        rejected(&state, 0, "get_route", &[15, 256]);
-        rejected(&state, 0, "get_asset", &[16]);
-        Change::route(0, 15, 255, true, MAX_ADDRESS, false, [0; 8]).apply(&mut state, 1);
-        assert_eq!(config(&mut state, 1, "get_route", &[15, 255]), [0; 4]);
+        assert_eq!(config(&mut state, 0, "get_route", &[LAST_ID, 255]), [0xffff_ffff_ffff, 0xffff_ffff_ffff, 0x1_ffff_ffff, 0xffff_ffff]);
+        rejected(&state, 0, "get_route", &[LAST_ID, 256]);
+        rejected(&state, 0, "get_asset", &[LAST_ID + 1]);
+        Change::route(0, LAST_ID, 255, true, MAX_ADDRESS, false, [0; 8]).apply(&mut state, 1);
+        assert_eq!(config(&mut state, 1, "get_route", &[LAST_ID, 255]), [0; 4]);
 
         // Native address(0) enabled route must be distinct from unconfigured/disabled [0; 4].
-        Change::route(1, 6, 0, false, [0; 8], true, [0; 8]).apply(&mut state, 2);
-        assert_eq!(config(&mut state, 2, "get_route", &[6, 0]), [0, 0, 1u64 << 32, 0]);
+        Change::route(1, LAST_ID, 0, false, [0; 8], true, [0; 8]).apply(&mut state, 2);
+        assert_eq!(config(&mut state, 2, "get_route", &[LAST_ID, 0]), [0, 0, 1u64 << 32, 0]);
         // Disabling with a non-zero address or invalid enabled flag (> 1) must be rejected.
-        let bad_disable = Change::new(2, 3, &[6, 0], &[0, 0, 1u64 << 32, 0], &[0; 4], &[0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let bad_disable = Change::new(2, 3, &[LAST_ID, 0], &[0, 0, 1u64 << 32, 0], &[0; 4], &[0, 0, 0, 0, 0, 0, 0, 0, 1]);
         bad_disable.schedule(&mut state, 2, 2);
         rejected(&state, 2, bad_disable.method, &bad_disable.args);
         config(&mut state, 2, "cancel", &bad_disable.schedule_args(2)[..5]);
         // Disabling native address(0) cleanly resets to [0; 4].
-        Change::route(1, 6, 0, true, [0; 8], false, [0; 8]).apply(&mut state, 3);
-        assert_eq!(config(&mut state, 3, "get_route", &[6, 0]), [0; 4]);
+        Change::route(1, LAST_ID, 0, true, [0; 8], false, [0; 8]).apply(&mut state, 3);
+        assert_eq!(config(&mut state, 3, "get_route", &[LAST_ID, 0]), [0; 4]);
     }
 
     #[test]
@@ -349,7 +383,9 @@ mod tests {
             methods,
             [
                 "cancel",
+                "designate_asset",
                 "get_asset",
+                "get_asset_registry",
                 "get_global_pause",
                 "get_multisig",
                 "get_route",
@@ -373,7 +409,9 @@ mod tests {
         assert_eq!(get_contract_id_by_name("withdrawal_tree"), Some(3));
         assert_eq!(get_contract_id_by_name("usdt_token"), Some(4));
         assert_eq!(get_contract_id_by_name("faucet"), Some(5));
-        assert_eq!(get_contract_id_by_name("eth_token"), Some(6));
+        assert_eq!(get_contract_id_by_name("eth_token"), None);
+        assert!(get_precompiled_contract_functions(6).is_none());
+        assert!(get_precompiled_contract_function_by_name("eth_token", "withdraw").is_some());
         assert_eq!(get_contract_id_by_name("nonexistent"), None);
 
         // Test function lookup by contract ID
@@ -507,13 +545,13 @@ mod tests {
         const WITHDRAWER_ID: u64 = 42;
         const TOKEN_CID: u64 = 0;
         const USDT_CID: u64 = 4;
-        const ETH_CID: u64 = 6;
+        const ETH_CID: u64 = ETH_ID;
         const PSY_L1_ADDR: [u64; 8] = [0, 0, 0, 1, 2, 3, 4, 5];
         const USDT_L1_ADDR: [u64; 8] = [0, 0, 0, 6, 7, 8, 9, 10];
         const NATIVE_ETH_ADDR: [u64; 8] = [0; 8];
         const RECIPIENT: [u64; 8] = [0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
 
-        let mut state = InMemoryStateBackend::new();
+        let mut state = registry_with_eth(ETH_ID);
         const SENTINEL_SLOT_1: u64 = 999;
         for (id, address) in [(TOKEN_CID, PSY_L1_ADDR), (USDT_CID, USDT_L1_ADDR), (ETH_CID, NATIVE_ETH_ADDR)] {
             state.set_slot(WITHDRAWER_ID, id, 0, 500);
@@ -586,7 +624,7 @@ mod tests {
         const USDT_ADDR: [u64; 8] = [0, 0, 0, 6, 7, 8, 9, 10];
         const RECIPIENT: [u64; 8] = [0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
 
-        let mut state = InMemoryStateBackend::new();
+        let mut state = testnet_registry();
         state.set_slot(WITHDRAWER_ID, TOKEN_CID, 0, 10_000);
         state.set_slot(WITHDRAWER_ID, USDT_CID, 0, 10_000);
 
@@ -664,7 +702,7 @@ mod tests {
         const DEPOSIT_CID: u64 = 2;
         const TOKEN_CID: u64 = 0;
         const USDT_CID: u64 = 4;
-        const ETH_CID: u64 = 6;
+        const ETH_CID: u64 = ETH_ID;
 
         let make_ctx = |user_id: u64, contract_id: u64| ExecutionContext {
             user_id,
@@ -1056,13 +1094,13 @@ mod tests {
         const WITHDRAWER_ID: u64 = 88;
         const TOKEN_CID: u64 = 0;
         const USDT_CID: u64 = 4;
-        const ETH_CID: u64 = 6;
+        const ETH_CID: u64 = ETH_ID;
         const PSY_ADDR: [u64; 8] = [0, 0, 0, 1, 2, 3, 4, 5];
         const USDT_ADDR: [u64; 8] = [0, 0, 0, 6, 7, 8, 9, 10];
         const NATIVE_ETH: [u64; 8] = [0; 8];
         const RECIPIENT: [u64; 8] = [0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
 
-        let mut state = InMemoryStateBackend::new();
+        let mut state = registry_with_eth(ETH_ID);
         for (cid, addr) in [(TOKEN_CID, PSY_ADDR), (USDT_CID, USDT_ADDR), (ETH_CID, NATIVE_ETH)] {
             state.set_slot(WITHDRAWER_ID, cid, 0, 10_000);
             Change::asset(0, cid, [0; 4], [1, 1, 1_000, 0]).apply(&mut state, 1);
@@ -1156,7 +1194,7 @@ mod tests {
         let l1_token: [u64; 8] = [0, 0, 0, 0x0000_0001, 0x0203_0405, 0x0607_0809, 0x0a0b_0c0d, 0x0e0f_1011];
         let recipient: [u64; 8] = [0, 0, 0, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0001];
 
-        let mut state = InMemoryStateBackend::new();
+        let mut state = testnet_registry();
         let zero4 = [0u64; 4];
         let zero8 = [0u64; 8];
         let enable_asset = Change::asset(0, TOKEN_CID, zero4, [0, 1, MAX_FELT, 0]);
@@ -1268,8 +1306,13 @@ mod tests {
     }
 
     #[test]
-    fn eth_token_id_6_native_zero_route_withdrawal_and_immediate_cross_token_withdraw() {
-        const ETH_CID: u64 = 6;
+    fn eth_token_native_zero_route_withdrawal_works_at_any_registered_id() {
+        for eth_id in [16, 255, 256, 1671, LAST_ID] {
+            check_eth_withdrawal(eth_id);
+        }
+    }
+
+    fn check_eth_withdrawal(eth_id: u64) {
         const TOKEN_CID: u64 = 0;
         const WITHDRAWAL_TREE_CID: u64 = 3;
         const USER_ID: u64 = 99;
@@ -1277,20 +1320,20 @@ mod tests {
         const BSC_CHAIN_IDX: u64 = 1;
         const BASE_CHAIN_IDX: u64 = 2;
 
-        let mut state = InMemoryStateBackend::new();
+        let mut state = registry_with_eth(eth_id);
         let zero4 = [0u64; 4];
         let zero8 = [0u64; 8];
         let psy_l1: [u64; 8] = [0, 0, 0, 0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444, 0x5555_5555];
         let recipient: [u64; 8] = [0, 0, 0, 0xaaaa_bbbb, 0xcccc_dddd, 0xeeee_ffff, 0x1234_5678, 0x9abc_def0];
 
         Change::asset(0, TOKEN_CID, zero4, [0, 1, 10_000_000_000_000, 0]).apply(&mut state, 1);
-        Change::asset(1, ETH_CID, zero4, [0, 1, 10_000_000_000_000, 0]).apply(&mut state, 1);
+        Change::asset(1, eth_id, zero4, [0, 1, 10_000_000_000_000, 0]).apply(&mut state, 1);
         Change::route(2, TOKEN_CID, ETHEREUM_CHAIN_IDX, false, zero8, true, psy_l1).apply(&mut state, 1);
-        Change::route(3, ETH_CID, ETHEREUM_CHAIN_IDX, false, zero8, true, zero8).apply(&mut state, 1);
-        Change::route(4, ETH_CID, BASE_CHAIN_IDX, false, zero8, true, zero8).apply(&mut state, 1);
+        Change::route(3, eth_id, ETHEREUM_CHAIN_IDX, false, zero8, true, zero8).apply(&mut state, 1);
+        Change::route(4, eth_id, BASE_CHAIN_IDX, false, zero8, true, zero8).apply(&mut state, 1);
 
         // Seed ETH and PSY balances for USER_ID
-        state.set_slot(USER_ID, ETH_CID, 0, 5_000_000_000); // 5.0 ETH (9-dec L2 units)
+        state.set_slot(USER_ID, eth_id, 0, 5_000_000_000); // 5.0 ETH (9-dec L2 units)
         state.set_slot(USER_ID, TOKEN_CID, 0, 5_000_000_000);
 
         let eth_withdraw = get_precompiled_contract_function_by_name("eth_token", "withdraw").unwrap();
@@ -1316,7 +1359,7 @@ mod tests {
         bsc_inputs.extend_from_slice(&recipient);
         bsc_inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
         let mut vm = VmExecutor::new(state.clone());
-        let res = vm.execute(eth_withdraw, &make_ctx(USER_ID, ETH_CID, 5), &bsc_inputs).unwrap();
+        let res = vm.execute(eth_withdraw, &make_ctx(USER_ID, eth_id, 5), &bsc_inputs).unwrap();
         assert!(!res.success);
         assert_eq!(res.failure.unwrap().message, "destination chain is not enabled for this token");
 
@@ -1329,19 +1372,19 @@ mod tests {
         base_inputs.extend_from_slice(&recipient);
         base_inputs.extend_from_slice(&nonce_be);
         let mut vm = VmExecutor::new(state.clone());
-        let res = vm.execute(eth_withdraw, &make_ctx(USER_ID, ETH_CID, 5), &base_inputs).unwrap();
+        let res = vm.execute(eth_withdraw, &make_ctx(USER_ID, eth_id, 5), &base_inputs).unwrap();
         assert!(res.success, "ETH withdraw to Base failed: {:?}", res.failure);
         state = vm.apply_writes_to_state();
-        assert_eq!(state.get_contract_slot(USER_ID, ETH_CID, 0).unwrap(), 3_750_000_000);
+        assert_eq!(state.get_contract_slot(USER_ID, eth_id, 0).unwrap(), 3_750_000_000);
 
-        let mut append_inputs = vec![USER_ID, ETH_CID, BASE_CHAIN_IDX];
+        let mut append_inputs = vec![USER_ID, eth_id, BASE_CHAIN_IDX];
         append_inputs.extend_from_slice(&zero8);
         append_inputs.extend_from_slice(&amount_be);
         append_inputs.extend_from_slice(&recipient);
         append_inputs.extend_from_slice(&nonce_be);
         let mut wt_vm = VmExecutor::new(state.clone());
         let wt_res = wt_vm.execute(append_withdrawal, &make_ctx(GOVERNANCE_USER_ID, WITHDRAWAL_TREE_CID, 5), &append_inputs).unwrap();
-        assert!(wt_res.success, "withdrawal_tree::append_withdrawal for ETH ID 6 failed: {:?}", wt_res.failure);
+        assert!(wt_res.success, "withdrawal_tree::append_withdrawal for ETH ID {eth_id} failed: {:?}", wt_res.failure);
 
         // 3) Immediate PSY withdrawal at the same checkpoint succeeds without cooldown.
         let mut psy_inputs = vec![ETHEREUM_CHAIN_IDX];
@@ -1706,7 +1749,7 @@ mod tests {
         for (contract, cid) in [
             ("token", TOKEN_CONTRACT_ID as u64),
             ("usdt_token", USDT_TOKEN_CONTRACT_ID as u64),
-            ("eth_token", ETH_TOKEN_CONTRACT_ID as u64),
+            ("eth_token", ETH_ID),
         ] {
             let mut state = InMemoryStateBackend::new();
             state.set_slot(SENDER, cid, 0, 100);
@@ -1895,7 +1938,7 @@ mod tests {
         for (contract, cid) in [
             ("token", TOKEN_CONTRACT_ID as u64),
             ("usdt_token", USDT_TOKEN_CONTRACT_ID as u64),
-            ("eth_token", ETH_TOKEN_CONTRACT_ID as u64),
+            ("eth_token", ETH_ID),
         ] {
             let mut pt_state = base_state.clone();
             pt_state.set_slot(USER_ID, cid, 0, 50);
@@ -2116,6 +2159,173 @@ mod tests {
     }
 
     #[test]
+    fn designate_asset_is_one_time_and_never_enables_a_disabled_id() {
+        let governance = |state: &mut InMemoryStateBackend, change: &Change| change.schedule(state, 1, 5);
+        let base = testnet_registry();
+        for (id, leaf, message) in [
+            (0, ETH_LEAF, "asset id is reserved or disabled"),
+            (4, ETH_LEAF, "asset id is reserved or disabled"),
+            (6, ETH_LEAF, "asset id is reserved or disabled"),
+            (LAST_ID + 1, ETH_LEAF, "asset id out of range"),
+            (ETH_ID, [0; 4], "empty contract leaf hash"),
+        ] {
+            let mut state = base.clone();
+            let change = Change::designate(0, id, leaf);
+            governance(&mut state, &change);
+            rejected_with(&state, 5, change.method, &change.args, message);
+        }
+
+        for eth_id in [16, 255, 256, ETH_ID, LAST_ID] {
+            let mut state = base.clone();
+            assert_eq!(config(&mut state, 1, "get_asset_registry", &[]), [0, 4, 0, DISABLED_6, 0, 0, 0, 0]);
+            rejected_with(&state, 1, "get_asset", &[eth_id], "asset is not registered");
+            let change = Change::designate(0, eth_id, ETH_LEAF);
+            rejected_with(&state, 1, change.method, &change.args, "schedule mismatch");
+            governance(&mut state, &change);
+            rejected_with(&state, 4, change.method, &change.args, "schedule not due");
+            assert!(!exec_protocol_config(&state, 42, 5, change.method, &change.args).0);
+            for i in 1..change.args.len() {
+                let mut wrong = change.args.clone();
+                wrong[i] ^= 1;
+                rejected(&state, 5, change.method, &wrong);
+            }
+            change.execute(&mut state, 5);
+            let registered = [&[0, 4, eth_id + 1, DISABLED_6][..], &ETH_LEAF].concat();
+            assert_eq!(config(&mut state, 5, "get_asset_registry", &[]), registered);
+
+            // Neither the same nor another ID can be designated again.
+            for id in [eth_id, eth_id - 1] {
+                let ids = [0, 4, eth_id + 1, DISABLED_6];
+                let again = Change::new(1, 5, &[id], &[ids, ETH_LEAF].concat(), &[[0, 4, id + 1, DISABLED_6], ETH_LEAF].concat(), &ETH_LEAF);
+                let mut state = state.clone();
+                again.schedule(&mut state, 5, 5);
+                rejected_with(&state, 5, again.method, &again.args, "asset already designated");
+            }
+
+            // Contract 6 and other unregistered contracts get no asset or route, before or after.
+            for state in [&base, &state] {
+                for id in [6, 5, eth_id - 1, LAST_ID + 1] {
+                    let message = if id > LAST_ID { "asset id out of range" } else { "asset is not registered" };
+                    rejected_with(state, 5, "get_asset", &[id], message);
+                    rejected_with(state, 5, "get_route", &[id, 0], message);
+                    for change in [Change::asset(2, id, [0; 4], [1, 1, 100, 0]), Change::route(2, id, 0, false, [0; 8], true, [0; 8])] {
+                        let mut state = state.clone();
+                        change.schedule(&mut state, 5, 5);
+                        rejected_with(&state, 5, change.method, &change.args, message);
+                    }
+                }
+            }
+            Change::asset(2, eth_id, [0; 4], [1, 2, 100, 0]).apply(&mut state, 5);
+            Change::route(2, eth_id, 0, false, [0; 8], true, [0; 8]).apply(&mut state, 5);
+            assert_eq!(config(&mut state, 5, "get_asset", &[eth_id]), [1, 2, 100, 0]);
+            assert_eq!(config(&mut state, 5, "get_route", &[eth_id, 0]), [0, 0, 1 << 32, 0]);
+        }
+    }
+
+    #[test]
+    fn asset_operations_fail_closed_on_missing_or_invalid_registry() {
+        let asset = Change::asset(0, 0, [0; 4], [1, 1, 100, 0]);
+        let route = Change::route(1, 0, 0, false, [0; 8], true, [0; 8]);
+        let designate = Change::designate(2, ETH_ID, ETH_LEAF);
+        let too_large = LAST_ID + 2;
+        let mut invalid = vec![InMemoryStateBackend::new()];
+        for ids in [
+            [4, 4, 0, 0],
+            [0, 4, 1, 0],
+            [0, 4, 5, 0],
+            [0, 4, 0, 1],
+            [0, 4, 0, 5],
+            [0, 4, 7, 7],
+            [LAST_ID + 1, 4, 0, 0],
+            [0, LAST_ID + 1, 0, 0],
+            [0, 4, too_large, 0],
+            [0, 4, 0, too_large],
+        ] {
+            invalid.push(with_registry(ids, [0; 4]));
+        }
+        for mut state in invalid {
+            for change in [&asset, &route, &designate] {
+                change.schedule(&mut state, 0, 0);
+                rejected_with(&state, 0, change.method, &change.args, "invalid asset registry");
+            }
+            rejected_with(&state, 0, "get_asset", &[0], "invalid asset registry");
+            rejected_with(&state, 0, "get_route", &[0, 0], "invalid asset registry");
+            rejected_with(&state, 0, "get_asset_registry", &[], "invalid asset registry");
+        }
+
+        // A new chain may preinstall ETH as contract 6 or leave it out.
+        let mut preinstalled = with_registry([0, 4, 7, 0], ETH_LEAF);
+        Change::asset(0, 6, [0; 4], [1, 1, 100, 0]).apply(&mut preinstalled, 0);
+        let without_eth = with_registry([0, 4, 0, 0], [0; 4]);
+        rejected_with(&without_eth, 0, "get_asset", &[6], "asset is not registered");
+    }
+
+    #[test]
+    fn withdrawal_tree_appends_only_registered_and_configured_assets() {
+        const SENDER: u64 = 42;
+        let recipient = [0u64, 0, 0, 1, 2, 3, 4, 5];
+        let amount = [0u64, 0, 0, 0, 0, 0, 0, 9];
+        let nonce = [0u64, 0, 0, 0, 0, 0, 0, 1];
+        let context = make_exec_ctx(999, WITHDRAWAL_TREE_CONTRACT_ID as u64, 2, [0; 4]);
+
+        // Any deployer can write a record with this exact format in their own contract.
+        let forge_record = |state: &mut InMemoryStateBackend, id: u64| {
+            let leaf = poseidon(&[&[SENDER][..], &recipient, &[0; 8], &amount, &nonce, &[0, id]].concat());
+            let key = poseidon(&nonce);
+            state.set_imt(SENDER, id, poseidon(&[&[6][..], &key].concat()), leaf);
+        };
+        let append_all = |state: &InMemoryStateBackend, id: u64| -> [Option<String>; 3] {
+            [("append_withdrawal", 0), ("batch_append_withdrawals_2", 2), ("batch_append_withdrawals_5", 5)].map(|(method, cap)| {
+                let mut inputs = Vec::new();
+                if cap == 0 {
+                    inputs.extend([SENDER, id, 0]);
+                    for words in [[0; 8], amount, recipient, nonce] { inputs.extend(words); }
+                } else {
+                    inputs.push(1);
+                    for value in [SENDER, id, 0] {
+                        inputs.push(value);
+                        inputs.extend(vec![0; cap - 1]);
+                    }
+                    for words in [[0; 8], amount, recipient, nonce] {
+                        inputs.extend(words);
+                        inputs.extend(vec![0; 8 * (cap - 1)]);
+                    }
+                }
+                exec_precompile(state, "withdrawal_tree", method, &context, &inputs).0.failure.map(|f| f.message)
+            })
+        };
+        let error = |message: &str| [(); 3].map(|_| Some(message.to_string()));
+
+        let mut state = testnet_registry();
+        for id in [6, ETH_ID, LAST_ID + 1] {
+            forge_record(&mut state, id);
+        }
+        // Even an asset record for contract 6 does not help: the registry decides.
+        state.set_imt(GOVERNANCE_USER_ID, 1, poseidon(&[2, 6, 0, 0, 0]), [1, 1, 100, 0]);
+        assert_eq!(append_all(&state, 6), error("asset is not registered"));
+        assert_eq!(append_all(&state, ETH_ID), error("asset is not registered"));
+        assert_eq!(append_all(&state, LAST_ID + 1), error("asset id out of range"));
+
+        Change::designate(0, ETH_ID, ETH_LEAF).apply(&mut state, 2);
+        assert_eq!(append_all(&state, ETH_ID), error("asset is not configured"));
+        Change::asset(0, ETH_ID, [0; 4], [1, 2, 100, 0]).apply(&mut state, 2);
+        assert_eq!(append_all(&state, ETH_ID), [None, None, None], "a paused asset must still append burned withdrawals");
+        Change::asset(0, ETH_ID, [1, 2, 100, 0], [1, 1, 100, 0]).apply(&mut state, 2);
+        assert_eq!(append_all(&state, ETH_ID), [None, None, None]);
+        assert_eq!(append_all(&state, 6), error("asset is not registered"));
+    }
+
+    #[test]
+    fn eth_token_artifact_is_an_ordinary_deploy_package() {
+        let (artifact, abi) = compile_contract_artifact_and_abi("eth_token");
+        let package: psy_interpreter::CompilationArtifact = serde_json::from_value(artifact).unwrap();
+        assert_eq!(package.state_tree_height, 32);
+        assert_eq!(package.abi.contract.name, "ETHTokenContract");
+        assert_eq!(serde_json::to_value(&package.abi).unwrap(), abi);
+        assert_eq!(package.circuit_definitions.len(), 9);
+    }
+
+    #[test]
     fn withdrawal_tree_batch_append_matches_sequential_and_rejects_invalid_inputs() {
         const WITHDRAWAL_CID: u64 = WITHDRAWAL_TREE_CONTRACT_ID as u64;
         const USER_ID: u64 = 42;
@@ -2132,11 +2342,11 @@ mod tests {
             nonce: [u64; 8],
         }
 
-        let mut state = InMemoryStateBackend::new();
+        let mut state = registry_with_eth(ETH_ID);
         for (slot, cid, addr) in [
             (0u64, TOKEN_CONTRACT_ID as u64, TOKEN_ADDR),
             (1u64, USDT_TOKEN_CONTRACT_ID as u64, TOKEN_ADDR),
-            (2u64, ETH_TOKEN_CONTRACT_ID as u64, [0u64; 8]),
+            (2u64, ETH_ID, [0u64; 8]),
         ] {
             state.set_slot(USER_ID, cid, 0, 1_000);
             Change::asset(slot, cid, [0; 4], [1, 1, 500, 0]).apply(&mut state, 1);
@@ -2147,16 +2357,16 @@ mod tests {
         let records = [
             WithdrawalRec { sender: USER_ID, token_cid: 0, chain: 0, token_addr: TOKEN_ADDR, amount: [0, 0, 0, 0, 0, 0, 0, 11], recipient: RECIPIENT, nonce: [0, 0, 0, 0, 0, 0, 0, 1] },
             WithdrawalRec { sender: USER_ID, token_cid: 4, chain: 2, token_addr: TOKEN_ADDR, amount: [0, 0, 0, 0, 0, 0, 0, 12], recipient: RECIPIENT, nonce: [0, 0, 0, 0, 0, 0, 0, 2] },
-            WithdrawalRec { sender: USER_ID, token_cid: 6, chain: 0, token_addr: [0; 8], amount: [0, 0, 0, 0, 0, 0, 0, 13], recipient: RECIPIENT, nonce: [0, 0, 0, 0, 0, 0, 0, 3] },
+            WithdrawalRec { sender: USER_ID, token_cid: ETH_ID, chain: 0, token_addr: [0; 8], amount: [0, 0, 0, 0, 0, 0, 0, 13], recipient: RECIPIENT, nonce: [0, 0, 0, 0, 0, 0, 0, 3] },
             WithdrawalRec { sender: USER_ID, token_cid: 0, chain: 2, token_addr: TOKEN_ADDR, amount: [0, 0, 0, 0, 0, 0, 0, 14], recipient: RECIPIENT, nonce: [0, 0, 0, 0, 0, 0, 0, 4] },
-            WithdrawalRec { sender: USER_ID, token_cid: 6, chain: 2, token_addr: [0; 8], amount: [0, 0, 0, 0, 0, 0, 0, 15], recipient: RECIPIENT, nonce: [0, 0, 0, 0, 0, 0, 0, 5] },
+            WithdrawalRec { sender: USER_ID, token_cid: ETH_ID, chain: 2, token_addr: [0; 8], amount: [0, 0, 0, 0, 0, 0, 0, 15], recipient: RECIPIENT, nonce: [0, 0, 0, 0, 0, 0, 0, 5] },
         ];
 
         for rec in &records {
             let contract = match rec.token_cid {
                 0 => "token",
                 4 => "usdt_token",
-                6 => "eth_token",
+                ETH_ID => "eth_token",
                 _ => unreachable!(),
             };
             let mut inputs = vec![rec.chain];
@@ -2228,7 +2438,7 @@ mod tests {
         let bad_token = WithdrawalRec { sender: USER_ID, token_cid: 5, chain: 0, token_addr: TOKEN_ADDR, amount: [0, 0, 0, 0, 0, 0, 0, 11], recipient: RECIPIENT, nonce: [0, 0, 0, 0, 0, 0, 0, 1] };
         let (b2_bad_token, _) = exec_precompile(&state, "withdrawal_tree", "batch_append_withdrawals_2", &wt_ctx, &pack_batch(2, &[&bad_token]));
         assert!(!b2_bad_token.success);
-        assert_eq!(b2_bad_token.failure.unwrap().message, "unsupported withdrawal token contract");
+        assert_eq!(b2_bad_token.failure.unwrap().message, "asset is not registered");
 
         let (b2_one, after_b2_one) = exec_precompile(&state, "withdrawal_tree", "batch_append_withdrawals_2", &wt_ctx, &pack_batch(2, &[&records[0]]));
         assert!(b2_one.success, "batch_append_withdrawals_2(1) failed: {:?}", b2_one.failure);

@@ -34,7 +34,9 @@
         "set_multisig",
         "set_asset",
         "set_route",
-        "set_global_pause"
+        "set_global_pause",
+        "get_asset_registry",
+        "designate_asset"
       ]
     },
     {
