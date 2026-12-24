@@ -49,12 +49,33 @@ impl FileResolver {
     }
 
     pub fn resolve_file(&self, file_path: PathBuf) -> std::io::Result<FileId> {
-        let file_path = normalize_resolved_path(&file_path);
+        self.resolve_file_in(file_path.parent().unwrap_or(Path::new(".")), &file_path)
+    }
+
+    pub fn resolve_file_in(&self, root: &Path, file_path: &Path) -> std::io::Result<FileId> {
+        // Resolve module links before looking up a cached file ID. A module
+        // must stay under the directory containing its declaration.
+        #[cfg(not(miri))]
+        let resolved = file_path.canonicalize();
+        #[cfg(not(miri))]
+        if let Ok(path) = &resolved {
+            let parent = if root.as_os_str().is_empty() { Path::new(".") } else { root };
+            if !path.starts_with(parent.canonicalize()?) {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "module escapes its source directory"));
+            }
+        }
+        #[cfg(not(miri))]
+        let file_path = resolved.as_ref().cloned().unwrap_or_else(|_| normalize_path(&file_path));
+        #[cfg(miri)]
+        let file_path = normalize_path(file_path);
         let mut state = self.state.write().expect("file resolver lock poisoned");
         if let Some(&file_id) = state.file_ids.get(&file_path) {
             return Ok(file_id);
         }
 
+        // A missing virtual file must not fall through to an unchecked disk read.
+        #[cfg(not(miri))]
+        let file_path = resolved?;
         let content = Arc::<str>::from(std::fs::read_to_string(&file_path)?);
         let file_id = FileId(state.file_contents.len());
         state.file_contents.push(content);
@@ -250,6 +271,30 @@ mod resolver_edge_tests {
         assert_eq!(resolver.resolve_content_arc(&file_id).as_deref(), Some("body"));
         assert_eq!(resolver.resolve_path_content(Path::new("default_probe.psy")).as_deref(), Some("body"));
         assert_eq!(resolver.resolve_id(Path::new("default_probe.psy")), Some(file_id));
+    }
+
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn rejects_module_symlink_outside_source_directory() {
+        let root = std::env::temp_dir().join(format!("psy-module-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let src = root.join("src");
+        std::fs::create_dir(&src).unwrap();
+        let outside = root.join("outside.psy");
+        std::fs::write(&outside, "fn main() {}").unwrap();
+        let module = src.join("module.psy");
+        std::os::unix::fs::symlink(&outside, &module).unwrap();
+        let resolver = FileResolver::new();
+        resolver.resolve_file(outside.clone()).unwrap();
+        assert_eq!(resolver.resolve_file(module.clone()).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        let alias = src.join("nested");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        assert_eq!(resolver.resolve_file_in(&src, &alias.join("outside.psy")).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        std::fs::remove_file(alias).unwrap();
+        std::fs::remove_file(module).unwrap();
+        std::fs::remove_file(outside).unwrap();
+        std::fs::remove_dir(src).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

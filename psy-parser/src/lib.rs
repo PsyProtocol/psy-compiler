@@ -67,12 +67,12 @@ impl<'a, 'b, F: ContextFelt + From<u32>, C: DPNContext<F>> Parser<'a, 'b, F, C> 
         Ok(())
     }
 
-    fn parse_module(program: &mut Program<F>, ctx: &mut C, current_path: &PathBuf, location: Location, visibility: Visibility) -> Result<ModuleNode> {
+    fn parse_module(program: &mut Program<F>, ctx: &mut C, root: &Path, current_path: &PathBuf, location: Location, visibility: Visibility) -> Result<ModuleNode> {
         let module_name = resolve_module_name(program, current_path);
         if !is_valid_module_name(&program.interner[module_name].0) {
             return Err(Error::InvalidModuleName);
         }
-        let file_id = program.file_resolver.resolve_file(current_path.clone())?;
+        let file_id = program.file_resolver.resolve_file_in(root, current_path)?;
 
         // Keep the source alive independently so parsing can mutably borrow the
         // rest of the program.
@@ -100,6 +100,7 @@ impl<'a, 'b, F: ContextFelt + From<u32>, C: DPNContext<F>> Parser<'a, 'b, F, C> 
     //     std/
     //         prelude
     fn parse_inner(program: &mut Program<F>, ctx: &mut C, root_module_path: PathBuf) -> Result<ModuleId> {
+        let source_dir = root_module_path.parent().ok_or(Error::InvalidModuleName)?;
         let mut module_stack = vec![(
             false,
             root_module_path.clone(),
@@ -118,7 +119,7 @@ impl<'a, 'b, F: ContextFelt + From<u32>, C: DPNContext<F>> Parser<'a, 'b, F, C> 
             let module_id = program.modules.next_idx();
             entry_module_id.get_or_insert(module_id);
             let module: ModuleNode = if !is_inline {
-                Self::parse_module(program, ctx, &current_path, location, visibility)?
+                Self::parse_module(program, ctx, source_dir, &current_path, location, visibility)?
             } else {
                 inline_modules.remove(&current_path).expect("Inline module not found")
             };
@@ -416,6 +417,7 @@ mod tests {
         let result = Parser::parse_module(
             &mut program,
             &mut ctx,
+            path.parent().unwrap(),
             &path,
             psy_ast::Location::new(file_id, 0, 0),
             psy_ast::Visibility::Public,
@@ -435,6 +437,7 @@ mod tests {
         Parser::parse_module(
             &mut program,
             &mut ctx,
+            path.parent().unwrap(),
             &path,
             psy_ast::Location::new(file_id, 0, 0),
             psy_ast::Visibility::Public,
@@ -452,6 +455,7 @@ mod tests {
         let error = Parser::parse_module(
             &mut program,
             &mut ctx,
+            path.parent().unwrap(),
             &path,
             psy_ast::Location::new(file_id, 0, 0),
             psy_ast::Visibility::Public,
@@ -486,7 +490,7 @@ mod parse_edge_tests {
         let mut program = Program::new();
         let file_id = program.file_resolver.add_file(path.clone(), src);
         let mut ctx = QExecContext::new();
-        Parser::parse_module(&mut program, &mut ctx, &path, psy_ast::Location::new(file_id, 0, 0), Visibility::Public)
+        Parser::parse_module(&mut program, &mut ctx, path.parent().unwrap(), &path, psy_ast::Location::new(file_id, 0, 0), Visibility::Public)
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
