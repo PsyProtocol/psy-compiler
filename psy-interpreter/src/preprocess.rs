@@ -2928,18 +2928,37 @@ impl<'a, F: Clone + From<u32> + ContextFelt + 'static, C> AstVisitor<F, C> for S
         let is_layout_root = (has_contract_attr || has_storage_attr || has_storage_derive || derives_storage_ref) && !s.is_generated;
         if is_layout_root {
             for field in s.fields.values() {
-                let (ident, count) = match &field.ty {
-                    UncheckedType::Basic(ident) => (ident, 0),
-                    UncheckedType::Generic(ident, params, _) => (ident, params.len()),
+                // Validate source fields before any accessor or storage impl is generated.
+                let (ident, params) = match &field.ty {
+                    UncheckedType::Basic(ident) => (ident, &[][..]),
+                    UncheckedType::Generic(ident, params, _) => (ident, params.as_slice()),
                     _ => continue,
                 };
                 let name = ctx.ident(ident.id);
-                if matches!(name.0.as_str(), "Map" | "NamespacedMap") && count != 3 {
+                let expected = match name.0.as_str() {
+                    "Map" | "NamespacedMap" => 3,
+                    "StorageRef" => 1,
+                    "ArrayRef" => 2,
+                    _ => continue,
+                };
+                if params.len() != expected {
                     return Err(psy_sema::Error::InvalidGenericArguments {
                         location: ident.location,
-                        expected: format!("3 generic parameters for {}", name),
-                        found: count.to_string(),
+                        expected: format!("{} generic parameter{} for {}", expected, if expected == 1 { "" } else { "s" }, name),
+                        found: params.len().to_string(),
                     });
+                }
+                if name.0.as_str() == "ArrayRef" {
+                    if !matches!(&params[1], UncheckedType::Const(size, _) if size.as_u64().is_some()) {
+                        return Err(psy_sema::Error::InvalidGenericArguments {
+                            location: params[1].location(),
+                            expected: "a numeric constant for the ArrayRef length".into(),
+                            found: match &params[1] {
+                                UncheckedType::Const(value, _) => value.to_string(),
+                                _ => "a type argument".into(),
+                            },
+                        });
+                    }
                 }
             }
         }
@@ -3434,6 +3453,37 @@ mod tests {
             .or_else(|| error.downcast_ref::<&str>().copied())
             .unwrap_or("<non-string panic>");
         assert!(text.contains(message), "panic {text:?} did not contain {message:?}");
+    }
+
+    #[test]
+    fn storage_fields_reject_invalid_ref_arguments_before_codegen() {
+        let mut program = Program::<SymFeltRef>::new();
+        let mut ctx = TestCtx::new(&mut program);
+        let mut processor = StorageProcessor::new();
+        let felt = ty_basic(&mut ctx, "Felt");
+        let size = ty_const(&mut ctx, 4);
+        let flag = UncheckedType::Const(ConstValue::Bool(true), loc());
+        for (ty, found) in [
+            (ty_basic(&mut ctx, "StorageRef"), "0"),
+            (ty_generic(&mut ctx, "StorageRef", vec![felt.clone(), felt.clone()]), "2"),
+            (ty_basic(&mut ctx, "ArrayRef"), "0"),
+            (ty_generic(&mut ctx, "ArrayRef", vec![felt.clone()]), "1"),
+            (ty_generic(&mut ctx, "ArrayRef", vec![felt.clone(), size.clone(), size]), "3"),
+            (ty_generic(&mut ctx, "ArrayRef", vec![felt.clone(), felt.clone()]), "a type argument"),
+            (ty_generic(&mut ctx, "ArrayRef", vec![felt, flag]), "true"),
+        ] {
+            for attribute in [
+                attr(&mut ctx, "storage", &[]),
+                attr(&mut ctx, "contract", &[]),
+                derive_attr(&mut ctx, "Storage"),
+                derive_attr(&mut ctx, "StorageRef"),
+            ] {
+                let node = strukt(&mut ctx, "Bad", vec![("x", ty.clone())], vec![attribute]);
+                let id = ctx.alloc_definition(DefinitionNode::Struct(node));
+                let err = processor.visit_struct(id, &mut ctx).unwrap_err();
+                assert!(matches!(err, psy_sema::Error::InvalidGenericArguments { found: actual, .. } if actual == found));
+            }
+        }
     }
 
     #[test]
