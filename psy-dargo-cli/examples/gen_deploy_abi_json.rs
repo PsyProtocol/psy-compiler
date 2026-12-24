@@ -5,7 +5,7 @@
 /// `<output_dir>/<ContractName>.json` (preserving ABI struct field order), and
 /// atomically updates `compiler_artifact` and `precompiles` inside `--circuits-path`
 /// (defaulting to `<output_dir>/../circuits.json`) while preserving `signatures`,
-/// `privacy`, and `networks` byte-for-byte in exact key order.
+/// `privacy`, and `networks` values. Object keys follow psy-node lexical order.
 ///
 /// Usage:
 ///   cargo run --release --package dargo --example gen_deploy_abi_json -- \
@@ -446,64 +446,38 @@ fn extract_top_level_raw_entries(raw: &str) -> anyhow::Result<Vec<(String, &str)
     Ok(entries)
 }
 
-fn indent_pretty_value<T: Serialize + ?Sized>(value: &T) -> anyhow::Result<String> {
-    let pretty = serde_json::to_string_pretty(value)?;
-    Ok(pretty.replace('\n', "\n  "))
-}
-
-fn require_object_slice<'a>(
-    root_obj: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    slice: Option<&'a str>,
-) -> anyhow::Result<&'a str> {
-    let value = root_obj
-        .get(key)
-        .with_context(|| format!("circuits.json is missing required key `{key}`"))?;
-    if !value.is_object() {
-        bail!("circuits.json key `{key}` must be a JSON object");
-    }
-    slice.with_context(|| format!("circuits.json is missing raw slice for `{key}`"))
-}
-
 fn update_circuits_manifest_str(
     existing_raw: &str,
     compiler_artifact: &CompilerArtifact,
     precompiles: &[ManifestPrecompile],
 ) -> anyhow::Result<String> {
-    let parsed: serde_json::Value = serde_json::from_str(existing_raw)
+    let mut parsed: serde_json::Value = serde_json::from_str(existing_raw)
         .context("Failed to parse existing circuits.json")?;
     let root_obj = parsed
-        .as_object()
+        .as_object_mut()
         .context("circuits.json root must be a JSON object")?;
 
-    let entries = extract_top_level_raw_entries(existing_raw)?;
-    let mut signatures_raw: Option<&str> = None;
-    let mut privacy_raw: Option<&str> = None;
-    let mut networks_raw: Option<&str> = None;
-
-    for (key, raw_value) in entries {
+    // Parsing into Value alone would silently accept duplicate top-level keys.
+    for (key, _) in extract_top_level_raw_entries(existing_raw)? {
         if !ALLOWED_CIRCUITS_KEYS.contains(&key.as_str()) {
             bail!("Unexpected top-level key `{key}` in circuits.json");
         }
-        match key.as_str() {
-            "signatures" => signatures_raw = Some(raw_value),
-            "privacy" => privacy_raw = Some(raw_value),
-            "networks" => networks_raw = Some(raw_value),
-            "compiler_artifact" | "precompiles" => {}
-            _ => unreachable!(),
+    }
+    for key in ["signatures", "privacy", "networks"] {
+        let value = root_obj.get(key)
+            .with_context(|| format!("circuits.json is missing required key `{key}`"))?;
+        if !value.is_object() {
+            bail!("circuits.json key `{key}` must be a JSON object");
         }
     }
 
-    let signatures_raw = require_object_slice(root_obj, "signatures", signatures_raw)?;
-    let privacy_raw = require_object_slice(root_obj, "privacy", privacy_raw)?;
-    let networks_raw = require_object_slice(root_obj, "networks", networks_raw)?;
-
-    let compiler_artifact_json = indent_pretty_value(compiler_artifact)?;
-    let precompiles_json = indent_pretty_value(precompiles)?;
-
-    Ok(format!(
-        "{{\n  \"signatures\": {signatures_raw},\n  \"privacy\": {privacy_raw},\n  \"compiler_artifact\": {compiler_artifact_json},\n  \"precompiles\": {precompiles_json},\n  \"networks\": {networks_raw}\n}}\n"
-    ))
+    root_obj.insert("compiler_artifact".into(), serde_json::to_value(compiler_artifact)?);
+    root_obj.insert("precompiles".into(), serde_json::to_value(precompiles)?);
+    // Match psy-node even when another dependency enables serde_json/preserve_order.
+    parsed.sort_all_objects();
+    let mut encoded = serde_json::to_string_pretty(&parsed)?;
+    encoded.push('\n');
+    Ok(encoded)
 }
 
 fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -782,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn update_circuits_manifest_preserves_sections_byte_for_byte_in_exact_order() {
+    fn update_circuits_manifest_sorts_object_keys_and_preserves_values() {
         let signatures_raw = concat!(
             "{\n",
             "    \"ZKSign\": {\n",
@@ -856,45 +830,21 @@ mod tests {
         }];
 
         let updated = update_circuits_manifest_str(&existing, &artifact, &precompiles).unwrap();
-        let expected = format!(
-            concat!(
-                "{{\n",
-                "  \"signatures\": {},\n",
-                "  \"privacy\": {},\n",
-                "  \"compiler_artifact\": {{\n",
-                "    \"compilerRevision\": \"rev123\",\n",
-                "    \"compilerSourcesHash\": \"hash456\",\n",
-                "    \"artifactSha256\": \"artsha\",\n",
-                "    \"artifactByteSize\": 100,\n",
-                "    \"tokenArtifactSha256\": \"toksha\",\n",
-                "    \"tokenArtifactByteSize\": 50\n",
-                "  }},\n",
-                "  \"precompiles\": [\n",
-                "    {{\n",
-                "      \"contract_id\": 0,\n",
-                "      \"name\": \"token\",\n",
-                "      \"contract_name\": \"PsyTokenContract\",\n",
-                "      \"deployer\": 0,\n",
-                "      \"abi_file\": \"PsyTokenContract.json\",\n",
-                "      \"state_tree_height\": 32\n",
-                "    }}\n",
-                "  ],\n",
-                "  \"networks\": {}\n",
-                "}}\n"
-            ),
-            signatures_raw, privacy_raw, networks_raw
-        );
-        assert_eq!(updated, expected);
+        let parsed: serde_json::Value = serde_json::from_str(&updated).unwrap();
+        let original: serde_json::Value = serde_json::from_str(&existing).unwrap();
+        for key in ["signatures", "privacy", "networks"] {
+            assert_eq!(parsed[key], original[key]);
+        }
+        assert!(updated.ends_with("}\n"));
+        assert_eq!(updated, update_circuits_manifest_str(&updated, &artifact, &precompiles).unwrap());
 
         let entries = extract_top_level_raw_entries(&updated).unwrap();
         let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(
-            keys,
-            vec!["signatures", "privacy", "compiler_artifact", "precompiles", "networks"]
-        );
-        assert_eq!(entries[0].1, signatures_raw);
-        assert_eq!(entries[1].1, privacy_raw);
-        assert_eq!(entries[4].1, networks_raw);
+        assert_eq!(keys, ["compiler_artifact", "networks", "precompiles", "privacy", "signatures"]);
+        assert!(entries[0].1.starts_with("{\n    \"artifactByteSize\": 100,"));
+        assert!(entries[2].1.starts_with("[\n    {\n      \"abi_file\":"));
+        assert!(entries[4].1.starts_with("{\n    \"EthPersonalSECP256K1Sign\":"));
+        assert!(entries[4].1.find("\"fingerprint\"").unwrap() < entries[4].1.find("\"version\"").unwrap());
     }
 
     #[test]
@@ -1033,17 +983,10 @@ mod tests {
         assert!(genesis_entries.iter().all(|name| !name.contains(".tmp.")));
 
         let updated_raw = fs::read_to_string(&circuits_path).unwrap();
-        let top_entries = extract_top_level_raw_entries(&updated_raw).unwrap();
-        let top_keys: Vec<&str> = top_entries.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(
-            top_keys,
-            vec!["signatures", "privacy", "compiler_artifact", "precompiles", "networks"]
-        );
-        assert_eq!(top_entries[0].1, signatures_raw);
-        assert_eq!(top_entries[1].1, privacy_raw);
-        assert_eq!(top_entries[4].1, networks_raw);
-
         let parsed: serde_json::Value = serde_json::from_str(&updated_raw).unwrap();
+        assert_eq!(parsed["signatures"], serde_json::from_str::<serde_json::Value>(signatures_raw).unwrap());
+        assert_eq!(parsed["privacy"], serde_json::from_str::<serde_json::Value>(privacy_raw).unwrap());
+        assert_eq!(parsed["networks"], serde_json::from_str::<serde_json::Value>(networks_raw).unwrap());
         let (expected_rev, expected_src_hash) = compute_compiler_provenance(&repo_dir).unwrap();
         let (expected_art_sha, expected_art_size) = digest_file(&genesis_contracts_path).unwrap();
         let (expected_tok_sha, expected_tok_size) = digest_file(&token_path).unwrap();
