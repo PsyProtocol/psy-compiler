@@ -278,6 +278,14 @@ fn index_struct_types<'a>(types: &'a [AbiStructType], scope: &str) -> anyhow::Re
     Ok(by_name)
 }
 
+fn fixed_map_alignment(alignment_felts: u32) -> anyhow::Result<u64> {
+    anyhow::ensure!(
+        (4..=65536).contains(&alignment_felts) && alignment_felts.is_power_of_two(),
+        "invalid alignment {alignment_felts} for FixedMap: expected a power of two from 4 to 65536"
+    );
+    Ok(u64::from(alignment_felts))
+}
+
 fn alignment_for_type(
     ty: &TypeRef,
     definitions: &BTreeMap<&str, &AbiStructType>,
@@ -285,7 +293,7 @@ fn alignment_for_type(
 ) -> anyhow::Result<u64> {
     let alignment = match ty {
         TypeRef::Primitive { .. } => 1,
-        TypeRef::Map { alignment_felts, .. } => u64::from(*alignment_felts),
+        TypeRef::Map { alignment_felts, .. } => fixed_map_alignment(*alignment_felts)?,
         TypeRef::Array { item: element, .. } => alignment_for_type(element, definitions, visiting)?,
         TypeRef::Tuple { elements } => {
             let mut max_align = 1u64;
@@ -324,7 +332,7 @@ fn validated_field_alignment(
             .with_context(|| format!("state layout field '{}' has invalid alignment", field_name))?
     } else {
         match ty {
-            TypeRef::Map { alignment_felts, .. } => u64::from(*alignment_felts),
+            TypeRef::Map { alignment_felts, .. } => fixed_map_alignment(*alignment_felts)?,
             _ if node_has_map.get(field_node).copied().unwrap_or(false) => 4,
             _ => 1,
         }
@@ -548,6 +556,7 @@ impl AbiTypeProofPlan {
                 alignment_felts,
                 ..
             } => {
+                fixed_map_alignment(*alignment_felts)?;
                 let key_node = Self::intern_type(key, definitions, by_key, nodes, visiting)?;
                 let value_node = Self::intern_type(value, definitions, by_key, nodes, visiting)?;
                 (
@@ -824,8 +833,15 @@ mod tests {
         };
 
         assert!(AbiStateLayout::from_state_fields(&[felt_field("a", 0, 2), felt_field("b", 1, 1)], &[]).is_err());
-        assert!(AbiStateLayout::from_state_fields(&[bad_map("m", 0, 0)], &[]).is_err());
-        assert!(AbiStateLayout::from_state_fields(&[bad_map("m", 0, 3)], &[]).is_err());
+        for alignment in [0, 1, 2, 3, 6, 1 << 17] {
+            assert!(AbiStateLayout::from_state_fields(&[bad_map("m", 0, alignment)], &[]).is_err());
+            let mut layout = AbiStateLayout::from_state_fields(&[bad_map("m", 0, 4)], &[]).unwrap();
+            layout.fields[0].ty = bad_map("m", 0, alignment).ty;
+            assert!(layout.validate().is_err());
+        }
+        for alignment in [4, 8, 1 << 16] {
+            AbiStateLayout::from_state_fields(&[bad_map("m", 0, alignment)], &[]).unwrap().validate().unwrap();
+        }
         assert!(AbiStateLayout::from_state_fields(&[felt_field("a", 0, 1), bad_map("m", 2, 4)], &[]).is_err());
         assert!(AbiStateLayout::from_state_fields(&[felt_field("a", usize::MAX, 1)], &[]).is_err());
 
