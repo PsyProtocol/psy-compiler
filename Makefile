@@ -248,6 +248,12 @@ compile-usdt-token-abi: build
 compile-eth-token-contract: build
 	@cd $(ETH_TOKEN_CONTRACT_PATH) && $(DARGO) compile --contract-name=ETHTokenContractRef --method-names withdraw claim_deposit transfer claim batch_transfer_2 batch_transfer_5 burn private_transfer private_claim
 
+# Input for `deploy-contract`. ETH gets its contract ID when it is deployed.
+eth-token-package: compile-eth-token-contract
+	@mkdir -p $(CURDIR)/target/packages
+	@cp $(ETH_TOKEN_CONTRACT_PATH)/target/eth_token.json $(CURDIR)/target/packages/eth_token.json
+	@sha256sum $(CURDIR)/target/packages/eth_token.json
+
 compile-eth-token-abi: build
 	@cd $(ETH_TOKEN_CONTRACT_PATH) && $(DARGO) generate-abi -c ETHTokenContractRef --abi-name eth_token --method-names withdraw claim_deposit transfer claim batch_transfer_2 batch_transfer_5 burn private_transfer private_claim
 
@@ -279,10 +285,10 @@ compile-counter-abi:
 	@cd $(COUNTER_CONTRACT_PATH) && $(DARGO) generate-abi -c PsyCounterContractRef --abi-name counter --method-names set_value increment
 
 compile-protocol-config-contract: build
-	@cd $(PROTOCOL_CONFIG_CONTRACT_PATH) && $(DARGO) compile --contract-name=ProtocolConfigRef --method-names get_multisig get_asset get_route get_schedule get_global_pause schedule cancel set_multisig set_asset set_route set_global_pause
+	@cd $(PROTOCOL_CONFIG_CONTRACT_PATH) && $(DARGO) compile --contract-name=ProtocolConfigRef --method-names get_multisig get_asset get_route get_schedule get_global_pause schedule cancel set_multisig set_asset set_route set_global_pause get_asset_registry designate_asset
 
 compile-protocol-config-abi: build
-	@cd $(PROTOCOL_CONFIG_CONTRACT_PATH) && $(DARGO) generate-abi -c ProtocolConfigRef --abi-name protocol_config --output-dir $(ABI_OUTPUT_DIR) --method-names get_multisig get_asset get_route get_schedule get_global_pause schedule cancel set_multisig set_asset set_route set_global_pause
+	@cd $(PROTOCOL_CONFIG_CONTRACT_PATH) && $(DARGO) generate-abi -c ProtocolConfigRef --abi-name protocol_config --output-dir $(ABI_OUTPUT_DIR) --method-names get_multisig get_asset get_route get_schedule get_global_pause schedule cancel set_multisig set_asset set_route set_global_pause get_asset_registry designate_asset
 
 PSY_NODE_DIR ?= $(CURDIR)/../psy-node
 PSY_GENESIS ?= $(PSY_NODE_DIR)/psy-genesis
@@ -310,7 +316,7 @@ gen-abi-json: build
 	@cd $(DEPOSIT_TREE_CONTRACT_PATH) && $(DARGO) generate-abi -c PsyDepositTreeContractRef --abi-name deposit_tree --output-dir $(ABI_OUTPUT_DIR) --method-names get_root get_chain_root is_known_root set_chain_root append_leaf append_deposit batch_append_deposits_2 batch_append_deposits_5
 	@cd $(WITHDRAWAL_TREE_CONTRACT_PATH) && $(DARGO) generate-abi -c PsyWithdrawalTreeContractRef --abi-name withdrawal_tree --output-dir $(ABI_OUTPUT_DIR) --method-names get_root get_chain_root append_withdrawal batch_append_withdrawals_2 batch_append_withdrawals_5
 	@cd $(FAUCET_CONTRACT_PATH) && $(DARGO) generate-abi -c PsyFaucetContractRef --abi-name faucet --output-dir $(ABI_OUTPUT_DIR) --method-names faucet
-	@cd $(PROTOCOL_CONFIG_CONTRACT_PATH) && $(DARGO) generate-abi -c ProtocolConfigRef --abi-name protocol_config --output-dir $(ABI_OUTPUT_DIR) --method-names get_multisig get_asset get_route get_schedule get_global_pause schedule cancel set_multisig set_asset set_route set_global_pause
+	@cd $(PROTOCOL_CONFIG_CONTRACT_PATH) && $(DARGO) generate-abi -c ProtocolConfigRef --abi-name protocol_config --output-dir $(ABI_OUTPUT_DIR) --method-names get_multisig get_asset get_route get_schedule get_global_pause schedule cancel set_multisig set_asset set_route set_global_pause get_asset_registry designate_asset
 	@# `compile` does not emit .abi.json — always source it from the freshly generated $(ABI_OUTPUT_DIR)
 	@cargo run --profile $(PROFILE) --package dargo --example gen_deploy_abi_json -- \
 		--genesis-contracts "$(GENESIS_CONTRACTS_FILE)" \
