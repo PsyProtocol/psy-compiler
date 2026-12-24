@@ -2843,28 +2843,45 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
             .is_some_and(|param| param.qualifier.is_mutable && ctx.ident(param.name.id).0 == "self");
 
         let mut receiver_place = None;
-        let receiver_value = if takes_mut_self {
+        let mut pre_arg_receiver = None;
+        if takes_mut_self {
             let mut path = Vec::new();
-            if let Some((value, var_id)) = self.try_interpret_place(program, &program[call_node.receiver], &mut path, ctx)? {
+            if let Some(var_id) = self.try_interpret_place_path(program, &program[call_node.receiver], &mut path, ctx)? {
                 receiver_place = Some((var_id, path));
-                value
             } else {
-                self.interpret_expr(program, call_node.receiver, ctx)?
+                pre_arg_receiver = Some(self.interpret_expr(program, call_node.receiver, ctx)?);
             }
         } else {
-            self.interpret_expr(program, call_node.receiver, ctx)?
+            pre_arg_receiver = Some(self.interpret_expr(program, call_node.receiver, ctx)?);
+        }
+
+        let mut evaluated_args = Vec::with_capacity(call_node.args.len());
+        for arg in call_node.args.iter() {
+            evaluated_args.push(self.interpret_expr(program, arg.clone(), ctx)?);
+        }
+
+        let receiver_value = if let Some((var_id, path)) = &receiver_place {
+            self.read_place_value(*var_id, path, call_node.location, ctx)?
+        } else if let Some(value) = pre_arg_receiver {
+            value
+        } else {
+            return Err(Error::AssertionFailure {
+                message: "missing evaluated receiver in member call".to_string(),
+                location: Some(call_node.location),
+            });
         };
 
-        let mut parameters = Vec::with_capacity(1 + call_node.args.len());
+        let mut parameters = Vec::with_capacity(1 + evaluated_args.len());
         parameters.push(receiver_value);
-        for arg in call_node.args.iter() {
-            parameters.push(self.interpret_expr(program, arg.clone(), ctx)?);
-        }
+        parameters.extend(evaluated_args);
         let (result, self_out) =
             self.interpret_function_with_self_out(program, callee_ty, parameters, Some(call_node.location), ctx)?;
         if let (Some((var_id, path)), Some(updated_self)) = (receiver_place, self_out) {
             if ctx.symbols[var_id].qualifier.is_mutable {
-                let mut variable_value = ctx.symbols.get_value(var_id).unwrap();
+                let mut variable_value = ctx.symbols.get_value(var_id).ok_or_else(|| Error::AssertionFailure {
+                    message: "resolved place variable missing during mut self writeback".to_string(),
+                    location: Some(call_node.location),
+                })?;
                 let mut index_condition = vec![];
                 variable_value.set_path(&mut self.context, &path, &mut index_condition, updated_self)?;
                 ctx.symbols.set_value(var_id, variable_value)?;
@@ -2896,9 +2913,13 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         let mut path: Vec<IndexPath<F>> = vec![];
         let mut index_condition = vec![];
 
-        let (old_value, var_id) = self
-            .try_interpret_place(program, &program[node.target], &mut path, ctx)?
-            .expect("typechecked assignment target must be a place");
+        let var_id = self
+            .try_interpret_place_path(program, &program[node.target], &mut path, ctx)?
+            .ok_or_else(|| Error::AssertionFailure {
+                message: "typechecked assignment target must be a place".to_string(),
+                location: Some(node.location),
+            })?;
+        let old_value = self.read_place_value(var_id, &path, node.location, ctx)?;
 
         let new_value = self.interpret_assignment_value(program, &old_value, node.operator, value, ctx).map_err(|error| match error {
             Error::ArithmeticOverflow { location: None } => Error::ArithmeticOverflow { location: Some(node.location) },
@@ -2906,7 +2927,10 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
             other => other,
         })?;
 
-        let mut variable_value = ctx.symbols.get_value(var_id).unwrap();
+        let mut variable_value = ctx.symbols.get_value(var_id).ok_or_else(|| Error::AssertionFailure {
+            message: "resolved assignment target variable missing from symbol table".to_string(),
+            location: Some(node.location),
+        })?;
         variable_value.set_path(&mut self.context, &path, &mut index_condition, new_value)?;
 
         ctx.symbols.set_value(var_id, variable_value)?;
@@ -2914,57 +2938,108 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         Ok(())
     }
 
-    fn try_interpret_place(
+    fn array_len_at_path(value: &CheckedValueRef<F>, path: &[IndexPath<F>]) -> Option<usize> {
+        if path.is_empty() {
+            return match &*value.borrow() {
+                CheckedValue::Array(_, arr) => Some(arr.len()),
+                _ => None,
+            };
+        }
+        let borrowed = value.borrow();
+        match &*borrowed {
+            CheckedValue::Struct(_, fields) => {
+                let field_id = *path[0].as_normal()?;
+                let key = Identifier::new(IdentId(field_id), Location::default());
+                let inner = fields.get(&key)?;
+                Self::array_len_at_path(inner, &path[1..])
+            }
+            CheckedValue::Tuple { elements, .. } => {
+                let tuple_idx = *path[0].as_normal()?;
+                let (_, inner) = elements.get(tuple_idx)?;
+                Self::array_len_at_path(inner, &path[1..])
+            }
+            CheckedValue::Array(_, arr) => {
+                let first = arr.first()?;
+                Self::array_len_at_path(first, &path[1..])
+            }
+            _ => None,
+        }
+    }
+
+    fn read_place_value(
+        &mut self,
+        var_id: VarId,
+        path: &[IndexPath<F>],
+        location: Location,
+        ctx: &mut TypeCheckerVisitorContext<F, C>,
+    ) -> Result<CheckedValueRef<F>> {
+        let variable_value = ctx.symbols.get_value(var_id).ok_or_else(|| Error::AssertionFailure {
+            message: "resolved place variable missing from symbol table".to_string(),
+            location: Some(location),
+        })?;
+        variable_value
+            .get_path(&mut self.context, path)
+            .ok_or_else(|| Error::AssertionFailure {
+                message: "resolved place path missing in variable value".to_string(),
+                location: Some(location),
+            })
+    }
+
+    fn try_interpret_place_path(
         &mut self,
         program: &CheckedProgram<F>,
         expr_node: &CheckedExprNode<F>,
         path: &mut Vec<IndexPath<F>>,
         ctx: &mut TypeCheckerVisitorContext<F, C>,
-    ) -> Result<Option<(CheckedValueRef<F>, VarId)>> {
+    ) -> Result<Option<VarId>> {
         match expr_node {
             CheckedExprNode::Path(path_node) => {
                 let Some(var_id) = path_node.variable else {
                     return Ok(None);
                 };
-                Ok(ctx.symbols.get_value(var_id).map(|val| (val, var_id)))
+                if ctx.symbols.get_value(var_id).is_none() {
+                    return Ok(None);
+                }
+                Ok(Some(var_id))
             }
             CheckedExprNode::MemberAccess(member_access_node) => {
-                let Some((inner_value, inner_var_id)) = self.try_interpret_place(program, &program[member_access_node.target], path, ctx)? else {
+                let Some(inner_var_id) = self.try_interpret_place_path(program, &program[member_access_node.target], path, ctx)? else {
                     return Ok(None);
                 };
-                let index = IndexPath::Normal(member_access_node.field.id.into());
-                path.push(index.clone());
-                Ok(Some((inner_value.get_path(&mut self.context, &[index]).unwrap(), inner_var_id)))
+                path.push(IndexPath::Normal(member_access_node.field.id.into()));
+                Ok(Some(inner_var_id))
             }
             CheckedExprNode::TupleAccess(tuple_access_node) => {
-                let Some((tuple_value, tuple_var_id)) = self.try_interpret_place(program, &program[tuple_access_node.target], path, ctx)? else {
+                let Some(tuple_var_id) = self.try_interpret_place_path(program, &program[tuple_access_node.target], path, ctx)? else {
                     return Ok(None);
                 };
-                let index = IndexPath::Normal(tuple_access_node.index);
-                path.push(index.clone());
-                Ok(Some((tuple_value.get_path(&mut self.context, &[index]).unwrap(), tuple_var_id)))
+                path.push(IndexPath::Normal(tuple_access_node.index));
+                Ok(Some(tuple_var_id))
             }
             CheckedExprNode::IndexAccess(index_access_node) => {
-                let Some((inner_value, inner_var_id)) = self.try_interpret_place(program, &program[index_access_node.target], path, ctx)? else {
+                let Some(inner_var_id) = self.try_interpret_place_path(program, &program[index_access_node.target], path, ctx)? else {
                     return Ok(None);
                 };
                 let index_felt = self.interpret_expr(program, index_access_node.index, ctx)?.to_felt();
-                let constant_in_bounds = self.is_constant(index_felt)
-                    && matches!(&*inner_value.borrow(), CheckedValue::Array(_, items) if self.context.get_constant_value(index_felt) < items.len() as u64);
-                let index_felt = if self.in_logical_rhs && !constant_in_bounds {
+                let array_len = ctx
+                    .symbols
+                    .get_value(inner_var_id)
+                    .and_then(|root| Self::array_len_at_path(&root, path));
+                let is_constant_in_bounds = self.is_constant(index_felt)
+                    && array_len.is_some_and(|length| self.context.get_constant_value(index_felt) < length as u64);
+                let index_felt = if self.in_logical_rhs && !is_constant_in_bounds {
                     let gate = self.context.get_current_condition();
                     self.context.op_select(gate, index_felt, F::from(0))
                 } else {
                     index_felt
                 };
-                if let CheckedValue::Array(_, values) = &*inner_value.borrow() {
-                    if values.is_empty() && !self.is_constant(index_felt.clone()) {
+                if let Some(length) = array_len {
+                    if length == 0 && !self.is_constant(index_felt.clone()) {
                         return Err(Error::EmptyArrayIndex { location: Some(index_access_node.location) });
                     }
                     if self.is_constant(index_felt.clone()) {
                         let index_value = self.context.get_constant_value(index_felt.clone());
-                        let length = values.len();
-                        let length_value = u64::try_from(length).expect("array length fits in u64");
+                        let length_value = u64::try_from(length).unwrap_or(u64::MAX);
                         if index_value >= length_value {
                             return Err(Error::IndexOutOfBounds {
                                 index: usize::try_from(index_value).unwrap_or(usize::MAX),
@@ -2974,9 +3049,8 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         }
                     }
                 }
-                let index = IndexPath::Felt(index_felt);
-                path.push(index.clone());
-                Ok(Some((inner_value.get_path(&mut self.context, &[index]).unwrap(), inner_var_id)))
+                path.push(IndexPath::Felt(index_felt));
+                Ok(Some(inner_var_id))
             }
             _ => Ok(None),
         }

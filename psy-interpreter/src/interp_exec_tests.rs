@@ -5481,3 +5481,163 @@ fn self_storage_writes_and_foreign_storage_reads_succeed() {
         other => panic!("expected self writes and foreign reads to compile cleanly, got: {other:?}"),
     }
 }
+
+#[test]
+fn mut_self_preserves_arg_mutations_across_variable_field_array_and_tuple_paths() {
+    let source = r#"
+        pub struct Account {
+            pub count: Felt,
+            pub val: Felt,
+        }
+
+        impl Account {
+            pub fn bump(mut self) -> Felt {
+                self.count = self.count + 1;
+                self.count * 10
+            }
+
+            pub fn set(mut self, next: Felt) -> Felt {
+                self.val = next;
+                self.count * 100 + self.val
+            }
+        }
+
+        pub struct Outer {
+            pub account: Account,
+            pub tag: Felt,
+        }
+
+        impl Outer {
+            pub fn bump_account(mut self) -> Felt {
+                self.tag = self.tag + 1;
+                self.account.bump()
+            }
+        }
+
+        pub struct Holder {
+            pub entries: [(Felt, Account); 2],
+        }
+
+        fn main() -> (Felt, Felt, Felt, Felt, Felt, Felt, Felt, Felt) {
+            // 1. Direct variable place (empty path)
+            let mut account = Account { count: 0, val: 0 };
+            let r_var = account.set(account.bump());
+            let s_var = account.count * 100 + account.val;
+
+            // 2. Struct field path (same field and parent-mutating arg)
+            let mut outer = Outer { account: Account { count: 0, val: 0 }, tag: 0 };
+            outer.account.set(outer.account.bump());
+            let r_field = outer.account.set(outer.bump_account());
+            let s_field = outer.tag * 1000 + outer.account.count * 100 + outer.account.val;
+
+            // 3. Array element path (constant index + index mutated inside arg)
+            let mut accounts = [Account { count: 0, val: 0 }, Account { count: 2, val: 0 }];
+            accounts[1].set(accounts[1].bump());
+            let mut idx: Felt = 0;
+            accounts[idx].set({
+                idx = 1;
+                accounts[0].bump()
+            });
+            let s_arr = accounts[0].count * 10000 + accounts[0].val * 100 + accounts[1].count * 10 + accounts[1].val;
+
+            // 4. Tuple element path
+            let mut pair = (Account { count: 1, val: 0 }, Account { count: 5, val: 0 });
+            pair.0.set(pair.0.bump());
+            let s_tuple = pair.0.count * 100 + pair.0.val + pair.1.count * 1000;
+
+            // 5. Combined field -> array -> tuple path
+            let mut holder = Holder {
+                entries: [(7, Account { count: 0, val: 0 }), (9, Account { count: 3, val: 0 })],
+            };
+            holder.entries[1].1.set(holder.entries[1].1.bump());
+            let s_nested = holder.entries[1].0 * 1000 + holder.entries[1].1.count * 100 + holder.entries[1].1.val;
+
+            // 6. By-value isolation preserved (mut self is not a reference)
+            let mut copy = account;
+            copy.bump();
+            let s_by_val = account.count * 10 + copy.count;
+
+            (r_var, s_var, r_field, s_field, s_arr, s_tuple, s_nested, s_by_val)
+        }
+    "#;
+    let defs = match run(source, "mut_self_arg_mutation_paths") {
+        Outcome::Executed(defs) => defs,
+        other => panic!("expected execution, got: {other:?}"),
+    };
+    assert_eq!(defs.len(), 1);
+    assert_eq!(
+        defs[0].circuit_outputs,
+        vec![
+            110,   // r_var: count=1, val=10
+            110,   // s_var: count=1, val=10
+            220,   // r_field: count=2, val=20
+            1220,  // s_field: tag=1, count=2, val=20
+            11060, // s_arr: accounts[0]=(1,10)->11000, accounts[1]=(3,30)->30+30=60
+            5220,  // s_tuple: pair.1.count=5->5000, pair.0=(2,20)->220
+            9440,  // s_nested: entry[1].0=9->9000, entry[1].1=(4,40)->440
+            12,    // s_by_val: account.count=1, copy.count=2
+        ]
+    );
+}
+
+#[test]
+fn mut_self_preserves_arg_mutations_on_dynamic_array_index() {
+    let source = r#"
+        pub struct Account {
+            pub count: Felt,
+            pub val: Felt,
+        }
+
+        impl Account {
+            pub fn bump(mut self) -> Felt {
+                self.count = self.count + 1;
+                self.count * 10
+            }
+
+            pub fn set(mut self, next: Felt) -> Felt {
+                self.val = next;
+                self.count * 100 + self.val
+            }
+        }
+
+        #[contract]
+        #[derive(Storage)]
+        pub struct Dummy {
+            pub x: Felt,
+        }
+
+        #[contract::contract_method]
+        pub fn run(idx: Felt) -> (Felt, Felt, Felt) {
+            let mut accounts = [Account { count: 0, val: 0 }, Account { count: 2, val: 0 }];
+            let ret = accounts[idx].set(accounts[idx].bump());
+            let s0 = accounts[0].count * 100 + accounts[0].val;
+            let s1 = accounts[1].count * 100 + accounts[1].val;
+            (ret, s0, s1)
+        }
+    "#;
+    let defs = match run_with(source, "mut_self_dynamic_array_index", Some("Dummy"), &["run"], true) {
+        Outcome::Executed(defs) => defs,
+        other => panic!("expected compiled circuit, got: {other:?}"),
+    };
+    let def = defs.iter().find(|d| d.name == "run").expect("missing run");
+    let ctx = psy_vm::dpn::eval::executor::ExecutionContext {
+        user_id: 1,
+        contract_id: 9,
+        caller_contract_id: 0,
+        checkpoint_id: 0,
+        nonce: 0,
+        start_session_user_balance: 0,
+        user_public_key_hash: [0; 4],
+        session_proof_tree_root: [0; 4],
+        transaction_log: vec![],
+        transaction_stack_hash: [0; 4],
+    };
+    let mut vm = psy_vm::dpn::eval::executor::VmExecutor::new(psy_vm::dpn::eval::executor::InMemoryStateBackend::new());
+    let res0 = vm.execute(def, &ctx, &[0]).expect("vm execute idx=0");
+    assert!(res0.success, "idx=0 failed: {:?}", res0.failure);
+    assert_eq!(res0.outputs, vec![110, 110, 200]);
+
+    let res1 = vm.execute(def, &ctx, &[1]).expect("vm execute idx=1");
+    assert!(res1.success, "idx=1 failed: {:?}", res1.failure);
+    assert_eq!(res1.outputs, vec![330, 0, 330]);
+}
