@@ -115,7 +115,7 @@ pub struct PsyTokenContract {
     pub note_root: Hash,
     pub last_path: [Hash; 20],
 
-    pub state_map: Map<Hash, Hash, 1048576u32>,
+    pub state_map: Map<Hash, Hash, 1073741824u32>,
 }
 
 impl PsyTokenContractRef {

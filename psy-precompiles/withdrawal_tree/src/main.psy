@@ -210,7 +210,7 @@ impl PsyWithdrawalTreeContractRef {
             nonce,
             token_contract_id,
         );
-        let token_state_map: MapRef<Hash, Hash, 1048576u32> = MapRef::new(
+        let token_state_map: MapRef<Hash, Hash, 1073741824u32> = MapRef::new(
             Self::token_state_map_offset(),
             ContractMetadata::new(token_contract_id, sender_user_id)
         );
