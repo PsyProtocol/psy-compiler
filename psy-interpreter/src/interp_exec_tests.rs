@@ -274,6 +274,42 @@ fn felt_bitwise_rejects_noncanonical_constant_results() {
 }
 
 #[test]
+fn inactive_u32_division_guards_felt_inputs_before_narrowing() {
+    use psy_vm::dpn::eval::exec_eval::exec_eval_simple;
+    let mut interpreter = Interpreter::<SymFeltRef, _>::new(QExecContext::new());
+    let flag = interpreter.context.add_bool_input();
+    let x = interpreter.context.add_input();
+    let y = interpreter.context.add_input();
+    interpreter.context.start_if_block(flag);
+    let quotient = interpreter.u32_binop(&x, &y, BinaryOperator::Div, None).unwrap();
+    let remainder = interpreter.u32_binop(&x, &y, BinaryOperator::Mod, None).unwrap();
+    interpreter.context.end_if_block();
+    let outputs = vec![quotient, remainder];
+    assert_eq!(exec_eval_simple(vec![0, 1 << 32, 0], &interpreter.context, Some(outputs.clone())), vec![0, 0]);
+    assert_eq!(exec_eval_simple(vec![1, 7, 3], &interpreter.context, Some(outputs)), vec![2, 1]);
+}
+
+#[test]
+fn guarded_u32_arithmetic_uses_typed_operands() {
+    use psy_vm::dpn::ops::op_types::{decode_indexed_op_id, DPNBuiltInDataType, DPNOpType};
+    let source = r#"
+        fn main(flag: bool, x: u32, y: u32) -> u32 {
+            let n: u32 = if flag { x + y } else { x / y };
+            return n * y;
+        }
+    "#;
+    let defs = match run_with(source, "guarded_u32_arithmetic", None, &["main"], true) {
+        Outcome::Executed(defs) => defs,
+        other => panic!("unexpected result: {other:?}"),
+    };
+    for op in [DPNOpType::U32Add, DPNOpType::U32Div, DPNOpType::U32Mul] {
+        let def = defs.iter().flat_map(|f| &f.definitions).find(|d| d.op_type == op).unwrap();
+        assert_eq!(def.inputs.len(), 2);
+        assert!(def.inputs.iter().all(|&id| decode_indexed_op_id(id).0 == DPNBuiltInDataType::U32Target));
+    }
+}
+
+#[test]
 fn u32_compound_arithmetic_checks_constant_bounds() {
     for (name, initial, op, rhs) in [
         ("add", u32::MAX, "+=", 1), ("sub", 0, "-=", 1), ("mul", 1 << 31, "*=", 2),

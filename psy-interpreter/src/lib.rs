@@ -1426,7 +1426,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                     Add => a + b > u32::MAX as u64,
                     Sub => a < b,
                     Mul => a * b > u32::MAX as u64,
-                    // The VM checks the field residue of exponentiation.
+                    // Use the same checked integer power as the VM.
                     Pow => u32_exp("u32 exp", a, b).is_err(),
                     _ => false,
                 }
@@ -1440,6 +1440,8 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                 let zero = self.context.op_const_u32(0);
                 let l = self.context.op_select(condition, *l, zero);
                 let r = self.context.op_select(condition, *r, zero);
+                let l = self.context.op_cast_u32(l);
+                let r = self.context.op_cast_u32(r);
                 return Ok(match operator {
                     Add => self.context.op_u32_add(l, r),
                     Sub => self.context.op_u32_sub(l, r),
@@ -1449,6 +1451,13 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                 });
             }
         }
+        // State reads and selects can represent a source u32 as a felt.
+        // Apply branch guards before narrowing, including the divisor below.
+        let (left, right) = match operator {
+            Add | Sub | Mul | Pow => (self.context.op_cast_u32(*l), self.context.op_cast_u32(*r)),
+            _ => (*l, *r),
+        };
+        let (l, r) = (&left, &right);
         Ok(match operator {
             Add => self.context.op_u32_add(l.clone(), r.clone()),
             Sub => self.context.op_u32_sub(l.clone(), r.clone()),
@@ -1456,10 +1465,15 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
             Div | Mod => {
                 // Both branches are evaluated before their results are selected.
                 let divisor = self.guard_divisor(*l, *r, true, location)?;
+                let condition = self.context.get_current_condition();
+                let zero = self.context.op_const_u32(0);
+                let dividend = self.context.op_select(condition, *l, zero);
+                let dividend = self.context.op_cast_u32(dividend);
+                let divisor = self.context.op_cast_u32(divisor);
                 if operator == Div {
-                    self.context.op_u32_div(*l, divisor)
+                    self.context.op_u32_div(dividend, divisor)
                 } else {
-                    self.context.op_u32_mod(*l, divisor)
+                    self.context.op_u32_mod(dividend, divisor)
                 }
             },
             Pow => self.context.op_u32_exp(l.clone(), r.clone()),
