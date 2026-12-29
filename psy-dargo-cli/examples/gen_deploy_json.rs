@@ -21,7 +21,10 @@
 use std::{env, fs, path::Path};
 
 use psy_data::config::store_config::{C, D};
-use psy_prover::session::gen_contract_deploy_and_circuits_for_functions;
+use psy_prover::session::{
+    compile_bridge::imt_leaf_ranges_from_abi_json,
+    gen_contract_deploy_and_circuits_with_imt_ranges,
+};
 use psy_vm::dpn::vm::def::DPNFunctionCircuitDefinition;
 use serde::Deserialize;
 
@@ -34,6 +37,8 @@ const DEFAULT_STATE_TREE_HEIGHT: u8 = 32;
 struct CompilationArtifact {
     state_tree_height: u16,
     circuit_definitions: Vec<DPNFunctionCircuitDefinition>,
+    #[serde(default)]
+    abi: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -85,16 +90,21 @@ fn main() -> anyhow::Result<()> {
         let input_json = fs::read_to_string(input_path).map_err(|e| anyhow::anyhow!("Failed to read {}: {}", input_path, e))?;
         let artifact: CompilationArtifactInput =
             serde_json::from_str(&input_json).map_err(|e| anyhow::anyhow!("Failed to parse {}: {}", input_path, e))?;
-        let (state_tree_height, defs) = match artifact {
-            CompilationArtifactInput::Current(artifact) => (
-                u8::try_from(artifact.state_tree_height)
-                    .map_err(|_| anyhow::anyhow!("state_tree_height {} in {} exceeds u8", artifact.state_tree_height, input_path))?,
-                artifact.circuit_definitions,
-            ),
-            CompilationArtifactInput::Legacy(defs) => (DEFAULT_STATE_TREE_HEIGHT, defs),
+        let (state_tree_height, defs, imt_leaf_ranges) = match artifact {
+            CompilationArtifactInput::Current(artifact) => {
+                let height = u8::try_from(artifact.state_tree_height)
+                    .map_err(|_| anyhow::anyhow!("state_tree_height {} in {} exceeds u8", artifact.state_tree_height, input_path))?;
+                let ranges = match artifact.abi {
+                    Some(abi) => imt_leaf_ranges_from_abi_json(&serde_json::to_string(&abi)?, artifact.state_tree_height)?,
+                    None => Vec::new(),
+                };
+                (height, artifact.circuit_definitions, ranges)
+            }
+            CompilationArtifactInput::Legacy(defs) => (DEFAULT_STATE_TREE_HEIGHT, defs, Vec::new()),
         };
 
-        let (_circuits, deploy_contract) = gen_contract_deploy_and_circuits_for_functions::<C, D>(deployer, state_tree_height, &defs)?;
+        let (_circuits, deploy_contract) =
+            gen_contract_deploy_and_circuits_with_imt_ranges::<C, D>(deployer, state_tree_height, &defs, &imt_leaf_ranges)?;
 
         println!(
             "[{}] contract={} name={} functions={} state_tree_height={} whitelist={} deployer={}",

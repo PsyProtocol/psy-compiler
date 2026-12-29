@@ -97,7 +97,7 @@ pub(super) fn compile_workspace(workspace: &Workspace, compile_options: &Compile
         };
         save_build_artifact_to_file(&artifact, &name, &workspace.target_dir)?;
         if cache_fingerprints {
-            super::method_cache::warm(&workspace.target_dir, &name, state_tree_height, artifact.circuit_definitions)?;
+            super::method_cache::warm(&workspace.target_dir, &name, state_tree_height, artifact.circuit_definitions, &artifact.abi)?;
         }
     }
 

@@ -24,19 +24,22 @@ use sha2::{Digest, Sha256};
 struct Artifact {
     state_tree_height: u8,
     circuit_definitions: Vec<Method>,
+    #[serde(default)]
+    abi: Option<serde_json::Value>,
 }
 
 struct Contract {
     name: String,
     target: PathBuf,
     artifact: Artifact,
+    imt_leaf_ranges: Vec<std::ops::Range<u64>>,
 }
 
 type Key = [u8; 32];
 
 // Bump when prover, backend or circuit configuration changes can alter
 // fingerprints for the same method and tree heights. CLI-only changes are safe.
-const CIRCUIT_IMPLEMENTATION_VERSION: u32 = 1;
+const CIRCUIT_IMPLEMENTATION_VERSION: u32 = 2;
 const CIRCUIT_CACHE_VERSION: u32 = 1;
 
 fn cache_namespace() -> Sha256 {
@@ -47,9 +50,14 @@ fn cache_namespace() -> Sha256 {
         .chain_update(psy_config::CURRENT_NETWORK.as_bytes())
 }
 
-fn method_key(namespace: &Sha256, height: u8, method: &Method) -> Result<Key> {
+fn method_key(namespace: &Sha256, height: u8, imt_leaf_ranges: &[std::ops::Range<u64>], method: &Method) -> Result<Key> {
     let mut digest = namespace.clone();
     digest.update([height, UPS_SESSION_PROOF_TREE_HEIGHT]);
+    digest.update((imt_leaf_ranges.len() as u64).to_le_bytes());
+    for range in imt_leaf_ranges {
+        digest.update(range.start.to_le_bytes());
+        digest.update(range.end.to_le_bytes());
+    }
     digest.update(serde_cbor::to_vec(method)?);
     Ok(digest.finalize().into())
 }
@@ -100,24 +108,38 @@ fn deployment(height: u8, methods: &[Method], fps: impl Iterator<Item = Fingerpr
     })
 }
 
-fn fingerprint(height: u8, method: &Method) -> Result<Fingerprint> {
-    let (_, deploy) = psy_prover::session::gen_contract_deploy_and_circuits_for_functions::<C, D>(
+fn imt_leaf_ranges_for_abi(abi: Option<&serde_json::Value>, state_tree_height: u8) -> Result<Vec<std::ops::Range<u64>>> {
+    let Some(abi) = abi else {
+        return Ok(Vec::new());
+    };
+    let abi_json = serde_json::to_string(abi)?;
+    psy_prover::session::compile_bridge::imt_leaf_ranges_from_abi_json(&abi_json, u16::from(state_tree_height))
+}
+
+fn fingerprint(height: u8, imt_leaf_ranges: &[std::ops::Range<u64>], method: &Method) -> Result<Fingerprint> {
+    let (_, deploy) = psy_prover::session::gen_contract_deploy_and_circuits_with_imt_ranges::<C, D>(
         GOVERNANCE_USER_ID,
         height,
         std::slice::from_ref(method),
+        imt_leaf_ranges,
     )?;
     deploy.function_whitelist.first().copied().context("empty method whitelist")
 }
 
-pub(super) fn warm(target: &Path, name: &str, height: u16, circuit_definitions: Vec<Method>) -> Result<()> {
+pub(super) fn warm(target: &Path, name: &str, height: u16, circuit_definitions: Vec<Method>, abi: &psy_abi::Abi) -> Result<()> {
+    let state_tree_height: u8 = height.try_into()?;
+    let abi_value = serde_json::to_value(abi)?;
+    let imt_leaf_ranges = imt_leaf_ranges_for_abi(Some(&abi_value), state_tree_height)?;
     let artifact = Artifact {
-        state_tree_height: height.try_into()?,
+        state_tree_height,
         circuit_definitions,
+        abi: Some(abi_value),
     };
     resolve(&[Contract {
         name: name.to_owned(),
         target: target.to_owned(),
         artifact,
+        imt_leaf_ranges,
     }])?;
     Ok(())
 }
@@ -127,8 +149,10 @@ pub(super) fn write_genesis(output: &Path, args: impl Iterator<Item = PathBuf>) 
     for path in args {
         let name = path.file_stem().and_then(|s| s.to_str()).context("invalid contract name")?.to_owned();
         let artifact: Artifact = serde_json::from_slice(&fs::read(&path)?).with_context(|| path.display().to_string())?;
+        let imt_leaf_ranges = imt_leaf_ranges_for_abi(artifact.abi.as_ref(), artifact.state_tree_height)
+            .with_context(|| path.display().to_string())?;
         let target = path.parent().context("missing artifact directory")?.to_owned();
-        contracts.push(Contract { name, target, artifact });
+        contracts.push(Contract { name, target, artifact, imt_leaf_ranges });
     }
     ensure!(!contracts.is_empty(), "no contracts");
     let (order, fingerprints) = resolve(&contracts)?;
@@ -160,14 +184,19 @@ fn resolve(contracts: &[Contract]) -> Result<(Vec<Vec<Key>>, BTreeMap<Key, Finge
         fs::create_dir_all(&cache)?;
         let mut keys = Vec::new();
         for m in &a.circuit_definitions {
-            let key = method_key(&namespace, a.state_tree_height, m)?;
+            let key = method_key(&namespace, a.state_tree_height, &contract.imt_leaf_ranges, m)?;
             keys.push(key);
             let path = cache.join(hex::encode(key));
             if let Some(fp) = load(&path, key) {
                 fingerprints.insert(key, fp);
             } else {
                 missing.insert((key, path));
-                pending.entry(key).or_insert((a.state_tree_height, m, contract.name.as_str()));
+                pending.entry(key).or_insert((
+                    a.state_tree_height,
+                    contract.imt_leaf_ranges.as_slice(),
+                    m,
+                    contract.name.as_str(),
+                ));
             }
         }
         order.push(keys);
@@ -184,9 +213,9 @@ fn resolve(contracts: &[Contract]) -> Result<(Vec<Vec<Key>>, BTreeMap<Key, Finge
     Ok((order, fingerprints))
 }
 
-fn generate(mut work: Vec<(Key, (u8, &Method, &str))>, jobs: usize) -> Result<Vec<(Key, Fingerprint)>> {
+fn generate(mut work: Vec<(Key, (u8, &[std::ops::Range<u64>], &Method, &str))>, jobs: usize) -> Result<Vec<(Key, Fingerprint)>> {
     // Start large trees first. Each worker drops its circuit before taking another method.
-    work.sort_by_key(|(_, (_, m, _))| std::cmp::Reverse(m.definitions.len()));
+    work.sort_by_key(|(_, (_, _, m, _))| std::cmp::Reverse(m.definitions.len()));
     // Use separate workers for method scheduling. Installing the prover in
     // a one-thread Rayon pool would serialize its internal parallel work.
     let workers = jobs.min(work.len());
@@ -198,9 +227,9 @@ fn generate(mut work: Vec<(Key, (u8, &Method, &str))>, jobs: usize) -> Result<Ve
                 let mut results = Vec::new();
                 loop {
                     let next = queue.lock().expect("method queue poisoned").next();
-                    let Some((key, (height, method, name))) = next else { break };
+                    let Some((key, (height, imt_leaf_ranges, method, name))) = next else { break };
                     eprintln!("generating {name}.{}", method.name);
-                    results.push((key, fingerprint(height, method)?));
+                    results.push((key, fingerprint(height, imt_leaf_ranges, method)?));
                 }
                 Ok(results)
             }));
@@ -236,7 +265,7 @@ mod tests {
             GOVERNANCE_USER_ID, 4, &methods,
         )?;
         let dir = tempfile::tempdir()?;
-        let key = method_key(&cache_namespace(), 4, &methods[0])?;
+        let key = method_key(&cache_namespace(), 4, &[], &methods[0])?;
         let path = dir.path().join(hex::encode(key));
         save(&path, key, expected.function_whitelist[0])?;
         let cached = deployment(4, &methods, load(&path, key).into_iter())?;
@@ -248,9 +277,12 @@ mod tests {
 
     #[test]
     fn storage_slot_and_tree_height_change_the_key() {
-        let key = |slot, height| method_key(&Sha256::new(), height, &read_method(slot)).unwrap();
-        assert_ne!(key(1, 4), key(2, 4));
-        assert_ne!(key(1, 4), key(1, 5));
+        let key = |slot, height, ranges: &[std::ops::Range<u64>]| {
+            method_key(&Sha256::new(), height, ranges, &read_method(slot)).unwrap()
+        };
+        assert_ne!(key(1, 4, &[]), key(2, 4, &[]));
+        assert_ne!(key(1, 4, &[]), key(1, 5, &[]));
+        assert_ne!(key(1, 4, &[]), key(1, 4, &[4..8]));
     }
 
     #[test]
@@ -269,9 +301,10 @@ mod tests {
         let contracts = ["first", "second"].map(|name| Contract {
             name: name.into(),
             target: dir.path().join(name).join("target"),
-            artifact: Artifact { state_tree_height: 4, circuit_definitions: vec![read_method(1)] },
+            artifact: Artifact { state_tree_height: 4, circuit_definitions: vec![read_method(1)], abi: None },
+            imt_leaf_ranges: Vec::new(),
         });
-        let key = method_key(&cache_namespace(), 4, &read_method(1)).unwrap();
+        let key = method_key(&cache_namespace(), 4, &[], &read_method(1)).unwrap();
         let paths = contracts.each_ref().map(|contract| contract.target.join("cache").join(hex::encode(key)));
         let fp = Fingerprint::from_values(1, 2, 3, 4);
         fs::create_dir_all(paths[1].parent().unwrap()).unwrap();
