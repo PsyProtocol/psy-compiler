@@ -2150,7 +2150,6 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         let user_id = self.interpret_expr(program, user_id.clone(), ctx)?.to_felt();
                         let contract_id = self.interpret_expr(program, contract_id.clone(), ctx)?.to_felt();
                         let slot_index = self.interpret_expr(program, slot_index.clone(), ctx)?.to_felt();
-                        let slot_index = self.guard_state_index(slot_index, self.context.get_op_type(contract_id) == DPNOpType::GetContractId, true, 4)?;
                         CheckedValueRef::from_vec(
                             type_id.clone(),
                             self.context.get_other_user_contract_state_hash_at_checkpoint(
