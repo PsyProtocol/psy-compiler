@@ -24,8 +24,7 @@ pub struct ClaimEvent {
 }
 #[derive(Event)]
 pub struct PrivateClaimEvent {
-    pub shield_address: Hash,
-    pub nullifier_hash: Hash,
+    pub blinded_nullifier: Hash,
     pub amount: Felt,
 }
 
@@ -594,14 +593,21 @@ impl USDTTokenContractRef {
         let current_balance = c.balance.get();
         let new_balance = current_balance + preimage.amount;
         assert(new_balance > current_balance, "balance overflow");
-        let nullifier_key: Hash = preimage.nullifier_hash;
-        assert(c.state_map.contains_ns(1, nullifier_key) == false, "nullifier already claimed");
-        c.state_map.insert_ns(1, nullifier_key, [1, 0, 0, 0]);
+        let blinded_nullifier: Hash = hash([
+            1338,
+            preimage.nullifier_hash[0],
+            preimage.nullifier_hash[1],
+            preimage.nullifier_hash[2],
+            preimage.nullifier_hash[3],
+            random0,
+            random1,
+        ]);
+        assert(c.state_map.contains_ns(1, blinded_nullifier) == false, "nullifier already claimed");
+        c.state_map.insert_ns(1, blinded_nullifier, [1, 0, 0, 0]);
 
         c.balance = new_balance;
         let claim_event = PrivateClaimEvent {
-            shield_address: receiver,
-            nullifier_hash,
+            blinded_nullifier,
             amount: preimage.amount,
         };
         claim_event.emit();

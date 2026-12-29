@@ -2055,6 +2055,12 @@ mod tests {
             assert!(pc_ok.success, "{contract}::private_claim failed: {:?}", pc_ok.failure);
             assert_eq!(after_pc.get_contract_slot(USER_ID, cid, 0).unwrap(), 20);
             assert_eq!(pc_ok.events.len(), 1);
+            let expected_blinded = poseidon(&[1338, nullifier[0], nullifier[1], nullifier[2], nullifier[3], 11, 22]);
+            assert_eq!(pc_ok.events[0].data.len(), 5, "{contract}::private_claim must emit 5-felt PrivateClaimEvent");
+            assert_eq!(&pc_ok.events[0].data[0..4], &expected_blinded);
+            assert_eq!(pc_ok.events[0].data[4], 20);
+            assert_ne!(&pc_ok.events[0].data[0..4], &nullifier);
+            assert_ne!(&pc_ok.events[0].data[0..4], &receiver);
 
             let (pc_replay, _) = exec_precompile(&after_pc, contract, "private_claim", &priv_ctx, &priv_inputs);
             assert!(!pc_replay.success);
