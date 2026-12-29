@@ -779,6 +779,40 @@ impl<F: Clone + From<u32> + ContextFelt, C> AstVisitor<F, C> for TypeChecker<F, 
                     location,
                 }));
             }
+            IntrinsicExprNode::GetOtherUserContractStateHashAtCheckpoint {
+                checkpoint_id,
+                contract_state_tree_height,
+                user_id,
+                contract_id,
+                slot_index,
+                location,
+            } => {
+                let checkpoint_id = self.visit_expr(checkpoint_id, ctx)?;
+                let contract_state_tree_height = self.visit_expr(contract_state_tree_height, ctx)?;
+                let user_id = self.visit_expr(user_id, ctx)?;
+                let contract_id = self.visit_expr(contract_id, ctx)?;
+                let slot_index = self.visit_expr(slot_index, ctx)?;
+                for arg in [&checkpoint_id, &contract_state_tree_height, &user_id, &contract_id, &slot_index] {
+                    if !self.unify(arg.ty(), FELT_TYPE, ctx) {
+                        return Err(Error::TypeMismatch {
+                            location: arg.location(),
+                            expected: vec![FELT_TYPE],
+                            found: arg.ty(),
+                        });
+                    }
+                }
+                return Ok(CheckedExprNode::Intrinsic(
+                    CheckedIntrinsicExprNode::GetOtherUserContractStateHashAtCheckpoint {
+                        checkpoint_id: self.program.exprs.alloc_item(checkpoint_id),
+                        contract_state_tree_height: self.program.exprs.alloc_item(contract_state_tree_height),
+                        user_id: self.program.exprs.alloc_item(user_id),
+                        contract_id: self.program.exprs.alloc_item(contract_id),
+                        slot_index: self.program.exprs.alloc_item(slot_index),
+                        type_id: HASH_TYPE,
+                        location,
+                    },
+                ));
+            }
             IntrinsicExprNode::CSetStateHashAt {
                 slot_index,
                 new_value,

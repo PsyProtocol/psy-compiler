@@ -106,6 +106,7 @@ impl<F> CheckedExprNode<F> {
                 CheckedIntrinsicExprNode::ImtContainsOtherUser { type_id, .. } => type_id.clone(),
                 CheckedIntrinsicExprNode::GetOtherContractStateHashAt { type_id, .. } => type_id.clone(),
                 CheckedIntrinsicExprNode::GetOtherUserContractStateHashAt { type_id, .. } => type_id.clone(),
+                CheckedIntrinsicExprNode::GetOtherUserContractStateHashAtCheckpoint { type_id, .. } => type_id.clone(),
                 CheckedIntrinsicExprNode::CSetStateHashAt { type_id, .. } => type_id.clone(),
                 CheckedIntrinsicExprNode::ImtSet { type_id, .. } => type_id.clone(),
                 CheckedIntrinsicExprNode::ImtContains { type_id, .. } => type_id.clone(),
@@ -187,6 +188,7 @@ impl<F> CheckedExprNode<F> {
                 CheckedIntrinsicExprNode::ImtContainsOtherUser { location, .. } => location.clone(),
                 CheckedIntrinsicExprNode::GetOtherContractStateHashAt { location, .. } => location.clone(),
                 CheckedIntrinsicExprNode::GetOtherUserContractStateHashAt { location, .. } => location.clone(),
+                CheckedIntrinsicExprNode::GetOtherUserContractStateHashAtCheckpoint { location, .. } => location.clone(),
                 CheckedIntrinsicExprNode::CSetStateHashAt { location, .. } => location.clone(),
                 CheckedIntrinsicExprNode::ImtSet { location, .. } => location.clone(),
                 CheckedIntrinsicExprNode::ImtContains { location, .. } => location.clone(),
@@ -353,6 +355,17 @@ mod accessor_tests {
             }),
             Box::new(|t, l| {
                 CheckedIntrinsicExprNode::GetOtherUserContractStateHashAt {
+                    contract_state_tree_height: e,
+                    user_id: e,
+                    contract_id: e,
+                    slot_index: e,
+                    type_id: TypeId(t),
+                    location: l,
+                }
+            }),
+            Box::new(|t, l| {
+                CheckedIntrinsicExprNode::GetOtherUserContractStateHashAtCheckpoint {
+                    checkpoint_id: e,
                     contract_state_tree_height: e,
                     user_id: e,
                     contract_id: e,

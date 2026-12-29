@@ -276,6 +276,31 @@ where
                 location: loc,
             })
         }
+        Token::IntrinsicCtxGetOtherUserContractStateHashAtCheckpoint => {
+            parser.cursor.advance();
+            (|| -> Result<IntrinsicExprNode> {
+                parser.cursor.expect(&Token::LParen)?;
+                let checkpoint_id = parse_arg_expr(parser)?;
+                parser.cursor.expect(&Token::Comma)?;
+                let contract_state_tree_height = parse_arg_expr(parser)?;
+                parser.cursor.expect(&Token::Comma)?;
+                let user_id = parse_arg_expr(parser)?;
+                parser.cursor.expect(&Token::Comma)?;
+                let contract_id = parse_arg_expr(parser)?;
+                parser.cursor.expect(&Token::Comma)?;
+                let slot_index = parse_arg_expr(parser)?;
+                eat_optional_comma(parser);
+                parser.cursor.expect(&Token::RParen)?;
+                Ok(IntrinsicExprNode::GetOtherUserContractStateHashAtCheckpoint {
+                    checkpoint_id,
+                    contract_state_tree_height,
+                    user_id,
+                    contract_id,
+                    slot_index,
+                    location: loc(parser, start),
+                })
+            })()
+        }
 
         // ─── IMT ──────────────────────────────────────────────────────────
         Token::IntrinsicImtGet => {

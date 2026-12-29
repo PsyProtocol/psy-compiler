@@ -109,6 +109,8 @@ pub enum Token<'input> {
     IntrinsicCtxGetOtherContractStateHashAt,
     #[token("__ctx_get_other_user_contract_state_hash_at")]
     IntrinsicCtxGetOtherUserContractStateHashAt,
+    #[token("__ctx_get_other_user_contract_state_hash_at_checkpoint")]
+    IntrinsicCtxGetOtherUserContractStateHashAtCheckpoint,
     #[token("__ctx_set_state_hash_at")]
     IntrinsicCtxSetStateHashAt,
     #[token("__imt_get")]

@@ -178,6 +178,15 @@ pub enum CheckedIntrinsicExprNode {
         type_id: TypeId,
         location: Location,
     },
+    GetOtherUserContractStateHashAtCheckpoint {
+        checkpoint_id: ExprId,
+        contract_state_tree_height: ExprId,
+        user_id: ExprId,
+        contract_id: ExprId,
+        slot_index: ExprId,
+        type_id: TypeId,
+        location: Location,
+    },
     CSetStateHashAt {
         slot_index: ExprId,
         new_value: ExprId,

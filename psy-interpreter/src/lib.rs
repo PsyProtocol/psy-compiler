@@ -2048,7 +2048,6 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         let value = if is_current {
                             self.context.imt_get_value(key, base_offset, capacity)
                         } else {
-                            self.assert_other_user_is_not_self(user_id);
                             self.context
                                 .imt_get_other_user_value(contract_state_tree_height, user_id, contract_id, key, base_offset, capacity)
                         };
@@ -2082,11 +2081,35 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         let user_id = self.interpret_expr(program, user_id.clone(), ctx)?.to_felt();
                         let contract_id = self.interpret_expr(program, contract_id.clone(), ctx)?.to_felt();
                         let slot_index = self.interpret_expr(program, slot_index.clone(), ctx)?.to_felt();
-                        self.assert_other_user_is_not_self(user_id);
                         CheckedValueRef::from_vec(
                             type_id.clone(),
                             self.context
                                 .get_other_user_contract_state_hash_at(contract_state_tree_height, user_id, contract_id, slot_index),
+                        )
+                    }
+                    CheckedIntrinsicExprNode::GetOtherUserContractStateHashAtCheckpoint {
+                        checkpoint_id,
+                        contract_state_tree_height,
+                        user_id,
+                        contract_id,
+                        slot_index,
+                        type_id,
+                        ..
+                    } => {
+                        let checkpoint_id = self.interpret_expr(program, checkpoint_id.clone(), ctx)?.to_felt();
+                        let contract_state_tree_height = self.interpret_expr(program, contract_state_tree_height.clone(), ctx)?.to_felt();
+                        let user_id = self.interpret_expr(program, user_id.clone(), ctx)?.to_felt();
+                        let contract_id = self.interpret_expr(program, contract_id.clone(), ctx)?.to_felt();
+                        let slot_index = self.interpret_expr(program, slot_index.clone(), ctx)?.to_felt();
+                        CheckedValueRef::from_vec(
+                            type_id.clone(),
+                            self.context.get_other_user_contract_state_hash_at_checkpoint(
+                                checkpoint_id,
+                                contract_state_tree_height,
+                                user_id,
+                                contract_id,
+                                slot_index,
+                            ),
                         )
                     }
                     CheckedIntrinsicExprNode::CSetStateHashAt {
@@ -2141,7 +2164,6 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         let present = if is_current {
                             self.context.imt_contains(key, base_offset, capacity)
                         } else {
-                            self.assert_other_user_is_not_self(user_id);
                             self.context
                                 .imt_contains_other_user(contract_state_tree_height, user_id, contract_id, key, base_offset, capacity)
                         };
@@ -2158,7 +2180,6 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         let user_id = self.interpret_expr(program, user_id.clone(), ctx)?.to_felt();
                         let contract_id = self.interpret_expr(program, contract_id.clone(), ctx)?.to_felt();
                         let offset = self.interpret_expr(program, offset.clone(), ctx)?.to_felt();
-                        self.assert_other_user_is_not_self(user_id);
                         let value = self.context.op_get_state_felt(contract_state_tree_height, contract_id, user_id, offset);
                         return Ok(CheckedValueRef::from_felt(value));
                     }
@@ -2272,7 +2293,6 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         if self.is_constant(length) && length_value == 0 {
                             return Ok(CheckedValueRef::from_vec(UNKOWN_TYPE, Vec::new()));
                         }
-                        self.assert_other_user_is_not_self(user_id);
                         let values =
                             self.context
                                 .get_other_user_contract_state_range_at(contract_state_tree_height, user_id, contract_id, offset, length);
@@ -3398,15 +3418,6 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
             });
         }
         Ok(())
-    }
-
-    fn assert_other_user_is_not_self(&mut self, user_id: F) {
-        if self.context.get_op_type(user_id) != DPNOpType::GetUserId {
-            let current_user_id = self.context.get_user_id();
-            let is_other_user = self.context.op_neq(user_id, current_user_id);
-            self.context
-                .assert_true(is_other_user, "other-user state read must not alias current user_id");
-        }
     }
 
     pub fn is_constant(&self, value: F) -> bool {

@@ -143,6 +143,14 @@ pub enum IntrinsicExprNode {
         slot_index: ExprId,
         location: Location,
     },
+    GetOtherUserContractStateHashAtCheckpoint {
+        checkpoint_id: ExprId,
+        contract_state_tree_height: ExprId,
+        user_id: ExprId,
+        contract_id: ExprId,
+        slot_index: ExprId,
+        location: Location,
+    },
     CSetStateHashAt {
         slot_index: ExprId,
         new_value: ExprId,
@@ -285,6 +293,7 @@ impl IntrinsicExprNode {
             ImtContainsOtherUser { .. } => "__imt_contains_other_user",
             GetOtherContractStateHashAt { .. } => "__ctx_get_other_contract_state_hash_at",
             GetOtherUserContractStateHashAt { .. } => "__ctx_get_other_user_contract_state_hash_at",
+            GetOtherUserContractStateHashAtCheckpoint { .. } => "__ctx_get_other_user_contract_state_hash_at_checkpoint",
             CSetStateHashAt { .. } => "__ctx_set_state_hash_at",
             ImtSet { .. } => "__imt_set",
             ImtContains { .. } => "__imt_contains",
@@ -341,6 +350,7 @@ impl IntrinsicExprNode {
             | ImtContainsOtherUser { location, .. }
             | GetOtherContractStateHashAt { location, .. }
             | GetOtherUserContractStateHashAt { location, .. }
+            | GetOtherUserContractStateHashAtCheckpoint { location, .. }
             | CSetStateHashAt { location, .. }
             | ImtSet { location, .. }
             | ImtContains { location, .. }

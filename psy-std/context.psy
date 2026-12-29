@@ -131,6 +131,16 @@ pub fn get_other_user_contract_state_hash_at(contract_state_tree_height: Felt, u
     __ctx_get_other_user_contract_state_hash_at(contract_state_tree_height, user_id, contract_id, slot_index)
 }
 
+pub fn get_other_user_contract_state_hash_at_checkpoint(
+    checkpoint_id: Felt,
+    contract_state_tree_height: Felt,
+    user_id: Felt,
+    contract_id: Felt,
+    slot_index: Felt,
+) -> Hash {
+    __ctx_get_other_user_contract_state_hash_at_checkpoint(checkpoint_id, contract_state_tree_height, user_id, contract_id, slot_index)
+}
+
 pub fn cset_state_hash_at(slot_index: Felt, new_value: Hash) -> Hash {
     __ctx_set_state_hash_at(slot_index, new_value)
 }

@@ -868,6 +868,21 @@ impl<'a, F: ContextFelt + From<u32> + Debug + 'static, C: DPNContext<F>> AstVisi
                 self.visit_expr(contract_id.clone(), ctx)?,
                 self.visit_expr(slot_index.clone(), ctx)?
             )),
+            IntrinsicExprNode::GetOtherUserContractStateHashAtCheckpoint {
+                checkpoint_id,
+                contract_state_tree_height,
+                user_id,
+                contract_id,
+                slot_index,
+                ..
+            } => Ok(format!(
+                "__ctx_get_other_user_contract_state_hash_at_checkpoint({}, {}, {}, {}, {})",
+                self.visit_expr(checkpoint_id.clone(), ctx)?,
+                self.visit_expr(contract_state_tree_height.clone(), ctx)?,
+                self.visit_expr(user_id.clone(), ctx)?,
+                self.visit_expr(contract_id.clone(), ctx)?,
+                self.visit_expr(slot_index.clone(), ctx)?
+            )),
             IntrinsicExprNode::CSetStateHashAt { slot_index, new_value, .. } => Ok(format!(
                 "__ctx_set_state_hash_at({}, {})",
                 self.visit_expr(slot_index.clone(), ctx)?,

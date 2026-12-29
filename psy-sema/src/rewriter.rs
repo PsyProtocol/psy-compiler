@@ -1071,6 +1071,22 @@ impl<F: Clone + From<u32> + ContextFelt, C> Rewriter<F, C> for TypeChecker<F, C>
                     *slot_index = self.rewrite_expr(*slot_index, ctx)?;
                     *type_id = self.substitute_all(*type_id, ctx)?;
                 }
+                CheckedIntrinsicExprNode::GetOtherUserContractStateHashAtCheckpoint {
+                    checkpoint_id,
+                    contract_state_tree_height,
+                    user_id,
+                    contract_id,
+                    slot_index,
+                    type_id,
+                    ..
+                } => {
+                    *checkpoint_id = self.rewrite_expr(*checkpoint_id, ctx)?;
+                    *contract_state_tree_height = self.rewrite_expr(*contract_state_tree_height, ctx)?;
+                    *user_id = self.rewrite_expr(*user_id, ctx)?;
+                    *contract_id = self.rewrite_expr(*contract_id, ctx)?;
+                    *slot_index = self.rewrite_expr(*slot_index, ctx)?;
+                    *type_id = self.substitute_all(*type_id, ctx)?;
+                }
                 CheckedIntrinsicExprNode::CSetStateHashAt {
                     slot_index,
                     new_value,

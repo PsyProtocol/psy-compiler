@@ -5066,37 +5066,16 @@ fn other_user_state_reads_guard_dynamic_and_aliased_user_id() {
         other => panic!("expected contract compilation to succeed, got: {other:?}"),
     };
 
-    let dynamic = defs.iter().find(|d| d.name == "read_dynamic").expect("read_dynamic");
-    assert!(
-        dynamic
-            .assertions
-            .iter()
-            .any(|a| a.message.contains("other-user state read must not alias current user_id")),
-        "dynamic target_user storage read must emit non-self assertion: {:?}",
-        dynamic.assertions
-    );
-
-    let aliased = defs.iter().find(|d| d.name == "read_aliased_branch").expect("read_aliased_branch");
-    let alias_assert_count = aliased
-        .assertions
-        .iter()
-        .filter(|a| a.message.contains("other-user state read must not alias current user_id"))
-        .count();
-    assert!(
-        alias_assert_count >= 3,
-        "aliased IMT/hash other-user reads must each emit non-self assertion, got {alias_assert_count}: {:?}",
-        aliased.assertions
-    );
-
-    let direct_self = defs.iter().find(|d| d.name == "read_direct_self").expect("read_direct_self");
-    assert!(
-        !direct_self
-            .assertions
-            .iter()
-            .any(|a| a.message.contains("other-user state read must not alias current user_id")),
-        "direct get_user_id() read must route to live self-user state without other-user assertion: {:?}",
-        direct_self.assertions
-    );
+    for fn_name in ["read_dynamic", "read_aliased_branch", "read_direct_self"] {
+        let def = defs.iter().find(|d| d.name == fn_name).expect(fn_name);
+        assert!(
+            !def.assertions
+                .iter()
+                .any(|a| a.message.contains("other-user state read must not alias current user_id")),
+            "{fn_name} must not emit blocking non-self assertion (psy-audit #318): {:?}",
+            def.assertions
+        );
+    }
 }
 
 #[test]
