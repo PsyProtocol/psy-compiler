@@ -9,6 +9,13 @@ pub struct DepositLeafAppended {
     pub new_global_root: u256,
 }
 
+#[derive(Event)]
+pub struct ChainRootUpdated {
+    pub chain_index: Felt,
+    pub total_count: Felt,
+    pub new_chain_root: u256,
+}
+
 #[contract]
 #[derive(Storage)]
 pub struct PsyDepositTreeContract {
@@ -21,8 +28,7 @@ pub struct PsyDepositTreeContract {
     pub chain_roots: [u256; 256],
 
     pub agg_tree: [u256; 512],
-    pub recent_root_heads: [Felt; 256],
-    pub recent_roots: [[Hash; 32]; 256],
+    pub chain_root_hashes: [Hash; 256],
 }
 
 impl PsyDepositTreeContractRef {
@@ -58,18 +64,6 @@ impl PsyDepositTreeContractRef {
             limbs[0] as Felt, limbs[1] as Felt, limbs[2] as Felt, limbs[3] as Felt,
             limbs[4] as Felt, limbs[5] as Felt, limbs[6] as Felt, limbs[7] as Felt,
         ])
-    }
-
-    fn record_known_root(chain_index: Felt, root: u256) {
-        let c = PsyDepositTreeContractRef::new(ContractMetadata::current());
-        assert(chain_index < 256, "chain index out of range");
-        if root != 0u256 {
-            let known_key = Self::known_root_key(root);
-            let head = c.recent_root_heads[chain_index].get() as u32;
-            let slot = (head & 31u32) as Felt;
-            c.recent_roots[chain_index][slot] = known_key;
-            c.recent_root_heads[chain_index] = ((head + 1u32) & 31u32) as Felt;
-        };
     }
 
     fn get_chain_count_value(chain_index: Felt) -> Felt {
@@ -118,7 +112,9 @@ impl PsyDepositTreeContractRef {
         assert(next_global > old_global, "global count overflow");
         c.chain_counts[chain_index] = idx + 1;
         c.global_count = next_global;
-        c.chain_roots[chain_index] = Self::hash_to_wire_u256(current);
+        let wire_root = Self::hash_to_wire_u256(current);
+        c.chain_roots[chain_index] = wire_root;
+        c.chain_root_hashes[chain_index] = Self::known_root_key(wire_root);
 
         current
     }
@@ -191,11 +187,15 @@ impl PsyDepositTreeContractRef {
         c.chain_counts[chain_index] = total_count;
         c.global_count = next_global;
         c.chain_roots[chain_index] = new_chain_root;
+        c.chain_root_hashes[chain_index] = Self::known_root_key(new_chain_root);
 
-        // Record the newly finalized root in this chain's ring buffer without
-        // evicting recent history on idempotent retries (#575).
         if count_delta > 0 {
-            Self::record_known_root(chain_index, new_chain_root);
+            let root_event = ChainRootUpdated {
+                chain_index,
+                total_count,
+                new_chain_root,
+            };
+            root_event.emit();
         };
 
         // Update the 8-layer keccak agg tree
@@ -254,9 +254,6 @@ impl PsyDepositTreeContractRef {
             };
             i += 1;
         }
-
-        let final_chain_root = Self::get_chain_root_value(chain_index);
-        Self::record_known_root(chain_index, final_chain_root);
     }
 
     #[contract_method]
@@ -274,16 +271,12 @@ impl PsyDepositTreeContractRef {
             };
             i += 1;
         }
-
-        let final_chain_root = Self::get_chain_root_value(chain_index);
-        Self::record_known_root(chain_index, final_chain_root);
     }
 
     #[contract_method]
     pub fn append_deposit(chain_index: Felt, leaf: u256) {
         assert(chain_index < 256, "chain index out of range");
-        let new_chain_root = Self::append_deposit_leaf(chain_index, leaf);
-        Self::record_known_root(chain_index, new_chain_root);
+        let _new_chain_root = Self::append_deposit_leaf(chain_index, leaf);
     }
 
     #[contract_method]
@@ -294,14 +287,6 @@ impl PsyDepositTreeContractRef {
             let c = PsyDepositTreeContractRef::new(ContractMetadata::current());
             let latest = c.chain_roots[chain_index].get();
             known = latest == root;
-            let known_key = Self::known_root_key(root);
-            let recent: [Hash; 32] = c.recent_roots[chain_index].get();
-            for i in 0u32..32u32 {
-                let entry = recent[i as Felt];
-                if entry != [0, 0, 0, 0] && entry == known_key {
-                    known = true;
-                };
-            }
         };
         if known { 1 } else { 0 }
     }

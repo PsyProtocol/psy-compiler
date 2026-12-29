@@ -240,6 +240,7 @@ impl USDTTokenContractRef {
         deposit_root: u256,
         note_commitment: Hash,
         deposit_index: Felt,
+        deposit_checkpoint_id: Felt,
         r0: Felt,
         r1: Felt,
         proof: ShieldClaimProof
@@ -255,27 +256,27 @@ impl USDTTokenContractRef {
         ]);
         assert(shield_address == expected_shield_address, "shield address mismatch");
         assert(source_chain_index < 256, "source chain index out of range (0-255)");
-        let deposit_root_limbs = u256_to_le_words(deposit_root);
         assert(deposit_root != 0u256, "deposit root cannot be zero");
+        assert(deposit_checkpoint_id <= get_checkpoint_id(), "deposit checkpoint is in the future");
         let deposit_tree = PsyDepositTreeContractRef::new(ContractMetadata::new(
             Self::deposit_tree_contract_id(),
             Self::deposit_tree_user_id(),
         ));
+        let deposit_root_limbs = u256_to_le_words(deposit_root);
         let deposit_root_hash = Self::wire_u256_to_hash(deposit_root);
-        let known_key: Hash = hash([
+        let expected_root_key: Hash = hash([
             deposit_root_limbs[0] as Felt, deposit_root_limbs[1] as Felt, deposit_root_limbs[2] as Felt, deposit_root_limbs[3] as Felt,
             deposit_root_limbs[4] as Felt, deposit_root_limbs[5] as Felt, deposit_root_limbs[6] as Felt, deposit_root_limbs[7] as Felt,
         ]);
-        let latest_root = deposit_tree.chain_roots[source_chain_index].get();
-        let mut known: bool = latest_root == deposit_root;
-        let recent_roots: [Hash; 32] = deposit_tree.recent_roots[source_chain_index].get();
-        for i in 0u32..32u32 {
-            let entry = recent_roots[i as Felt];
-            if entry != [0, 0, 0, 0] && entry == known_key {
-                known = true;
-            };
-        }
-        assert(known, "deposit root is not known");
+        let root_slot_ref = deposit_tree.chain_root_hashes[source_chain_index];
+        let committed_root_key: Hash = get_other_user_contract_state_hash_at_checkpoint(
+            deposit_checkpoint_id,
+            root_slot_ref.metadata.contract_state_tree_height,
+            root_slot_ref.metadata.user_id,
+            root_slot_ref.metadata.contract_id,
+            root_slot_ref.offset / 4,
+        );
+        assert(committed_root_key == expected_root_key, "deposit root is not known");
 
         let preimage = ShieldClaimPublicInputsPreimage {
             shield_address,

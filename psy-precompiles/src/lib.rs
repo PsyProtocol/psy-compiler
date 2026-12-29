@@ -666,11 +666,11 @@ mod tests {
         const USDT_CID: u64 = 4;
         const ETH_CID: u64 = 6;
 
-        let make_ctx = |user_id: u64, contract_id: u64| ExecutionContext {
+        let make_ctx = |user_id: u64, contract_id: u64, checkpoint_id: u64| ExecutionContext {
             user_id,
             contract_id,
             caller_contract_id: contract_id,
-            checkpoint_id: 10,
+            checkpoint_id,
             nonce: 1,
             start_session_user_balance: 0,
             user_public_key_hash: [0; 4],
@@ -686,17 +686,22 @@ mod tests {
         let batch_2_fn = get_precompiled_contract_function_by_name("deposit_tree", "batch_append_deposits_2").unwrap();
         let get_chain_root_fn = get_precompiled_contract_function_by_name("deposit_tree", "get_chain_root").unwrap();
 
-        let bridge_ctx = make_ctx(BRIDGE_USER_ID, DEPOSIT_CID);
+        let bridge_ctx = make_ctx(BRIDGE_USER_ID, DEPOSIT_CID, 40);
         let mut state = InMemoryStateBackend::new();
 
-        // Push 40 distinct roots on chain 1 (> 32 ring capacity) to prove wrap-around never bricks (#575).
+        // Push 40 distinct roots on chain 1, snapshotting each checkpoint so historical claims can reference any past checkpoint.
         for n in 1u64..=40u64 {
             let mut inputs = vec![1u64, n];
             inputs.extend_from_slice(&root_for(n));
             let mut vm = VmExecutor::new(state.clone());
-            let res = vm.execute(set_chain_root_fn, &bridge_ctx, &inputs).unwrap();
+            let res = vm.execute(set_chain_root_fn, &make_ctx(BRIDGE_USER_ID, DEPOSIT_CID, n), &inputs).unwrap();
             assert!(res.success, "set_chain_root #{n} failed: {:?}", res.failure);
+            assert_eq!(res.events.len(), 1, "set_chain_root #{n} must emit ChainRootUpdated");
+            assert_eq!(res.events[0].data[0], 1);
+            assert_eq!(res.events[0].data[1], n);
+            assert_eq!(&res.events[0].data[2..10], &root_for(n));
             state = vm.apply_writes_to_state();
+            state.snapshot_checkpoint(n);
         }
 
         let check_known = |state: &InMemoryStateBackend, chain: u64, root: [u64; 8]| -> u64 {
@@ -708,26 +713,23 @@ mod tests {
             res.outputs[0]
         };
 
-        // Roots 9..=40 are in the 32-slot ring; roots 1..=8 were evicted; zero & other chain are unknown.
-        for n in 9u64..=40u64 {
-            assert_eq!(check_known(&state, 1, root_for(n)), 1, "root #{n} should be known");
-        }
-        for n in 1u64..=8u64 {
-            assert_eq!(check_known(&state, 1, root_for(n)), 0, "evicted root #{n} should be unknown");
-        }
+        // is_known_root checks the latest committed root; older/zero/other-chain roots return 0.
+        assert_eq!(check_known(&state, 1, root_for(40)), 1, "latest root #40 should be known");
+        assert_eq!(check_known(&state, 1, root_for(1)), 0, "historical root #1 is not latest");
         assert_eq!(check_known(&state, 1, [0; 8]), 0, "zero root must never be known");
         assert_eq!(check_known(&state, 2, root_for(40)), 0, "chain 1 root must not leak to chain 2");
 
-        // Idempotent replay of (total_count=40, root_40) 35 times must succeed and MUST NOT evict root #9.
-        for _ in 0..35 {
+        // Idempotent replay of (total_count=40, root_40) succeeds and emits no duplicate ChainRootUpdated event.
+        for _ in 0..3 {
             let mut inputs = vec![1u64, 40u64];
             inputs.extend_from_slice(&root_for(40));
             let mut vm = VmExecutor::new(state.clone());
             let res = vm.execute(set_chain_root_fn, &bridge_ctx, &inputs).unwrap();
             assert!(res.success, "idempotent replay failed: {:?}", res.failure);
+            assert!(res.events.is_empty(), "idempotent replay must not emit ChainRootUpdated");
             state = vm.apply_writes_to_state();
         }
-        assert_eq!(check_known(&state, 1, root_for(9)), 1, "idempotent retries must not evict root #9");
+        assert_eq!(check_known(&state, 1, root_for(40)), 1, "latest root #40 remains known after replay");
 
         // Unchanged total_count with a different root must fail closed.
         let mut mismatch_inputs = vec![1u64, 40u64];
@@ -779,8 +781,6 @@ mod tests {
         let batch_res = vm.execute(batch_2_fn, &bridge_ctx, &batch_inputs).unwrap();
         assert!(batch_res.success, "batch_append_deposits_2 failed: {:?}", batch_res.failure);
         state = vm.apply_writes_to_state();
-        // recent_root_heads starts at felt offset 71948; chain 2 head is at 71948 + 2 = 71950.
-        assert_eq!(state.get_contract_slot(BRIDGE_USER_ID, DEPOSIT_CID, 71950).unwrap(), 1);
         let mut vm = VmExecutor::new(state.clone());
         let final_root_out = vm.execute(get_chain_root_fn, &bridge_ctx, &[2u64]).unwrap();
         assert!(final_root_out.success);
@@ -831,16 +831,16 @@ mod tests {
             out.outputs.try_into().unwrap()
         };
 
-        // Cross-contract check: both token and usdt_token claim_deposit recognize ring-buffered roots
-        // and reject evicted/zero roots before reaching ShieldClaimProof verification.
-        let claim_error = |contract_name: &str, contract_id: u64, root: [u64; 8]| -> String {
+        // Cross-contract check: token, usdt_token, and eth_token claim_deposit verify historical roots
+        // at ANY past deposit_checkpoint_id (even root #1 after 39 newer roots) and reject wrong/future/zero roots.
+        let claim_error = |contract_name: &str, contract_id: u64, root: [u64; 8], deposit_checkpoint_id: u64| -> String {
             let fn_def = get_precompiled_contract_function_by_name(contract_name, "claim_deposit").unwrap();
             let user_id = 77u64;
-            let ctx = make_ctx(user_id, contract_id);
+            let ctx = make_ctx(user_id, contract_id, 40);
             let r0 = 11u64;
             let r1 = 22u64;
             let shield_addr = poseidon_hash_4([user_id, 1337, r0, r1]);
-            let mut inputs = Vec::with_capacity(105);
+            let mut inputs = Vec::with_capacity(106);
             inputs.extend_from_slice(&[1, 2, 3, 4]); // nullifier_hash
             inputs.extend_from_slice(&shield_addr); // shield_address
             inputs.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]); // token_address
@@ -849,20 +849,33 @@ mod tests {
             inputs.extend_from_slice(&root); // deposit_root
             inputs.extend_from_slice(&[5, 6, 7, 8]); // note_commitment
             inputs.push(0); // deposit_index
+            inputs.push(deposit_checkpoint_id);
             inputs.push(r0);
             inputs.push(r1);
             inputs.extend(std::iter::repeat(0u64).take(65)); // dummy ShieldClaimProof
             let mut vm = VmExecutor::new(state.clone());
-            let res = vm.execute(fn_def, &ctx, &inputs).unwrap();
-            assert!(!res.success);
-            res.failure.unwrap().message
+            match vm.execute(fn_def, &ctx, &inputs) {
+                Ok(res) => {
+                    assert!(!res.success);
+                    res.failure.unwrap().message
+                }
+                Err(err) => err.to_string(),
+            }
         };
 
         for (name, cid) in [("token", TOKEN_CID), ("usdt_token", USDT_CID), ("eth_token", ETH_CID)] {
-            assert_eq!(claim_error(name, cid, [0; 8]), "deposit root cannot be zero");
-            assert_eq!(claim_error(name, cid, root_for(1)), "deposit root is not known");
-            let known_msg = claim_error(name, cid, root_for(9));
-            assert_ne!(known_msg, "deposit root is not known", "{name} must accept ring root #9");
+            assert_eq!(claim_error(name, cid, [0; 8], 1), "deposit root cannot be zero");
+            let future_err = claim_error(name, cid, root_for(40), 41);
+            assert!(
+                future_err == "deposit checkpoint is in the future"
+                    || future_err.contains("exceeds current checkpoint"),
+                "unexpected future checkpoint rejection for {name}: {future_err}"
+            );
+            assert_eq!(claim_error(name, cid, root_for(1), 40), "deposit root is not known");
+            let hist_msg = claim_error(name, cid, root_for(1), 1);
+            assert_ne!(hist_msg, "deposit root is not known", "{name} must accept historical root #1 at checkpoint 1");
+            let latest_msg = claim_error(name, cid, root_for(40), 40);
+            assert_ne!(latest_msg, "deposit root is not known", "{name} must accept latest root #40 at checkpoint 40");
         }
     }
 
@@ -2060,7 +2073,7 @@ mod tests {
             let dep_proof_root = merkle_root_16(dep_leaf, &siblings, 0);
 
             let build_dep_inputs = |shield: [u64; 4], amt: [u64; 8], chain: u64, proof_idx: u64| {
-                let mut v = Vec::with_capacity(105);
+                let mut v = Vec::with_capacity(106);
                 v.extend_from_slice(&nullifier);
                 v.extend_from_slice(&shield);
                 v.extend_from_slice(&token_addr);
@@ -2069,6 +2082,7 @@ mod tests {
                 v.extend_from_slice(&deposit_root);
                 v.extend_from_slice(&note_commitment);
                 v.push(0);
+                v.push(CHECKPOINT_ID);
                 v.push(11);
                 v.push(22);
                 v.extend(std::iter::repeat(0u64).take(64));

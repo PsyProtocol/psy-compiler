@@ -147,6 +147,7 @@ fn claim_deposit_canonical_abi_preserves_bridge_identity_and_proof_shape() {
             param("deposit_root", primitive(PrimitiveTypeName::U256), 8),
             param("note_commitment", primitive(PrimitiveTypeName::Hash), 4),
             param("deposit_index", primitive(PrimitiveTypeName::Felt), 1),
+            param("deposit_checkpoint_id", primitive(PrimitiveTypeName::Felt), 1),
             param("r0", primitive(PrimitiveTypeName::Felt), 1),
             param("r1", primitive(PrimitiveTypeName::Felt), 1),
             param("proof", TypeRef::Struct { name: "ShieldClaimProof".to_string() }, 65),
