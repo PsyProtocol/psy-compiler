@@ -5,7 +5,9 @@ mod execute_cmd;
 mod fmt_cmd;
 mod generate_abi_cmd;
 mod init_cmd;
+mod method_cache;
 mod new_cmd;
+mod sync_privacy_fingerprints;
 mod test_cmd;
 pub(crate) mod test_helpers;
 
@@ -29,6 +31,10 @@ pub(crate) async fn start_cli() -> Result<()> {
         DargoCommand::New(args) => new_cmd::run(args, config),
         DargoCommand::Init(args) => init_cmd::run(args, config),
         DargoCommand::Compile(args) => with_workspace(args, config, compile_cmd::run),
+        DargoCommand::SyncPrivacyFingerprints(args) => sync_privacy_fingerprints::run(args).map_err(CliError::from),
+        DargoCommand::Genesis { output, artifacts } => {
+            method_cache::write_genesis(&output, artifacts.into_iter()).map_err(CliError::from)
+        }
         DargoCommand::Execute(args) => with_workspace_async(args, config, execute_cmd::run).await,
         DargoCommand::Test(args) => test_cmd::run(args).await,
         DargoCommand::Fmt(args) => fmt_cmd::run(args),
@@ -53,8 +59,17 @@ struct DargoCli {
 enum DargoCommand {
     New(new_cmd::NewCommand),
     Init(init_cmd::InitCommand),
-    #[command(alias = "build")]
+    /// Compile the program and cache method circuit fingerprints
     Compile(compile_cmd::CompileCommand),
+    /// Sync the privacy fingerprint library from circuits.json
+    SyncPrivacyFingerprints(sync_privacy_fingerprints::SyncPrivacyFingerprintsCommand),
+    /// Generate genesis deployments from compiled contract artifacts
+    Genesis {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(required = true)]
+        artifacts: Vec<PathBuf>,
+    },
     Execute(execute_cmd::ExecuteCommand),
     Test(test_cmd::TestCommand),
     Fmt(fmt_cmd::FmtCommand),

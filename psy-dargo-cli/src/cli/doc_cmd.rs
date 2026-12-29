@@ -23,7 +23,7 @@ use psy_vm::{
     vm::exec::PsyEvalSessionResult,
 };
 
-use crate::cli::{compile_cmd::compile_workspace_full, execute_cmd::ExecuteCommand, test_helpers::prepare_environment_with_real_contract};
+use crate::cli::{compile_cmd::compile_workspace, execute_cmd::ExecuteCommand, test_helpers::prepare_environment_with_real_contract};
 
 pub fn find_contract_method_by_name(
     ctx: &mut TypeCheckerVisitorContext<SymFeltRef, QExecContext>,
@@ -260,7 +260,7 @@ impl Deref for FunctionNode {
 
 pub(crate) async fn run_doc(args: ExecuteCommand, workspace: Workspace) -> crate::errors::Result<()> {
     // Compile the full workspace in order to generate any build artifacts.
-    let compilation_result = compile_workspace_full(&workspace, &args.compile_options)?;
+    let compilation_result = compile_workspace(&workspace, &args.compile_options, false)?;
     let mut comment_input_parameters = HashMap::with_capacity(compilation_result.circuit_definitions.len());
     let mut comment_output_parameters = HashMap::with_capacity(compilation_result.circuit_definitions.len());
     for result in &compilation_result.circuit_definitions {

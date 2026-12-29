@@ -599,25 +599,35 @@ fn run(args: &CliArgs) -> anyhow::Result<()> {
     fs::create_dir_all(&args.output_dir)
         .map_err(|e| anyhow::anyhow!("Failed to create {}: {}", args.output_dir.display(), e))?;
 
+    // The node watches ABI files and circuits.json by modification time.
+    let mut written = 0;
     for (i, (output, entry)) in prepared_abis.iter().zip(precompiles.iter()).enumerate() {
         let abi_path = args.output_dir.join(&output.abi_filename);
-        write_bytes_atomically(&abi_path, output.pretty_abi.as_bytes())
-            .with_context(|| format!("Failed to write {}", abi_path.display()))?;
+        let bytes = output.pretty_abi.as_bytes();
+        if !fs::read(&abi_path).is_ok_and(|existing| existing == bytes) {
+            write_bytes_atomically(&abi_path, bytes)
+                .with_context(|| format!("Failed to write {}", abi_path.display()))?;
+            written += 1;
+        }
         println!(
             "[{}] contract={} name={} abi_file={}",
             i, output.contract_name, entry.name, output.abi_filename
         );
     }
 
-    write_bytes_atomically(&args.circuits_path, updated_circuits.as_bytes())
-        .with_context(|| format!("Failed to update {}", args.circuits_path.display()))?;
+    let circuits_changed = updated_circuits != existing_circuits_raw;
+    if circuits_changed {
+        write_bytes_atomically(&args.circuits_path, updated_circuits.as_bytes())
+            .with_context(|| format!("Failed to update {}", args.circuits_path.display()))?;
+    }
 
     println!();
     println!(
-        "Written {} ABI file(s) to {} and updated {}",
+        "Wrote {written} of {} ABI file(s) to {}. {} {}",
         args.inputs.len(),
         args.output_dir.display(),
-        args.circuits_path.display()
+        args.circuits_path.display(),
+        if circuits_changed { "updated" } else { "unchanged" }
     );
 
     Ok(())
@@ -1018,6 +1028,27 @@ mod tests {
                 })
             );
             assert!(precompiles[idx].get("abi_path").is_none());
+        }
+
+        // A second run must leave every watched file untouched.
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let mut watched: Vec<_> = expected_files.iter().map(|name| output_dir.join(name)).collect();
+        watched.push(circuits_path.clone());
+        for path in &watched {
+            fs::File::options().write(true).open(path).unwrap().set_modified(stamp).unwrap();
+        }
+        run(&cli_args).unwrap();
+        for path in &watched {
+            assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), stamp, "{}", path.display());
+        }
+
+        // Repair a stale ABI without rewriting its siblings or the manifest.
+        let expected = fs::read(&watched[0]).unwrap();
+        fs::write(&watched[0], b"{}").unwrap();
+        run(&cli_args).unwrap();
+        assert_eq!(fs::read(&watched[0]).unwrap(), expected);
+        for path in &watched[1..] {
+            assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), stamp, "{}", path.display());
         }
 
         // Fail-closed check: invalid circuits.json aborts before creating output_dir or writing ABIs.

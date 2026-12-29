@@ -387,6 +387,7 @@ pub struct Interpreter<F: Clone + From<u32>, C> {
     /// case and must be rejected before the Rust stack overflows (M3).
     active_functions: HashSet<TypeId>,
     in_logical_rhs: bool,
+    positional_state_ranges: Vec<std::ops::Range<u64>>,
     _marker: std::marker::PhantomData<F>,
 }
 
@@ -427,6 +428,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
             total_loop_iterations: 0,
             active_functions: HashSet::new(),
             in_logical_rhs: false,
+            positional_state_ranges: vec![0..64],
             _marker: std::marker::PhantomData,
         }
     }
@@ -673,6 +675,11 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         let scope_id = ctx.symbols[ModuleId::root()].scope_id;
         let explicit_contract_name = contract_name.map(|name| ctx.intern(name.into()));
         let contract_definition = self.find_contract_definition(ctx, explicit_contract_name)?;
+        self.positional_state_ranges = match contract_definition {
+            Some(id) => psy_abi::AbiExtractor::new("contract".into())
+                .positional_state_ranges(&mut ctx.program, id).map_err(|err| anyhow::anyhow!("{err}"))?,
+            None => vec![0..64],
+        };
         let resolved_contract_name = contract_definition.and_then(|id| {
             let node = ctx.definition(id).as_struct()?;
             (explicit_contract_name.is_some() || (method_names.is_empty() && node.attrs.iter().any(|attr| ctx.ident(attr.name).0 == "contract")))
@@ -1365,6 +1372,32 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         *limbs = std::array::from_fn(|i| if i < N { revalidated[i].clone() } else { zero.clone() });
     }
 
+    // A skipped command still needs a valid Merkle path. Keep the original
+    // identity, width and write condition. Hash indices count four-felt leaves.
+    fn guard_state_index(&mut self, index: F, current_contract: bool, hash: bool, width: u64) -> Result<F> {
+        // A dynamic external target has no locally known Map opening. Even
+        // leaf zero may be reserved, so leave its authenticated read intact.
+        if !current_contract || self.current_branch_activity() == Some(true) {
+            return Ok(index);
+        }
+        let unit = if hash { 4 } else { 1 };
+        if self.is_constant(index) {
+            let start = self.context.get_constant_value(index).checked_mul(unit);
+            if start.is_some_and(|n| self.positional_state_ranges.iter().any(|r| {
+                r.start <= n && n.checked_add(width).is_some_and(|end| end <= r.end)
+            })) {
+                return Ok(index);
+            }
+        }
+        let range = self.positional_state_ranges.iter().find(|r| r.end - r.start >= width)
+            .ok_or_else(|| Error::SemaError(SemaError::CommonError(psy_common::Error::Message(
+                format!("no positional state range fits an inactive proof of {width} felts"),
+            ))))?;
+        let condition = self.context.get_current_condition();
+        let fallback = self.context.op_const(range.start / unit);
+        Ok(self.context.op_select(condition, index, fallback))
+    }
+
     fn guard_divisor(&mut self, l: F, r: F, is_u32: bool, location: Option<Location>) -> Result<F> {
         let divisor = if self.is_constant(r) && self.context.get_constant_value(r) != 0 {
             r
@@ -1393,7 +1426,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                     Add => a + b > u32::MAX as u64,
                     Sub => a < b,
                     Mul => a * b > u32::MAX as u64,
-                    // The VM checks the field residue of exponentiation.
+                    // Use the same checked integer power as the VM.
                     Pow => u32_exp("u32 exp", a, b).is_err(),
                     _ => false,
                 }
@@ -1407,6 +1440,8 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                 let zero = self.context.op_const_u32(0);
                 let l = self.context.op_select(condition, *l, zero);
                 let r = self.context.op_select(condition, *r, zero);
+                let l = self.context.op_cast_u32(l);
+                let r = self.context.op_cast_u32(r);
                 return Ok(match operator {
                     Add => self.context.op_u32_add(l, r),
                     Sub => self.context.op_u32_sub(l, r),
@@ -1416,6 +1451,13 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                 });
             }
         }
+        // State reads and selects can represent a source u32 as a felt.
+        // Apply branch guards before narrowing, including the divisor below.
+        let (left, right) = match operator {
+            Add | Sub | Mul | Pow => (self.context.op_cast_u32(*l), self.context.op_cast_u32(*r)),
+            _ => (*l, *r),
+        };
+        let (l, r) = (&left, &right);
         Ok(match operator {
             Add => self.context.op_u32_add(l.clone(), r.clone()),
             Sub => self.context.op_u32_sub(l.clone(), r.clone()),
@@ -1423,10 +1465,15 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
             Div | Mod => {
                 // Both branches are evaluated before their results are selected.
                 let divisor = self.guard_divisor(*l, *r, true, location)?;
+                let condition = self.context.get_current_condition();
+                let zero = self.context.op_const_u32(0);
+                let dividend = self.context.op_select(condition, *l, zero);
+                let dividend = self.context.op_cast_u32(dividend);
+                let divisor = self.context.op_cast_u32(divisor);
                 if operator == Div {
-                    self.context.op_u32_div(*l, divisor)
+                    self.context.op_u32_div(dividend, divisor)
                 } else {
-                    self.context.op_u32_mod(*l, divisor)
+                    self.context.op_u32_mod(dividend, divisor)
                 }
             },
             Pow => self.context.op_u32_exp(l.clone(), r.clone()),
@@ -1787,9 +1834,9 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         })
     }
 
-    // Arithmetic gates exist even when a symbolic short-circuit skips the RHS.
+    // A flattened branch or short-circuit RHS still evaluates its gates.
     // Give checked operations harmless operands on that path only.
-    fn logical_rhs_operand(&mut self, value: &CheckedValueRef<F>, fallback: u32) -> CheckedValueRef<F> {
+    fn guard_branch_operand(&mut self, value: &CheckedValueRef<F>, fallback: u32) -> CheckedValueRef<F> {
         let gate = self.context.get_current_condition();
         match &*value.borrow() {
             CheckedValue::Felt(n) => CheckedValueRef::from_felt(self.context.op_select(gate, *n, F::from(fallback))),
@@ -1839,8 +1886,8 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                     result => return result,
                 }
             }
-            let lhs = self.logical_rhs_operand(&lhs_value, 0);
-            let rhs = self.logical_rhs_operand(&rhs_value, u32::from(matches!(binary_node.operator, Div | Mod)));
+            let lhs = self.guard_branch_operand(&lhs_value, 0);
+            let rhs = self.guard_branch_operand(&rhs_value, u32::from(matches!(binary_node.operator, Div | Mod)));
             return self.lower_binary_values(binary_node, &lhs, &rhs);
         }
         self.lower_binary_values(binary_node, &lhs_value, &rhs_value)
@@ -1924,8 +1971,8 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         let original = old_value;
         let guarded;
         let (old_value, value) = if self.in_logical_rhs && operator != Eq {
-            guarded = self.logical_rhs_operand(old_value, 0);
-            (&guarded, self.logical_rhs_operand(&value, u32::from(matches!(operator, DivAssign | ModAssign))))
+            guarded = self.guard_branch_operand(old_value, 0);
+            (&guarded, self.guard_branch_operand(&value, u32::from(matches!(operator, DivAssign | ModAssign))))
         } else {
             (old_value, value)
         };
@@ -2013,6 +2060,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                     }
                     CheckedIntrinsicExprNode::GetStateHashAt { slot_index, type_id, .. } => {
                         let slot_index = self.interpret_expr(program, slot_index.clone(), ctx)?.to_felt();
+                        let slot_index = self.guard_state_index(slot_index, true, true, 4)?;
                         CheckedValueRef::from_vec(type_id.clone(), self.context.get_state_hash_at(slot_index))
                     }
                     CheckedIntrinsicExprNode::ImtGet {
@@ -2081,6 +2129,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         let user_id = self.interpret_expr(program, user_id.clone(), ctx)?.to_felt();
                         let contract_id = self.interpret_expr(program, contract_id.clone(), ctx)?.to_felt();
                         let slot_index = self.interpret_expr(program, slot_index.clone(), ctx)?.to_felt();
+                        let slot_index = self.guard_state_index(slot_index, self.context.get_op_type(contract_id) == DPNOpType::GetContractId, true, 4)?;
                         CheckedValueRef::from_vec(
                             type_id.clone(),
                             self.context
@@ -2101,6 +2150,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         let user_id = self.interpret_expr(program, user_id.clone(), ctx)?.to_felt();
                         let contract_id = self.interpret_expr(program, contract_id.clone(), ctx)?.to_felt();
                         let slot_index = self.interpret_expr(program, slot_index.clone(), ctx)?.to_felt();
+                        let slot_index = self.guard_state_index(slot_index, self.context.get_op_type(contract_id) == DPNOpType::GetContractId, true, 4)?;
                         CheckedValueRef::from_vec(
                             type_id.clone(),
                             self.context.get_other_user_contract_state_hash_at_checkpoint(
@@ -2120,6 +2170,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                     } => {
                         let new_value = self.interpret_expr(program, new_value.clone(), ctx)?.to_array();
                         let slot_index = self.interpret_expr(program, slot_index.clone(), ctx)?.to_felt();
+                        let slot_index = self.guard_state_index(slot_index, true, true, 4)?;
                         CheckedValueRef::from_vec(type_id.clone(), self.context.cset_state_hash_at(slot_index, new_value))
                     }
                     CheckedIntrinsicExprNode::ImtSet {
@@ -2180,14 +2231,16 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         let user_id = self.interpret_expr(program, user_id.clone(), ctx)?.to_felt();
                         let contract_id = self.interpret_expr(program, contract_id.clone(), ctx)?.to_felt();
                         let offset = self.interpret_expr(program, offset.clone(), ctx)?.to_felt();
+                        let offset = self.guard_state_index(offset, self.context.get_op_type(contract_id) == DPNOpType::GetContractId, false, 1)?;
                         let value = self.context.op_get_state_felt(contract_state_tree_height, contract_id, user_id, offset);
                         return Ok(CheckedValueRef::from_felt(value));
                     }
                     CheckedIntrinsicExprNode::StorageWrite { offset, value, .. } => {
                         let offset = self.interpret_expr(program, offset.clone(), ctx)?;
                         let value = self.interpret_expr(program, value.clone(), ctx)?;
+                        let offset = self.guard_state_index(offset.to_felt(), true, false, 1)?;
                         return Ok(CheckedValueRef::from_felt(
-                            self.context.op_set_state_felt(offset.to_felt(), value.to_felt()),
+                            self.context.op_set_state_felt(offset, value.to_felt()),
                         ));
                     }
                     CheckedIntrinsicExprNode::Hash { data, type_id, .. } => {
@@ -2196,7 +2249,15 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                     }
                     CheckedIntrinsicExprNode::Keccak256 { data, type_id, .. } => {
                         let data = self.interpret_expr(program, data.clone(), ctx)?;
-                        let limbs = self.context.keccak256(&data.to_felts()).to_vec();
+                        let mut words = data.to_felts();
+                        if self.current_branch_activity() != Some(true) {
+                            let condition = self.context.get_current_condition();
+                            let zero = self.context.op_const_u32(0);
+                            for word in &mut words {
+                                *word = self.context.op_select(condition, *word, zero);
+                            }
+                        }
+                        let limbs = self.context.keccak256(&words).to_vec();
                         let values = limbs.into_iter().map(CheckedValueRef::from_u32).collect();
                         return Ok(CheckedValueRef::new_rc(CheckedValue::Array(type_id.clone(), values)));
                     }
@@ -2293,6 +2354,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                         if self.is_constant(length) && length_value == 0 {
                             return Ok(CheckedValueRef::from_vec(UNKOWN_TYPE, Vec::new()));
                         }
+                        let offset = self.guard_state_index(offset, self.context.get_op_type(contract_id) == DPNOpType::GetContractId, false, length_value)?;
                         let values =
                             self.context
                                 .get_other_user_contract_state_range_at(contract_state_tree_height, user_id, contract_id, offset, length);
@@ -2308,7 +2370,8 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
                             return Err(Error::StorageWriteWidthMismatch { expected, actual: values.len(), location: Some(*location) });
                         }
                         if !values.is_empty() {
-                            self.context.cset_state_range_at(offset.to_felt(), &values);
+                            let offset = self.guard_state_index(offset.to_felt(), true, false, values.len() as u64)?;
+                            self.context.cset_state_range_at(offset, &values);
                         }
                         return Ok(CheckedValueRef::new_rc(CheckedValue::Type(VOID_TYPE)));
                     }
@@ -2714,7 +2777,8 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
         ctx: &mut TypeCheckerVisitorContext<F, C>,
     ) -> Result<CheckedValue<F>> {
         let source = self.interpret_expr(program, cast_node.value, ctx)?;
-        let constant_in_range = self.in_logical_rhs && match &*source.borrow() {
+        let guarded = self.current_branch_activity() != Some(true);
+        let constant_in_range = guarded && match &*source.borrow() {
             CheckedValue::Felt(n) if self.is_constant(*n) => {
                 let value = self.context.get_constant_value(*n);
                 match cast_node.target_type {
@@ -2736,7 +2800,7 @@ impl<F: ContextFelt + From<u32>, C: DPNContext<F> + 'static> Interpreter<F, C> {
             }
             _ => false,
         };
-        let source = if self.in_logical_rhs && !constant_in_range { self.logical_rhs_operand(&source, 0) } else { source };
+        let source = if guarded && !constant_in_range { self.guard_branch_operand(&source, 0) } else { source };
         let target_width = cast_node.target_type.uint_width();
         // Wide sources (u64+) have no single-felt scalar view, so every target
         // goes through the limb-aware path. The u32 lane keeps the scalar path

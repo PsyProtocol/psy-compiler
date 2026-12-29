@@ -1,13 +1,20 @@
-/// Syncs `psy-precompiles/privacy_fingerprints/src/lib.psy` from
-/// `circuits.json#privacy`.
-///
-/// Usage:
-///   cargo run --release --package dargo --example sync_privacy_fingerprints -- \
-///     <circuits.json> [<output_lib.psy>]
-use std::{env, fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
-use anyhow::{Context, bail};
+use anyhow::{bail, Context};
+use clap::Args;
 use serde_json::Value;
+
+#[derive(Args, Clone, Debug)]
+pub struct SyncPrivacyFingerprintsCommand {
+    /// Source circuits.json containing the privacy fingerprints
+    circuits: PathBuf,
+    /// Generated Psy library
+    #[arg(default_value = DEFAULT_OUTPUT_PATH)]
+    output: PathBuf,
+}
 
 /// Goldilocks field prime p = 2^64 - 2^32 + 1.
 const GOLDILOCKS_MODULUS: u64 = 0xFFFF_FFFF_0000_0001;
@@ -93,15 +100,9 @@ fn write_if_changed(path: &Path, contents: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 || args.len() > 3 {
-        eprintln!("Usage: sync_privacy_fingerprints <circuits.json> [<output_lib.psy>]");
-        std::process::exit(1);
-    }
-
-    let circuits_path = Path::new(&args[1]);
-    let output_path = Path::new(args.get(2).map(String::as_str).unwrap_or(DEFAULT_OUTPUT_PATH));
+pub(super) fn run(args: SyncPrivacyFingerprintsCommand) -> anyhow::Result<()> {
+    let circuits_path = &args.circuits;
+    let output_path = &args.output;
     let raw = fs::read_to_string(circuits_path)
         .with_context(|| format!("failed to read {}", circuits_path.display()))?;
     let fps = parse_circuits_privacy(&raw)?;

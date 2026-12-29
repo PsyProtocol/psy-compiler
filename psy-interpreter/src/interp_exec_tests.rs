@@ -274,6 +274,42 @@ fn felt_bitwise_rejects_noncanonical_constant_results() {
 }
 
 #[test]
+fn inactive_u32_division_guards_felt_inputs_before_narrowing() {
+    use psy_vm::dpn::eval::exec_eval::exec_eval_simple;
+    let mut interpreter = Interpreter::<SymFeltRef, _>::new(QExecContext::new());
+    let flag = interpreter.context.add_bool_input();
+    let x = interpreter.context.add_input();
+    let y = interpreter.context.add_input();
+    interpreter.context.start_if_block(flag);
+    let quotient = interpreter.u32_binop(&x, &y, BinaryOperator::Div, None).unwrap();
+    let remainder = interpreter.u32_binop(&x, &y, BinaryOperator::Mod, None).unwrap();
+    interpreter.context.end_if_block();
+    let outputs = vec![quotient, remainder];
+    assert_eq!(exec_eval_simple(vec![0, 1 << 32, 0], &interpreter.context, Some(outputs.clone())), vec![0, 0]);
+    assert_eq!(exec_eval_simple(vec![1, 7, 3], &interpreter.context, Some(outputs)), vec![2, 1]);
+}
+
+#[test]
+fn guarded_u32_arithmetic_uses_typed_operands() {
+    use psy_vm::dpn::ops::op_types::{decode_indexed_op_id, DPNBuiltInDataType, DPNOpType};
+    let source = r#"
+        fn main(flag: bool, x: u32, y: u32) -> u32 {
+            let n: u32 = if flag { x + y } else { x / y };
+            return n * y;
+        }
+    "#;
+    let defs = match run_with(source, "guarded_u32_arithmetic", None, &["main"], true) {
+        Outcome::Executed(defs) => defs,
+        other => panic!("unexpected result: {other:?}"),
+    };
+    for op in [DPNOpType::U32Add, DPNOpType::U32Div, DPNOpType::U32Mul] {
+        let def = defs.iter().flat_map(|f| &f.definitions).find(|d| d.op_type == op).unwrap();
+        assert_eq!(def.inputs.len(), 2);
+        assert!(def.inputs.iter().all(|&id| decode_indexed_op_id(id).0 == DPNBuiltInDataType::U32Target));
+    }
+}
+
+#[test]
 fn u32_compound_arithmetic_checks_constant_bounds() {
     for (name, initial, op, rhs) in [
         ("add", u32::MAX, "+=", 1), ("sub", 0, "-=", 1), ("mul", 1 << 31, "*=", 2),
@@ -374,6 +410,109 @@ fn unary_operators_execute() {
         }
         "#,
     );
+}
+
+fn branch_execution_context() -> psy_vm::dpn::eval::executor::ExecutionContext {
+    psy_vm::dpn::eval::executor::ExecutionContext {
+        user_id: 1, contract_id: 2, caller_contract_id: 0, checkpoint_id: 0, nonce: 0,
+        start_session_user_balance: 0, user_public_key_hash: [0; 4], session_proof_tree_root: [0; 4],
+        transaction_log: Vec::new(), transaction_stack_hash: [0; 4],
+    }
+}
+
+#[test]
+fn inactive_branches_guard_partial_operations_before_evaluation() {
+    use psy_vm::dpn::eval::executor::{InMemoryStateBackend, VmExecutor};
+    for (name, expression, invalid, valid) in [
+        ("felt_div", "6 / x", 0u64, 2u64),
+        ("felt_mod", "7 % x", 0, 2),
+        ("cast_u32", "(x as u32) as Felt", 1 << 32, 9),
+        ("cast_bool", "(x as bool) as Felt", 2, 1),
+        ("keccak", "keccak256([x])[0] as Felt", 1 << 32, 7),
+    ] {
+        let source = format!("use std::prelude::*; fn main(outer: bool, inner: bool, x: Felt) -> Felt {{
+            if outer {{ if inner {{ {expression} }} else {{ 11 }} }} else {{ 12 }}
+        }}");
+        let defs = match run_with(&source, name, None, &["main"], true) {
+            Outcome::Executed(defs) => defs,
+            other => panic!("{name}: {other:?}"),
+        };
+        let mut vm = VmExecutor::new(InMemoryStateBackend::new());
+        let ctx = branch_execution_context();
+        for (outer, inner, expected) in [(0, 1, 12), (1, 0, 11)] {
+            let result = vm.execute(&defs[0], &ctx, &[outer, inner, invalid]).unwrap();
+            assert!(result.success, "{name}");
+            assert_eq!(result.outputs, vec![expected], "{name}");
+        }
+        assert!(vm.execute(&defs[0], &ctx, &[1, 1, invalid]).is_err(), "{name}");
+        assert!(vm.execute(&defs[0], &ctx, &[1, 1, valid]).unwrap().success, "{name}");
+    }
+}
+
+#[test]
+fn inactive_state_ranges_fit_the_whole_access() {
+    use psy_vm::dpn::eval::exec_eval::exec_eval_simple;
+    let mut interpreter = Interpreter::<SymFeltRef, _>::new(QExecContext::new());
+    interpreter.positional_state_ranges = vec![0..4, 20..64];
+    let flag = interpreter.context.add_bool_input();
+    let offset = interpreter.context.add_input();
+    interpreter.context.start_if_block(flag);
+    let single = interpreter.guard_state_index(offset, true, false, 1).unwrap();
+    let range = interpreter.guard_state_index(offset, true, false, 44).unwrap();
+    assert!(interpreter.guard_state_index(offset, true, false, 45).is_err());
+    let external = interpreter.guard_state_index(offset, false, false, 1).unwrap();
+    interpreter.context.end_if_block();
+    let outputs = vec![single, range, external];
+    assert_eq!(exec_eval_simple(vec![0, 80], &interpreter.context, Some(outputs.clone())), vec![0, 20, 80]);
+    assert_eq!(exec_eval_simple(vec![1, 20], &interpreter.context, Some(outputs)), vec![20, 20, 20]);
+}
+
+#[test]
+fn inactive_hash_slots_use_a_non_map_leaf_and_keep_writes_disabled() {
+    use psy_vm::dpn::eval::executor::{InMemoryStateBackend, VmExecutor};
+    let source = r#"
+        use std::prelude::*;
+        #[contract]
+        #[derive(Storage)]
+        pub struct Vault {
+            pub balances: Map<Felt, Felt, 4u32>,
+            pub tail: Hash,
+        }
+        #[contract::write_method]
+        pub fn probe(flag: bool, oversized: bool) -> Felt {
+            let slot: Felt = if oversized { 4611686018427387904 } else { 6 };
+            if flag {
+                let h: Hash = get_state_hash_at(slot);
+                let written: Hash = cset_state_hash_at(slot, h);
+                written[0]
+            } else { 17 }
+        }
+    "#;
+    let defs = match run_with(source, "inactive_hash_slot", Some("Vault"), &["probe"], true) {
+        Outcome::Executed(defs) => defs,
+        other => panic!("{other:?}"),
+    };
+    psy_vm::dpn::vm::validate::validate_map_write_bounds(&defs[0], 0, 4).unwrap();
+    let ctx = branch_execution_context();
+    let mut vm = VmExecutor::new(InMemoryStateBackend::new());
+    let skipped = vm.execute(&defs[0], &ctx, &[0, 1]).unwrap();
+    assert!(skipped.success);
+    assert_eq!(skipped.outputs, vec![17]);
+    assert_eq!(skipped.state_reads[0].slot_index, 5);
+    assert_eq!(skipped.state_writes[0].slot_index, 5);
+    assert!(!skipped.state_writes[0].condition);
+    assert!(vm.write_overlay().is_empty());
+    assert!(vm.execute(&defs[0], &ctx, &[1, 1]).is_err());
+    let taken = vm.execute(&defs[0], &ctx, &[1, 0]).unwrap();
+    assert_eq!(taken.state_reads[0].slot_index, 6);
+    assert_eq!(taken.state_writes[0].slot_index, 6);
+    assert!(taken.state_writes[0].condition);
+
+    let full = source.replace("4u32>", "15u32>").replace("pub tail: Hash,", "");
+    match run_with(&full, "full_map", Some("Vault"), &["probe"], true) {
+        Outcome::Failed(message) => assert!(message.contains("no positional state range"), "{message}"),
+        other => panic!("expected a full Map to leave no positional proof path, got {other:?}"),
+    }
 }
 
 #[test]

@@ -49,7 +49,7 @@ const TAG_LATEST: &str = "latest";
 const STD_FILE: &str = "psy_compiler/psy-std/std.psy";
 
 impl PackageConfig {
-    fn resolve_to_package(&self, root_dir: &Path, processed: &mut Vec<PathBuf>) -> Result<crate::package::Package, ManifestError> {
+    fn resolve_to_package(&self, root_dir: &Path, workspace_root: &Path, processed: &mut Vec<PathBuf>) -> Result<crate::package::Package, ManifestError> {
         let name: crate::package::CrateName = if let Some(name) = &self.package.name {
             name.parse().map_err(|_| ManifestError::InvalidPackageName {
                 toml: root_dir.join("Dargo.toml"),
@@ -69,7 +69,7 @@ impl PackageConfig {
                 toml: root_dir.join("Dargo.toml"),
                 name: name.into(),
             })?;
-            let resolved_dep = dep_config.resolve_to_dependency(root_dir, processed)?;
+            let resolved_dep = dep_config.resolve_to_dependency(root_dir, workspace_root, processed)?;
             dependencies.insert(name, resolved_dep);
         }
 
@@ -88,10 +88,10 @@ impl PackageConfig {
             resolve_contained_path(root_dir, entry_path, root_dir.join("Dargo.toml"))?
         } else {
             let default_entry_path = match package_type {
-                crate::package::PackageType::Library => root_dir.join("src").join("lib").with_extension(FILE_EXTENSION),
-                crate::package::PackageType::Binary => root_dir.join("src").join("main").with_extension(FILE_EXTENSION),
+                crate::package::PackageType::Library => Path::new("src").join("lib").with_extension(FILE_EXTENSION),
+                crate::package::PackageType::Binary => Path::new("src").join("main").with_extension(FILE_EXTENSION),
             };
-            default_entry_path
+            resolve_contained_path(root_dir, &default_entry_path, root_dir.join("Dargo.toml"))?
         };
 
         if let Some(version) = &self.package.version {
@@ -252,23 +252,29 @@ fn resolve_contained_path(root_dir: &Path, candidate: &Path, toml: PathBuf) -> R
 }
 
 impl DependencyConfig {
-    fn resolve_to_dependency(&self, pkg_root: &Path, processed: &mut Vec<PathBuf>) -> Result<crate::package::Dependency, ManifestError> {
+    fn resolve_to_dependency(&self, pkg_root: &Path, workspace_root: &Path, processed: &mut Vec<PathBuf>) -> Result<crate::package::Dependency, ManifestError> {
         let dep = match self {
             Self::Github { git, tag, directory } => {
                 let dir_path = clone_git_repo(git, tag).map_err(ManifestError::GitError)?;
+                let dir_path = dir_path.canonicalize().map_err(|_| ManifestError::ReadFailed(dir_path))?;
                 let project_path = if let Some(directory) = directory {
                     resolve_contained_path(&dir_path, Path::new(directory), pkg_root.join("Dargo.toml"))?
                 } else {
-                    dir_path
+                    dir_path.clone()
                 };
                 let toml_path = project_path.join("Dargo.toml");
-                let package = resolve_package_from_toml(&toml_path, processed)?;
+                let package = resolve_package_from_toml(&toml_path, &dir_path, processed)?;
                 crate::package::Dependency::Remote { package }
             }
             Self::Path { path } => {
-                let dir_path = pkg_root.join(path);
+                // Keep one boundary across the whole local dependency graph.
+                let relative = pkg_root.strip_prefix(workspace_root).map_err(|_| ManifestError::InvalidDirectory {
+                    toml: pkg_root.join("Dargo.toml"),
+                    directory: pkg_root.to_owned(),
+                })?;
+                let dir_path = resolve_contained_path(workspace_root, &relative.join(path), pkg_root.join("Dargo.toml"))?;
                 let toml_path = dir_path.join("Dargo.toml");
-                let package = resolve_package_from_toml(&toml_path, processed)?;
+                let package = resolve_package_from_toml(&toml_path, workspace_root, processed)?;
                 crate::package::Dependency::Local { package }
             }
         };
@@ -276,16 +282,29 @@ impl DependencyConfig {
     }
 }
 
+fn resolve_manifest_path(toml_path: &Path) -> Result<PathBuf, ManifestError> {
+    let parent = toml_path.parent().ok_or(ManifestError::MissingParent)?;
+    let root = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    if !root.is_dir() {
+        return Err(ManifestError::ReadFailed(toml_path.normalize()));
+    }
+    let name = toml_path.file_name().ok_or(ManifestError::MissingParent)?;
+    let path = resolve_contained_path(root, Path::new(name), toml_path.to_owned())?;
+    path.canonicalize().map_err(|_| ManifestError::ReadFailed(toml_path.normalize()))
+}
+
 /// Resolves a Dargo.toml file into a `Workspace` struct.
 pub fn resolve_workspace_from_toml(toml_path: &Path) -> Result<crate::workspace::Workspace, ManifestError> {
-    let canonical_toml = toml_path
-        .canonicalize()
-        .map_err(|_| ManifestError::ReadFailed(toml_path.normalize()))?;
+    let canonical_toml = resolve_manifest_path(toml_path)?;
     let dargo_toml = read_toml(&canonical_toml)?;
     let mut resolved = vec![canonical_toml];
     let workspace = match dargo_toml.config {
         Config::Package { package_config } => {
-            let member = package_config.resolve_to_package(&dargo_toml.root_dir, &mut resolved)?;
+            // Sibling packages in a local checkout share its worktree boundary.
+            // Standalone projects are confined to the manifest directory.
+            let root = &dargo_toml.root_dir;
+            let workspace_root = root.ancestors().find(|dir| dir.join(".git").exists()).unwrap_or(root);
+            let member = package_config.resolve_to_package(root, workspace_root, &mut resolved)?;
             let target_dir = dargo_toml.root_dir.join("target").normalize();
             crate::workspace::Workspace {
                 root_dir: dargo_toml.root_dir,
@@ -297,10 +316,8 @@ pub fn resolve_workspace_from_toml(toml_path: &Path) -> Result<crate::workspace:
     Ok(workspace)
 }
 
-fn resolve_package_from_toml(toml_path: &Path, processed: &mut Vec<PathBuf>) -> Result<crate::package::Package, ManifestError> {
-    let canonical_toml = toml_path
-        .canonicalize()
-        .map_err(|_| ManifestError::ReadFailed(toml_path.normalize()))?;
+fn resolve_package_from_toml(toml_path: &Path, workspace_root: &Path, processed: &mut Vec<PathBuf>) -> Result<crate::package::Package, ManifestError> {
+    let canonical_toml = resolve_manifest_path(toml_path)?;
     if processed.contains(&canonical_toml) {
         let mut cycle = false;
         let mut message = String::new();
@@ -318,7 +335,7 @@ fn resolve_package_from_toml(toml_path: &Path, processed: &mut Vec<PathBuf>) -> 
 
     let dargo_toml = read_toml(&canonical_toml)?;
     let result = match dargo_toml.config {
-        Config::Package { package_config } => package_config.resolve_to_package(&dargo_toml.root_dir, processed),
+        Config::Package { package_config } => package_config.resolve_to_package(&dargo_toml.root_dir, workspace_root, processed),
     };
     let pos = processed.iter().position(|toml| toml == &canonical_toml).expect("added package must be here");
     processed.remove(pos);
@@ -403,6 +420,7 @@ mod dependency_cycle_tests {
         use std::os::unix::fs::symlink;
 
         let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join(".git")).unwrap();
         let a = temp.path().join("a");
         let b = temp.path().join("b");
         std::fs::create_dir_all(&a).unwrap();
@@ -418,6 +436,7 @@ mod dependency_cycle_tests {
     #[test]
     fn detects_cycle_through_parent_directory_alias() {
         let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join(".git")).unwrap();
         let a = temp.path().join("a");
         let b = temp.path().join("b");
         std::fs::create_dir_all(&a).unwrap();
@@ -435,6 +454,7 @@ mod dependency_cycle_tests {
         use std::os::unix::fs::symlink;
 
         let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join(".git")).unwrap();
         let root = temp.path().join("root");
         let dependency = temp.path().join("dependency");
         std::fs::create_dir_all(&root).unwrap();
@@ -485,6 +505,31 @@ mod dependency_cycle_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn rejects_external_manifests_default_entries_and_path_dependencies() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let outside = temp.path().join("outside");
+        let other = write_plain_manifest(&outside, "[package]\nname = \"outside\"\ntype = \"lib\"\n");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let manifest = root.join("Dargo.toml");
+        symlink(&other, &manifest).unwrap();
+        assert!(matches!(resolve_workspace_from_toml(&manifest), Err(ManifestError::InvalidDirectory { .. })));
+        std::fs::remove_file(&manifest).unwrap();
+        write_manifest(&root, "root", "../outside");
+        assert!(matches!(resolve_workspace_from_toml(&manifest), Err(ManifestError::InvalidDirectory { .. })));
+        symlink(&outside, root.join("alias")).unwrap();
+        write_manifest(&root, "root", "alias");
+        assert!(matches!(resolve_workspace_from_toml(&manifest), Err(ManifestError::InvalidDirectory { .. })));
+        for (kind, name) in [("lib", "lib.psy"), ("bin", "main.psy")] {
+            write_plain_manifest(&root, &format!("[package]\nname = \"root\"\ntype = \"{kind}\"\n"));
+            symlink(&other, root.join("src").join(name)).unwrap();
+            assert!(matches!(resolve_workspace_from_toml(&manifest), Err(ManifestError::InvalidDirectory { .. })));
+        }
+    }
+
     #[test]
     fn standard_library_path_resolves_to_an_existing_file() {
         let path = resolve_std_path().expect("workspace checkout contains psy-std");
@@ -495,6 +540,7 @@ mod dependency_cycle_tests {
     #[test]
     fn workspace_resolves_defaults_custom_entries_and_local_dependencies() {
         let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join(".git")).unwrap();
         let dependency = temp.path().join("dependency");
         let dependency_manifest = write_plain_manifest(
             &dependency,
@@ -572,11 +618,10 @@ mod dependency_cycle_tests {
             ManifestError::ReadFailed(path) if path == missing
         ));
 
-        let malformed = write_plain_manifest(temp.path(), "[package");
-        assert!(matches!(
-            resolve_workspace_from_toml(&malformed).unwrap_err(),
-            ManifestError::MalformedFile(_)
-        ));
+        let malformed = write_plain_manifest(temp.path(), "[package_invalid_marker");
+        let error = resolve_workspace_from_toml(&malformed).unwrap_err();
+        assert!(matches!(error, ManifestError::MalformedFile(_)));
+        assert!(!format!("{error} {error:?}").contains("package_invalid_marker"));
 
         let invalid_dependency = write_plain_manifest(
             temp.path(),

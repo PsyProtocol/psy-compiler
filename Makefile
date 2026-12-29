@@ -194,7 +194,7 @@ ci:
 
 	@RUST_LOG=${LOG_LEVEL} cargo test --profile ${PROFILE} \
 	       --package dargo \
-	       --example sync_privacy_fingerprints \
+	       --lib sync_privacy_fingerprints \
 	       -- \
 	       --nocapture
 
@@ -292,9 +292,9 @@ GENESIS_ABI_DIR := $(PSY_GENESIS)/abi
 ABI_OUTPUT_DIR := $(CURDIR)/target/abi
 PRIVACY_FINGERPRINTS_LIB := $(CURDIR)/psy-precompiles/privacy_fingerprints/src/lib.psy
 
-sync-privacy-fingerprints:
+sync-privacy-fingerprints: build
 	@test -f "$(CIRCUITS_JSON)" || { echo "error: missing circuits.json: $(CIRCUITS_JSON)"; exit 1; }
-	@cargo run --profile $(PROFILE) --package dargo --example sync_privacy_fingerprints -- \
+	@$(DARGO) sync-privacy-fingerprints \
 		"$(CIRCUITS_JSON)" \
 		"$(PRIVACY_FINGERPRINTS_LIB)"
 
@@ -331,7 +331,8 @@ gen-abi-json: build
 # abi/<ContractName>.json and update circuits.json (compiler_artifact +
 # precompiles). psy-genesis owns all token artifacts.
 gen-deploy-json: sync-privacy-fingerprints
-	@$(MAKE) build \
+	@# The sync prerequisite already built Dargo for both recursive makes.
+	@$(MAKE) -o build \
 		compile-token-contract compile-usdt-token-contract compile-eth-token-contract \
 		compile-deposit-tree-contract compile-withdrawal-tree-contract \
 		compile-faucet-contract compile-protocol-config-contract
@@ -339,9 +340,7 @@ gen-deploy-json: sync-privacy-fingerprints
 	@test -f $(TOKEN_CONTRACT_PATH)/target/token.json || { echo "error: missing compiled token artifact: $(TOKEN_CONTRACT_PATH)/target/token.json"; exit 1; }
 	@cp $(TOKEN_CONTRACT_PATH)/target/token.json $(PSY_GENESIS)/token.json
 	@echo "refreshed $(PSY_GENESIS)/token.json from compiled token artifact"
-	@# Fingerprints must come from the consuming node, not dargo's pinned prover.
-	@cd "$(PSY_NODE_DIR)" && cargo run --locked --release -p psy_dev_cli --example gen_genesis_deployments -- \
-		"$(abspath $(GENESIS_CONTRACTS_FILE))" \
+	@$(DARGO) genesis --output "$(abspath $(GENESIS_CONTRACTS_FILE))" \
 		$(TOKEN_CONTRACT_PATH)/target/token.json \
 		$(PROTOCOL_CONFIG_CONTRACT_PATH)/target/protocol_config.json \
 		$(DEPOSIT_TREE_CONTRACT_PATH)/target/deposit_tree.json \
@@ -349,5 +348,5 @@ gen-deploy-json: sync-privacy-fingerprints
 		$(USDT_TOKEN_CONTRACT_PATH)/target/usdt_token.json \
 		$(FAUCET_CONTRACT_PATH)/target/faucet.json \
 		$(ETH_TOKEN_CONTRACT_PATH)/target/eth_token.json
-	@$(MAKE) gen-abi-json
+	@$(MAKE) -o build gen-abi-json
 	@echo "psy-genesis contract artifact + abi/ + compiler provenance regenerated"

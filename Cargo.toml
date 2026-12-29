@@ -29,17 +29,17 @@ repository = "https://github.com/PsyProtocol/psy-compiler"
 [workspace.dependencies]
 zstd = { version = "0.13", features = ["zstdmt"] }
 # psy-node crates pinned to the official PsyProtocol/psy-node Git revision in each dependency below; preserve package aliases and feature selections.
-psy_vm = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "d6adac6ec90e44a88449feba2b0d3594a0941585", default-features = false }
-psy_crypto = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "d6adac6ec90e44a88449feba2b0d3594a0941585" }
-psy_data = { package = "psy_client_data", git = "https://github.com/PsyProtocol/psy-node.git", rev = "d6adac6ec90e44a88449feba2b0d3594a0941585", default-features = false }
-psy_common_core = { package = "psy_client_common", git = "https://github.com/PsyProtocol/psy-node.git", rev = "d6adac6ec90e44a88449feba2b0d3594a0941585" }
-psy_config = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "d6adac6ec90e44a88449feba2b0d3594a0941585" }
-psy_prover = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "d6adac6ec90e44a88449feba2b0d3594a0941585", default-features = false }
-psy_common_circuit = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "d6adac6ec90e44a88449feba2b0d3594a0941585", default-features = false }
-psy_dpn_circuit = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "d6adac6ec90e44a88449feba2b0d3594a0941585", default-features = false }
-psy_ups_circuit = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "d6adac6ec90e44a88449feba2b0d3594a0941585" }
-psy_network_circuit = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "d6adac6ec90e44a88449feba2b0d3594a0941585" }
-kvq = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "d6adac6ec90e44a88449feba2b0d3594a0941585" }
+psy_vm = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "96227b85efb1180ba81c2bb0228d558545a0a07c", default-features = false }
+psy_crypto = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "96227b85efb1180ba81c2bb0228d558545a0a07c" }
+psy_data = { package = "psy_client_data", git = "https://github.com/PsyProtocol/psy-node.git", rev = "96227b85efb1180ba81c2bb0228d558545a0a07c", default-features = false }
+psy_common_core = { package = "psy_client_common", git = "https://github.com/PsyProtocol/psy-node.git", rev = "96227b85efb1180ba81c2bb0228d558545a0a07c" }
+psy_config = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "96227b85efb1180ba81c2bb0228d558545a0a07c" }
+psy_prover = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "96227b85efb1180ba81c2bb0228d558545a0a07c", default-features = false }
+psy_common_circuit = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "96227b85efb1180ba81c2bb0228d558545a0a07c", default-features = false }
+psy_dpn_circuit = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "96227b85efb1180ba81c2bb0228d558545a0a07c", default-features = false }
+psy_ups_circuit = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "96227b85efb1180ba81c2bb0228d558545a0a07c" }
+psy_network_circuit = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "96227b85efb1180ba81c2bb0228d558545a0a07c" }
+kvq = { git = "https://github.com/PsyProtocol/psy-node.git", rev = "96227b85efb1180ba81c2bb0228d558545a0a07c" }
 
 # Local compiler packages
 psy_common = { package = "psy_compiler_common", path = "./psy-common" }
@@ -193,8 +193,8 @@ color-eyre = "0.6"
 enum-as-inner = "0.6"
 strum = { version = "0.27", features = ["derive"] }
 
-plonky2 = { git = "https://www.github.com/psyprotocol/plonky2-hwa", rev = "6b59d1a8d63f9779dbd6cc153990c2918c5cf94e" }
-plonky2_maybe_rayon = { git = "https://www.github.com/psyprotocol/plonky2-hwa", rev = "6b59d1a8d63f9779dbd6cc153990c2918c5cf94e", default-features = false }
+plonky2 = { git = "https://www.github.com/psyprotocol/plonky2-hwa", rev = "043f2b4cb8b489c2ad0e42e69fe7c0a1c79aae9f" }
+plonky2_maybe_rayon = { git = "https://www.github.com/psyprotocol/plonky2-hwa", rev = "043f2b4cb8b489c2ad0e42e69fe7c0a1c79aae9f", default-features = false }
 
 tracing-appender = "0.2"
 
@@ -243,10 +243,10 @@ debug = false
 
 # Match psy-node's proving backend across the whole dependency graph.
 [patch."https://github.com/PsyProtocol/plonky2-hwa"]
-plonky2 = { git = "https://www.github.com/psyprotocol/plonky2-hwa", rev = "6b59d1a8d63f9779dbd6cc153990c2918c5cf94e" }
-plonky2_field = { git = "https://www.github.com/psyprotocol/plonky2-hwa", rev = "6b59d1a8d63f9779dbd6cc153990c2918c5cf94e" }
-plonky2_maybe_rayon = { git = "https://www.github.com/psyprotocol/plonky2-hwa", rev = "6b59d1a8d63f9779dbd6cc153990c2918c5cf94e" }
-plonky2_util = { git = "https://www.github.com/psyprotocol/plonky2-hwa", rev = "6b59d1a8d63f9779dbd6cc153990c2918c5cf94e" }
+plonky2 = { git = "https://www.github.com/psyprotocol/plonky2-hwa", rev = "043f2b4cb8b489c2ad0e42e69fe7c0a1c79aae9f" }
+plonky2_field = { git = "https://www.github.com/psyprotocol/plonky2-hwa", rev = "043f2b4cb8b489c2ad0e42e69fe7c0a1c79aae9f" }
+plonky2_maybe_rayon = { git = "https://www.github.com/psyprotocol/plonky2-hwa", rev = "043f2b4cb8b489c2ad0e42e69fe7c0a1c79aae9f" }
+plonky2_util = { git = "https://www.github.com/psyprotocol/plonky2-hwa", rev = "043f2b4cb8b489c2ad0e42e69fe7c0a1c79aae9f" }
 
 # Redirect psy-node's compiler Git dependencies to this working tree so node resolves the same compiler identity as the local build.
 [patch."https://github.com/PsyProtocol/psy-compiler.git"]

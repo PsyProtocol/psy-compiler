@@ -149,6 +149,39 @@ impl AbiExtractor {
         Ok(state_tree_height_for_total_felts(total_virtual_felts))
     }
 
+    /// Contiguous felt ranges available to positional state proofs. Reserve
+    /// entire leaves for map-bearing fields, including private fields.
+    pub fn positional_state_ranges<F: Clone + From<u32> + Debug>(
+        &self,
+        program: &mut Program<F>,
+        contract: DefId,
+    ) -> Result<Vec<std::ops::Range<u64>>, psy_common::Error> {
+        let ctx = DefaultVisitorContext::<F, ()>::new(program);
+        let node = ctx.program().abi_definition(contract).as_struct()
+            .ok_or_else(|| psy_common::Error::Message("expected contract storage".into()))?;
+        let nodes = self.collect_struct_nodes(&ctx)?;
+        let layouts = self.compute_struct_layouts(&ctx, &nodes)?;
+        let (_, fields, total) = self.extract_canonical_state(&ctx, node, &nodes, &layouts)?;
+        let capacity = 4u64.checked_shl(state_tree_height_for_total_felts(total) as u32)
+            .filter(|n| *n != 0)
+            .ok_or_else(|| psy_common::Error::Message("state tree capacity overflow".into()))?;
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        for ((_, field), layout) in node.fields.iter().zip(fields) {
+            if self.type_is_map_bearing(&ctx, &field.ty, &nodes, &mut HashSet::new(), &mut HashSet::new())? {
+                let end = layout.offset as u64 / 4 * 4;
+                if start < end {
+                    ranges.push(start..end);
+                }
+                start = ((layout.offset + layout.felt_size) as u64).next_multiple_of(4);
+            }
+        }
+        if start < capacity {
+            ranges.push(start..capacity);
+        }
+        Ok(ranges)
+    }
+
     pub fn extract_contract_abi<F: Clone + From<u32> + Debug, I, S>(
         &self,
         program: &mut Program<F>,

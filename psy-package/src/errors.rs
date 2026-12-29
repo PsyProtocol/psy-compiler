@@ -25,8 +25,8 @@ pub enum ManifestError {
     InvalidPackageType(PathBuf, String),
 
     /// Package manifest is unreadable.
-    #[error("Dargo.toml is badly formed, could not parse.\n\n {0}")]
-    MalformedFile(#[from] toml::de::Error),
+    #[error("Dargo.toml is badly formed, could not parse")]
+    MalformedFile(Option<usize>),
 
     #[error("{} found in {toml}", if name.is_empty() { "Empty package name".into() } else { format!("Invalid package name `{name}`") })]
     InvalidPackageName { toml: PathBuf, name: String },
@@ -80,4 +80,11 @@ pub enum SemverError {
     CouldNotParseRequiredVersion { package_name: String, error: String },
     #[error("Could not parse the package version for package {package_name} in Dargo.toml. Error: {error}")]
     CouldNotParsePackageVersion { package_name: String, error: String },
+}
+
+impl From<toml::de::Error> for ManifestError {
+    fn from(error: toml::de::Error) -> Self {
+        // Never retain the parser input in Display, Debug or the source chain.
+        Self::MalformedFile(error.span().map(|span| span.start))
+    }
 }

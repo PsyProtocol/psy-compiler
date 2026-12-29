@@ -12,7 +12,7 @@ use psy_prover::session::gen_contract_deploy_and_circuits_for_functions;
 use psy_vm::vm::exec::PsyEvalSessionResult;
 
 use crate::cli::{
-    compile_cmd::{compile_workspace_full, CompileOptions},
+    compile_cmd::{compile_workspace, CompileOptions},
     doc_cmd::run_doc,
     test_helpers::prepare_environment_with_real_contract,
 };
@@ -40,7 +40,7 @@ pub(crate) async fn run(mut args: ExecuteCommand, workspace: Workspace) -> crate
     }
 
     // Compile the full workspace in order to generate any build artifacts.
-    let compile_results = compile_workspace_full(&workspace, &args.compile_options)?;
+    let compile_results = compile_workspace(&workspace, &args.compile_options, false)?;
     args.parameters.resize(compile_results.circuit_definitions.len(), Vec::new());
 
     let priv_key = QHashOut::rand();
