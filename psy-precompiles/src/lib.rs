@@ -794,12 +794,20 @@ mod tests {
             };
             let t = |i: usize| encode_indexed_op_id(DPNBuiltInDataType::Target, i);
             let h = |i: usize| encode_indexed_op_id(DPNBuiltInDataType::HashOut, i);
-            let mut definitions = vec![DPNIndexedVarDef {
+            let mut definitions: Vec<DPNIndexedVarDef> = (0..4usize)
+                .map(|i| DPNIndexedVarDef {
+                    data_type: DPNBuiltInDataType::Target,
+                    index: i,
+                    op_type: DPNOpType::InputTarget,
+                    inputs: vec![i as u64],
+                })
+                .collect();
+            definitions.push(DPNIndexedVarDef {
                 data_type: DPNBuiltInDataType::HashOut,
                 index: 0,
                 op_type: DPNOpType::HashNoPad,
                 inputs: vec![t(0), t(1), t(2), t(3)],
-            }];
+            });
             for i in 0..4usize {
                 definitions.push(DPNIndexedVarDef {
                     data_type: DPNBuiltInDataType::Target,
