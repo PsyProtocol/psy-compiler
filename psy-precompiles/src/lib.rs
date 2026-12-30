@@ -1748,11 +1748,29 @@ mod tests {
             assert!(!tx_zero.success);
             assert_eq!(tx_zero.failure.unwrap().message, "amount sent overflow");
 
+            // #169: crossing single-Felt MODULUS wraps amount_sent with high-limb carry in state_map ns 7,
+            // allowing transfers and claims to continue across epoch boundaries instead of bricking the pair.
             let mut near_overflow = after_tx.clone();
             near_overflow.set_slot(SENDER, cid, 3 + 2 * RECIPIENT_B, MODULUS - 1);
-            let (tx_ovf, _) = exec_precompile(&near_overflow, contract, "transfer", &sender_ctx, &[RECIPIENT_B, 2]);
-            assert!(!tx_ovf.success);
-            assert_eq!(tx_ovf.failure.unwrap().message, "amount sent overflow");
+            near_overflow.set_slot(RECIPIENT_B, cid, 3 + 2 * SENDER + 1, MODULUS - 1);
+            let (tx_wrap, after_wrap) = exec_precompile(&near_overflow, contract, "transfer", &sender_ctx, &[RECIPIENT_B, 2]);
+            assert!(tx_wrap.success, "{contract}::transfer across MODULUS must carry instead of bricking: {:?}", tx_wrap.failure);
+            assert_eq!(after_wrap.get_contract_slot(SENDER, cid, 3 + 2 * RECIPIENT_B).unwrap(), 1);
+            let recip_b_ctx = make_exec_ctx(RECIPIENT_B, cid, 5, [0; 4]);
+            let (claim_wrap, after_claim_wrap) = exec_precompile(&after_wrap, contract, "claim", &recip_b_ctx, &[SENDER]);
+            assert!(claim_wrap.success, "{contract}::claim across MODULUS failed: {:?}", claim_wrap.failure);
+            assert_eq!(after_claim_wrap.get_contract_slot(RECIPIENT_B, cid, 0).unwrap(), 2);
+            assert_eq!(after_claim_wrap.get_contract_slot(RECIPIENT_B, cid, 3 + 2 * SENDER + 1).unwrap(), 1);
+            let (claim_wrap_replay, _) = exec_precompile(&after_claim_wrap, contract, "claim", &recip_b_ctx, &[SENDER]);
+            assert!(!claim_wrap_replay.success);
+            assert_eq!(claim_wrap_replay.failure.unwrap().message, "no tokens to claim from this sender");
+            // Subsequent transfer and claim in the new carry epoch continue working normally.
+            let (tx_post_wrap, after_post_wrap) = exec_precompile(&after_claim_wrap, contract, "transfer", &sender_ctx, &[RECIPIENT_B, 7]);
+            assert!(tx_post_wrap.success, "{contract}::transfer after carry failed: {:?}", tx_post_wrap.failure);
+            assert_eq!(after_post_wrap.get_contract_slot(SENDER, cid, 3 + 2 * RECIPIENT_B).unwrap(), 8);
+            let (claim_post_wrap, after_claim_post_wrap) = exec_precompile(&after_post_wrap, contract, "claim", &recip_b_ctx, &[SENDER]);
+            assert!(claim_post_wrap.success, "{contract}::claim after carry failed: {:?}", claim_post_wrap.failure);
+            assert_eq!(after_claim_post_wrap.get_contract_slot(RECIPIENT_B, cid, 0).unwrap(), 9);
 
             let (self_tx, after_self_tx) = exec_precompile(&after_tx, contract, "transfer", &sender_ctx, &[SENDER, 15]);
             assert!(self_tx.success, "{contract} self-transfer failed: {:?}", self_tx.failure);
@@ -1835,17 +1853,21 @@ mod tests {
 
             let mut mid_ovf = state.clone();
             mid_ovf.set_slot(SENDER, cid, 3 + 2 * RECIPIENT_B, MODULUS - 1);
-            let (b2_mid_fail, b2_after_fail) = exec_precompile(
+            mid_ovf.set_slot(RECIPIENT_B, cid, 3 + 2 * SENDER + 1, MODULUS - 1);
+            let (b2_wrap, b2_after_wrap) = exec_precompile(
                 &mid_ovf,
                 contract,
                 "batch_transfer_2",
                 &sender_ctx,
                 &[RECIPIENT_A, RECIPIENT_B, 10, 2],
             );
-            assert!(!b2_mid_fail.success);
-            assert_eq!(b2_mid_fail.failure.unwrap().message, "amount sent overflow");
-            assert_eq!(b2_after_fail.get_contract_slot(SENDER, cid, 0).unwrap(), 100);
-            assert_eq!(b2_after_fail.get_contract_slot(SENDER, cid, 3 + 2 * RECIPIENT_A).unwrap(), 0);
+            assert!(b2_wrap.success, "{contract}::batch_transfer_2 across MODULUS must carry: {:?}", b2_wrap.failure);
+            assert_eq!(b2_after_wrap.get_contract_slot(SENDER, cid, 0).unwrap(), 88);
+            assert_eq!(b2_after_wrap.get_contract_slot(SENDER, cid, 3 + 2 * RECIPIENT_A).unwrap(), 10);
+            assert_eq!(b2_after_wrap.get_contract_slot(SENDER, cid, 3 + 2 * RECIPIENT_B).unwrap(), 1);
+            let (b2_claim_b, b2_after_claim_b) = exec_precompile(&b2_after_wrap, contract, "claim", &recip_b_ctx, &[SENDER]);
+            assert!(b2_claim_b.success, "{contract}::claim after batch_transfer_2 carry failed: {:?}", b2_claim_b.failure);
+            assert_eq!(b2_after_claim_b.get_contract_slot(RECIPIENT_B, cid, 0).unwrap(), 2);
 
             let (b5_ok, after_b5) = exec_precompile(
                 &state,
@@ -1861,17 +1883,19 @@ mod tests {
             assert_eq!(after_b5.get_contract_slot(SENDER, cid, 3 + 2 * RECIPIENT_B).unwrap(), 20);
             assert_eq!(after_b5.get_contract_slot(SENDER, cid, 3 + 2 * RECIPIENT_C).unwrap(), 15);
 
-            let (b5_mid_fail, b5_after_fail) = exec_precompile(
+            let (b5_wrap, b5_after_wrap) = exec_precompile(
                 &mid_ovf,
                 contract,
                 "batch_transfer_5",
                 &sender_ctx,
                 &[RECIPIENT_A, RECIPIENT_C, RECIPIENT_A, RECIPIENT_B, RECIPIENT_C, 1, 2, 3, 4, 5],
             );
-            assert!(!b5_mid_fail.success);
-            assert_eq!(b5_mid_fail.failure.unwrap().message, "amount sent overflow");
-            assert_eq!(b5_after_fail.get_contract_slot(SENDER, cid, 0).unwrap(), 100);
-            assert_eq!(b5_after_fail.get_contract_slot(SENDER, cid, 3 + 2 * RECIPIENT_A).unwrap(), 0);
+            assert!(b5_wrap.success, "{contract}::batch_transfer_5 across MODULUS must carry: {:?}", b5_wrap.failure);
+            assert_eq!(b5_after_wrap.get_contract_slot(SENDER, cid, 0).unwrap(), 85);
+            assert_eq!(b5_after_wrap.get_contract_slot(SENDER, cid, 3 + 2 * RECIPIENT_B).unwrap(), 3);
+            let (b5_claim_b, b5_after_claim_b) = exec_precompile(&b5_after_wrap, contract, "claim", &recip_b_ctx, &[SENDER]);
+            assert!(b5_claim_b.success, "{contract}::claim after batch_transfer_5 carry failed: {:?}", b5_claim_b.failure);
+            assert_eq!(b5_after_claim_b.get_contract_slot(RECIPIENT_B, cid, 0).unwrap(), 4);
         }
     }
 

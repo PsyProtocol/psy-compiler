@@ -60,10 +60,10 @@ pub struct UserInfoEvent {
 pub struct WithdrawalEvent {
     pub sender_user_id: Felt,
     pub destination_chain_index: Felt,
-    pub token_address: u256,
-    pub amount: u256,
-    pub recipient: u256,
-    pub nonce: u256,
+    pub token_address: [u32; 8],
+    pub amount: [u32; 8],
+    pub recipient: [u32; 8],
+    pub nonce: [u32; 8],
 }
 
 struct PrivateClaimProof {
@@ -89,9 +89,9 @@ struct ProofPublicInputsPreimage {
 
 struct ShieldClaimPublicInputsPreimage {
     pub shield_address: Hash,
-    pub amount: u256,
-    pub token_address: u256,
-    pub l2_token_contract_id: u256,
+    pub amount: [u32; 8],
+    pub token_address: [u32; 8],
+    pub l2_token_contract_id: [u32; 8],
     pub source_chain_index: Felt,
     pub deposit_root: Hash,
     pub nullifier_hash: Hash,
@@ -121,51 +121,61 @@ impl ETHTokenContractRef {
     fn deposit_tree_contract_id() -> Felt { 2 }
     fn deposit_tree_user_id() -> Felt { 524288 }
 
-    // Bridge wire u256 fields carry eight big-endian u32 words in slot order
-    // (amounts, contract IDs, 160-bit L1 addresses, nonces). Convert explicitly
-    // to/from native little-endian u256 for numeric interpretation.
-    fn felt_to_be_wire_u256(x: Felt) -> u256 {
-        u256_from_le_words(u256_to_be_words(x as u256))
+    // Bridge wire fields carry eight big-endian u32 words in slot order
+    // (amounts, contract IDs, 160-bit L1 addresses, nonces). Keep them typed as
+    // explicit `[u32; 8]` so ABI generators never confuse them with native LE u256 (psy-audit #185).
+    fn felt_to_be_wire_words(x: Felt) -> [u32; 8] {
+        u256_to_be_words(x as u256)
     }
     fn protocol_config_contract_id() -> Felt { 1 }
     // Dense registration 17 under UserIdBitsStrategy5 (heights 12/20/1).
     fn governance_user_id() -> Felt { 1114112 }
 
-    fn current_contract_id_u256() -> u256 {
-        Self::felt_to_be_wire_u256(get_contract_id())
+    fn current_contract_id_wire_words() -> [u32; 8] {
+        Self::felt_to_be_wire_words(get_contract_id())
     }
 
-    fn be_wire_u256_to_felt(x: u256) -> Felt {
-        u256_from_be_words(u256_to_le_words(x)) as Felt
+    fn be_wire_words_to_felt(words: [u32; 8]) -> Felt {
+        u256_from_be_words(words) as Felt
     }
 
-    fn wire_u256_to_hash(x: u256) -> Hash {
-        u32x8_to_hash(u256_to_le_words(x))
+    fn wire_words_nonzero(words: [u32; 8]) -> bool {
+        (words[0] | words[1] | words[2] | words[3] | words[4] | words[5] | words[6] | words[7]) != 0u32
     }
 
-    fn withdrawal_record_key(nonce: u256) -> Hash {
-        let limbs = u256_to_le_words(nonce);
+    fn wire_words_eq(a: [u32; 8], b: [u32; 8]) -> bool {
+        a[0] == b[0]
+            && a[1] == b[1]
+            && a[2] == b[2]
+            && a[3] == b[3]
+            && a[4] == b[4]
+            && a[5] == b[5]
+            && a[6] == b[6]
+            && a[7] == b[7]
+    }
+
+    fn withdrawal_record_key(nonce: [u32; 8]) -> Hash {
         hash([
-            limbs[0] as Felt, limbs[1] as Felt, limbs[2] as Felt, limbs[3] as Felt,
-            limbs[4] as Felt, limbs[5] as Felt, limbs[6] as Felt, limbs[7] as Felt,
+            nonce[0] as Felt, nonce[1] as Felt, nonce[2] as Felt, nonce[3] as Felt,
+            nonce[4] as Felt, nonce[5] as Felt, nonce[6] as Felt, nonce[7] as Felt,
         ])
     }
 
     #[contract_method]
     pub fn withdraw(
         destination_chain_index: Felt,
-        token_address: u256,
-        amount: u256,
-        recipient: u256,
-        nonce: u256,
+        token_address: [u32; 8],
+        amount: [u32; 8],
+        recipient: [u32; 8],
+        nonce: [u32; 8],
     ) {
         let c = ETHTokenContractRef::new(ContractMetadata::current());
-        let amount_felt = Self::be_wire_u256_to_felt(amount);
-        let recipient_limbs = u256_to_le_words(recipient);
-        let token_address_limbs = u256_to_le_words(token_address);
+        let amount_felt = Self::be_wire_words_to_felt(amount);
+        let recipient_limbs = recipient;
+        let token_address_limbs = token_address;
         assert(amount_felt > 0, "amount must be positive");
         assert(destination_chain_index < 256, "destination chain index out of range (0-255)");
-        assert(recipient != 0u256, "recipient must be nonzero");
+        assert(Self::wire_words_nonzero(recipient), "recipient must be nonzero");
         assert(
             recipient_limbs[0] == 0u32 && recipient_limbs[1] == 0u32 && recipient_limbs[2] == 0u32,
             "recipient must be a 160-bit address",
@@ -186,12 +196,12 @@ impl ETHTokenContractRef {
 
         // The approved route both enables the chain and fixes the L1 token
         // (including native address(0) when enabled in ProtocolConfig).
-        let approved_token = u256_from_le_words(config.read_route(asset_id, destination_chain_index));
+        let approved_token = config.read_route(asset_id, destination_chain_index);
         assert(
             token_address_limbs[0] == 0u32 && token_address_limbs[1] == 0u32 && token_address_limbs[2] == 0u32,
             "l1 token address is not 160-bit",
         );
-        assert(token_address == approved_token, "l1 token address does not match governance mapping");
+        assert(Self::wire_words_eq(token_address, approved_token), "l1 token address does not match governance mapping");
 
         let current_balance = c.balance.get();
         assert(current_balance >= amount_felt, "insufficient balance");
@@ -202,8 +212,8 @@ impl ETHTokenContractRef {
         c.balance = current_balance - amount_felt;
 
         let sender_user_id = get_user_id();
-        let amount_limbs = u256_to_le_words(amount);
-        let nonce_limbs = u256_to_le_words(nonce);
+        let amount_limbs = amount;
+        let nonce_limbs = nonce;
 
         let leaf_hash: Hash = hash([
             sender_user_id,
@@ -233,10 +243,10 @@ impl ETHTokenContractRef {
     pub fn claim_deposit(
         nullifier_hash: Hash,
         shield_address: Hash,
-        token_address: u256,
-        amount: u256,
+        token_address: [u32; 8],
+        amount: [u32; 8],
         source_chain_index: Felt,
-        deposit_root: u256,
+        deposit_root: [u32; 8],
         note_commitment: Hash,
         deposit_index: Felt,
         deposit_checkpoint_id: Felt,
@@ -245,7 +255,7 @@ impl ETHTokenContractRef {
         proof: ShieldClaimProof
     ) {
         let c = ETHTokenContractRef::new(ContractMetadata::current());
-        let amount_felt: Felt = Self::be_wire_u256_to_felt(amount);
+        let amount_felt: Felt = Self::be_wire_words_to_felt(amount);
         assert(amount_felt > 0, "amount must be positive");
         let expected_shield_address: Hash = hash([
             get_user_id(),
@@ -255,14 +265,14 @@ impl ETHTokenContractRef {
         ]);
         assert(shield_address == expected_shield_address, "shield address mismatch");
         assert(source_chain_index < 256, "source chain index out of range (0-255)");
-        assert(deposit_root != 0u256, "deposit root cannot be zero");
+        assert(Self::wire_words_nonzero(deposit_root), "deposit root cannot be zero");
         assert(deposit_checkpoint_id <= get_checkpoint_id(), "deposit checkpoint is in the future");
         let deposit_tree = PsyDepositTreeContractRef::new(ContractMetadata::new(
             Self::deposit_tree_contract_id(),
             Self::deposit_tree_user_id(),
         ));
-        let deposit_root_limbs = u256_to_le_words(deposit_root);
-        let deposit_root_hash = Self::wire_u256_to_hash(deposit_root);
+        let deposit_root_limbs = deposit_root;
+        let deposit_root_hash = u32x8_to_hash(deposit_root);
         let expected_root_key: Hash = hash([
             deposit_root_limbs[0] as Felt, deposit_root_limbs[1] as Felt, deposit_root_limbs[2] as Felt, deposit_root_limbs[3] as Felt,
             deposit_root_limbs[4] as Felt, deposit_root_limbs[5] as Felt, deposit_root_limbs[6] as Felt, deposit_root_limbs[7] as Felt,
@@ -281,16 +291,16 @@ impl ETHTokenContractRef {
             shield_address,
             amount,
             token_address,
-            l2_token_contract_id: Self::current_contract_id_u256(),
+            l2_token_contract_id: Self::current_contract_id_wire_words(),
             source_chain_index,
             deposit_root: deposit_root_hash,
             nullifier_hash,
             note_commitment,
             deposit_index,
         };
-        let amount_limbs = u256_to_le_words(preimage.amount);
-        let token_address_limbs = u256_to_le_words(preimage.token_address);
-        let l2_id_limbs = u256_to_le_words(preimage.l2_token_contract_id);
+        let amount_limbs = preimage.amount;
+        let token_address_limbs = preimage.token_address;
+        let l2_id_limbs = preimage.l2_token_contract_id;
         let public_inputs_hash: Hash = hash([
             preimage.shield_address[0], preimage.shield_address[1], preimage.shield_address[2], preimage.shield_address[3],
             amount_limbs[0] as Felt, amount_limbs[1] as Felt, amount_limbs[2] as Felt, amount_limbs[3] as Felt,
@@ -351,6 +361,25 @@ impl ETHTokenContractRef {
         c.balance = current_balance - amount;
     }
 
+    fn add_amount_sent(c: ETHTokenContractRef, recipient: Felt, amount: Felt) {
+        let recipient_info = c.other_user_info[recipient].get();
+        let next_amount_sent = recipient_info.amount_sent + amount;
+        if next_amount_sent < recipient_info.amount_sent {
+            let key: Hash = [recipient, 0, 0, 0];
+            let mut old_hi: Felt = 0;
+            if c.state_map.contains_ns(7, key) {
+                old_hi = c.state_map.get_ns(7, key)[0];
+            };
+            let new_hi = old_hi + 1;
+            assert(new_hi > old_hi, "amount sent overflow");
+            c.state_map.set_ns(7, key, [new_hi, 0, 0, 0]);
+        };
+        c.other_user_info[recipient] = OtherUserInfo {
+            amount_sent: next_amount_sent,
+            amount_claimed: recipient_info.amount_claimed
+        };
+    }
+
     #[contract_method]
     pub fn transfer(recipient: Felt, amount: Felt) {
         let transfer_info_event = TransferEvent {
@@ -362,14 +391,9 @@ impl ETHTokenContractRef {
         let c = ETHTokenContractRef::new(ContractMetadata::current());
         let current_balance = c.balance.get();
         assert(current_balance >= amount, "insufficient balance");
+        assert(amount > 0, "amount sent overflow");
 
-        let mut recipient_info = c.other_user_info[recipient].get();
-        assert(recipient_info.amount_sent + amount > recipient_info.amount_sent, "amount sent overflow");
-
-        c.other_user_info[recipient] = OtherUserInfo {
-            amount_sent: recipient_info.amount_sent + amount,
-            amount_claimed: recipient_info.amount_claimed
-        };
+        Self::add_amount_sent(c, recipient, amount);
 
         let sender_start_info = UserInfoEvent {
             balance: c.balance.get(),
@@ -392,18 +416,73 @@ impl ETHTokenContractRef {
         let c = ETHTokenContractRef::new(ContractMetadata::current());
 
         let sender_user_contract = ETHTokenContractRef::new(ContractMetadata::new(get_contract_id(), sender));
-        let sender_total_sent = sender_user_contract.other_user_info[self_user_id].get().amount_sent;
+        let sender_lo = sender_user_contract.other_user_info[self_user_id].get().amount_sent;
+        let sender_key: Hash = [self_user_id, 0, 0, 0];
+        let mut sender_hi: Felt = 0;
+        if sender_user_contract.state_map.contains_ns_other(7, sender_key) {
+            sender_hi = sender_user_contract.state_map.get_ns_other(7, sender_key)[0];
+        };
 
-        let mut sender_info = c.other_user_info[sender].get();
-        assert(sender_info.amount_claimed < sender_total_sent, "no tokens to claim from this sender");
-        let claimed = sender_total_sent - sender_info.amount_claimed;
+        let sender_info = c.other_user_info[sender].get();
+        let claimed_lo = sender_info.amount_claimed;
+        let claimed_key: Hash = [sender, 0, 0, 0];
+        let mut claimed_hi: Felt = 0;
+        if c.state_map.contains_ns(8, claimed_key) {
+            claimed_hi = c.state_map.get_ns(8, claimed_key)[0];
+        };
+
+        let mut has_claimable = false;
+        if sender_hi > claimed_hi {
+            has_claimable = true;
+        } else {
+            if sender_hi == claimed_hi {
+                if claimed_lo < sender_lo {
+                    has_claimable = true;
+                };
+            };
+        };
+        assert(has_claimable, "no tokens to claim from this sender");
+
         let current_balance = c.balance.get();
+        let max_felt: Felt = 18446744069414584320;
+        let max_room = max_felt - current_balance;
+        assert(max_room > 0, "balance overflow");
+
+        let mut fits_in_felt = false;
+        if sender_hi == claimed_hi {
+            fits_in_felt = true;
+        } else {
+            if claimed_hi + 1 == sender_hi {
+                if sender_lo < claimed_lo {
+                    fits_in_felt = true;
+                };
+            };
+        };
+
+        let mut claimed: Felt = max_room;
+        let mut new_claimed_lo: Felt = claimed_lo + max_room;
+        let mut new_claimed_hi: Felt = claimed_hi;
+        if fits_in_felt {
+            let full_delta = sender_lo - claimed_lo;
+            assert(full_delta <= max_room, "balance overflow");
+            claimed = full_delta;
+            new_claimed_lo = sender_lo;
+            new_claimed_hi = sender_hi;
+        } else {
+            if new_claimed_lo < claimed_lo {
+                new_claimed_hi = claimed_hi + 1;
+            };
+        };
+
         let new_balance = current_balance + claimed;
         assert(new_balance > current_balance, "balance overflow");
 
         c.other_user_info[sender] = OtherUserInfo {
             amount_sent: sender_info.amount_sent,
-            amount_claimed: sender_total_sent
+            amount_claimed: new_claimed_lo
+        };
+        if new_claimed_hi != claimed_hi {
+            c.state_map.set_ns(8, claimed_key, [new_claimed_hi, 0, 0, 0]);
         };
 
         c.balance = new_balance;
@@ -411,7 +490,7 @@ impl ETHTokenContractRef {
         let claim_event = ClaimEvent {
             from: sender,
             amount: claimed,
-            amount_claimed: sender_total_sent,
+            amount_claimed: new_claimed_lo,
         };
         claim_event.emit();
     }
@@ -437,13 +516,7 @@ impl ETHTokenContractRef {
                 let transfer_event = TransferEvent { to: recipient, amount };
                 transfer_event.emit();
 
-                let mut recipient_info = c.other_user_info[recipient].get();
-                assert(recipient_info.amount_sent + amount > recipient_info.amount_sent, "amount sent overflow");
-
-                c.other_user_info[recipient] = OtherUserInfo {
-                    amount_sent: recipient_info.amount_sent + amount,
-                    amount_claimed: recipient_info.amount_claimed
-                };
+                Self::add_amount_sent(c, recipient, amount);
             }
         }
 
@@ -471,13 +544,7 @@ impl ETHTokenContractRef {
                 let transfer_event = TransferEvent { to: recipient, amount };
                 transfer_event.emit();
 
-                let mut recipient_info = c.other_user_info[recipient].get();
-                assert(recipient_info.amount_sent + amount > recipient_info.amount_sent, "amount sent overflow");
-
-                c.other_user_info[recipient] = OtherUserInfo {
-                    amount_sent: recipient_info.amount_sent + amount,
-                    amount_claimed: recipient_info.amount_claimed
-                };
+                Self::add_amount_sent(c, recipient, amount);
             }
         }
 
