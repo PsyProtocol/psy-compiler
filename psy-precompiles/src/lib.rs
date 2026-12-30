@@ -2323,5 +2323,51 @@ mod tests {
             assert_eq!(ev.data, seq_events[i]);
         }
         assert_eq!(read_roots(&after_b5_full), seq_roots);
+
+        // Regression (#166): replaying an already-appended burn via single or batch
+        // methods must revert and leave counts and roots untouched.
+        let mut replay_single_inputs = vec![records[0].sender, records[0].token_cid, records[0].chain];
+        replay_single_inputs.extend_from_slice(&records[0].token_addr);
+        replay_single_inputs.extend_from_slice(&records[0].amount);
+        replay_single_inputs.extend_from_slice(&records[0].recipient);
+        replay_single_inputs.extend_from_slice(&records[0].nonce);
+        let (replay_single, after_replay_single) = exec_precompile(
+            &after_b2_one,
+            "withdrawal_tree",
+            "append_withdrawal",
+            &wt_ctx,
+            &replay_single_inputs,
+        );
+        assert!(!replay_single.success);
+        assert_eq!(replay_single.failure.unwrap().message, "withdrawal leaf already appended");
+        assert_eq!(read_roots(&after_replay_single), read_roots(&after_b2_one));
+        assert_eq!(after_replay_single.get_contract_slot(999, WITHDRAWAL_CID, 65544).unwrap(), after_b2_one.get_contract_slot(999, WITHDRAWAL_CID, 65544).unwrap());
+        assert_eq!(after_replay_single.get_contract_slot(999, WITHDRAWAL_CID, 65800).unwrap(), after_b2_one.get_contract_slot(999, WITHDRAWAL_CID, 65800).unwrap());
+
+        // Intra-batch duplicate within batch_append_withdrawals_2 must revert atomically.
+        let (b2_dup, after_b2_dup) = exec_precompile(
+            &state,
+            "withdrawal_tree",
+            "batch_append_withdrawals_2",
+            &wt_ctx,
+            &pack_batch(2, &[&records[0], &records[0]]),
+        );
+        assert!(!b2_dup.success);
+        assert_eq!(b2_dup.failure.unwrap().message, "withdrawal leaf already appended");
+        assert_eq!(read_roots(&after_b2_dup), read_roots(&state));
+        assert_eq!(after_b2_dup.get_contract_slot(999, WITHDRAWAL_CID, 65800).unwrap(), state.get_contract_slot(999, WITHDRAWAL_CID, 65800).unwrap());
+
+        // Cross-call replay mixed with a fresh burn inside batch_append_withdrawals_5 must revert atomically.
+        let (b5_replay, after_b5_replay) = exec_precompile(
+            &after_b2_two,
+            "withdrawal_tree",
+            "batch_append_withdrawals_5",
+            &wt_ctx,
+            &pack_batch(5, &[&records[2], &records[1]]),
+        );
+        assert!(!b5_replay.success);
+        assert_eq!(b5_replay.failure.unwrap().message, "withdrawal leaf already appended");
+        assert_eq!(read_roots(&after_b5_replay), read_roots(&after_b2_two));
+        assert_eq!(after_b5_replay.get_contract_slot(999, WITHDRAWAL_CID, 65800).unwrap(), after_b2_two.get_contract_slot(999, WITHDRAWAL_CID, 65800).unwrap());
     }
 }

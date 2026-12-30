@@ -21,6 +21,10 @@ pub struct PsyWithdrawalTreeContract {
     pub chain_roots: [u256; 256],
 
     pub agg_tree: [u256; 512],
+
+    // Tracks appended withdrawal leaves to prevent replayed burns from advancing
+    // chain_counts or duplicating entries in the withdrawal tree (#166).
+    pub state_map: Map<Hash, Hash, 1073741824u32>,
 }
 
 impl PsyWithdrawalTreeContractRef {
@@ -30,6 +34,7 @@ impl PsyWithdrawalTreeContractRef {
     // Must match the token contract's state_map field offset (after note_root + last_path[20]).
     fn token_state_map_offset() -> Felt { 8589934680 }
     fn withdrawal_record_namespace() -> Felt { 6 }
+    fn appended_leaf_namespace() -> Felt { 1 }
     fn token_contract_id() -> Felt { 0 }
     fn usdt_token_contract_id() -> Felt { 4 }
     fn eth_token_contract_id() -> Felt { 6 }
@@ -219,6 +224,13 @@ impl PsyWithdrawalTreeContractRef {
             Self::withdrawal_record_key(nonce)
         );
         assert(recorded == leaf_hash_hash, "withdrawal leaf does not match sender withdrawal record");
+
+        let c = PsyWithdrawalTreeContractRef::new(ContractMetadata::current());
+        assert(
+            !c.state_map.contains_ns(Self::appended_leaf_namespace(), leaf_hash_hash),
+            "withdrawal leaf already appended"
+        );
+        c.state_map.insert_ns(Self::appended_leaf_namespace(), leaf_hash_hash, [1, 0, 0, 0]);
 
         let leaf_hash: u256 = Self::hash_to_wire_u256(leaf_hash_hash);
         let append_result = Self::append_leaf_to_chain(destination_chain_index, leaf_hash);
